@@ -8,6 +8,8 @@ Launch **Cove Browser.exe**. On first launch, review Firefox’s terms. Use **Ct
 
 The local start page uses DuckDuckGo. Cove defaults to strict tracking protection and HTTPS-only mode. Search suggestions start off and can be enabled in Settings. Policy turns off telemetry uploads, daily usage reports, and studies. Firefox security services, updates, visited websites, and installed extensions can make network requests. Settings you change in your profile take precedence over Cove’s defaults.
 
+Cove limits the in-memory HTTP cache to 16 MiB and keeps two pages ready for instant back and forward navigation. Older pages may reload. Restored pinned tabs load when selected.
+
 ## Storage and updates
 
 Keep the executable, `cove.ico`, and the complete `runtime` directory together in a writable folder. The `profile` directory contains your bookmarks, logins, history, and extensions. Firefox’s **Help → About Firefox** checks the bundled runtime for updates. Restart Cove after an engine update. The Rust host has no background updater.

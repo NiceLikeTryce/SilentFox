@@ -128,6 +128,13 @@ fn prepare(root: &Path) -> io::Result<PathBuf> {
         include_str!("privacy.js").replace("user_pref(", "pref(")
     );
     write_asset(&defaults.join("cove.js"), prefs.as_bytes())?;
+    // Firefox's packaged browser defaults load after the runtime defaults.
+    let browser_defaults = root.join("runtime/browser/defaults/preferences");
+    fs::create_dir_all(&browser_defaults)?;
+    write_asset(
+        &browser_defaults.join("cove-memory.js"),
+        include_bytes!("memory.js"),
+    )?;
     let user_prefs = profile.join("user.js");
     match fs::read_to_string(&user_prefs) {
         Ok(contents) if contents.lines().eq(legacy.lines()) => {
