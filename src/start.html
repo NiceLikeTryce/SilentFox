@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action https://duckduckgo.com; base-uri 'none'">
+<title>Cove Browser</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 "Segoe UI",sans-serif;color:#fff;background:#222}
+*{box-sizing:border-box}body{min-height:95vh;margin:0;display:grid;place-items:center}
+main{width:min(38rem,88vw)}h1{font-size:clamp(2.6rem,8vw,4.5rem);font-weight:500;letter-spacing:-.055em;line-height:1;margin:0 0 2rem}
+form{display:flex;gap:.5rem;padding:.42rem .45rem .42rem 1.15rem;border:1px solid #666;border-radius:.9rem;background:#303030}
+form:focus-within{outline:2px solid #fff;outline-offset:3px}input{background:transparent;border:0;color:inherit;font:inherit;min-width:0;flex:1;outline:0}
+input::placeholder{color:#cfcfcf}button{font:inherit;font-weight:600;background:#fff;border:none;color:#222;padding:.52rem .95rem;border-radius:.57rem;cursor:pointer}
+nav{margin-top:1.25rem;display:flex;gap:1.6rem;flex-wrap:wrap}a{color:#fff;text-underline-offset:.25em}kbd{color:#e4e4e4}
+</style></head><body><main><h1>Cove Browser</h1>
+<form action="https://duckduckgo.com/" method="get"><input aria-label="Search DuckDuckGo" name="q" placeholder="Search DuckDuckGo" required autocomplete="off"><button>Search</button></form>
+<nav><a href="https://addons.mozilla.org/firefox/">Find extensions</a><span>Manage extensions <kbd>Ctrl + Shift + A</kbd></span><span><kbd>☰ → Settings</kbd></span></nav>
+</main></body></html>

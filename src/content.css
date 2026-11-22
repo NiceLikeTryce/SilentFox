@@ -1,0 +1,26 @@
+@-moz-document url-prefix("about:preferences"), url-prefix("about:addons"),
+               url-prefix("about:config"), url-prefix("about:protections"),
+               url-prefix("about:blank"), url-prefix("about:newtab") {
+  :root {
+    color-scheme: dark !important;
+    --background-color-canvas: #222 !important;
+    --background-color-box: #2b2b2b !important;
+    --background-color-overlay: #303030 !important;
+    --card-background-color: #2b2b2b !important;
+    --dialog-background-color: #2b2b2b !important;
+    --text-color: #fff !important;
+    --text-color-deemphasized: #dedede !important;
+    --in-content-page-background: #222 !important;
+    --in-content-page-color: #fff !important;
+    --color-accent-primary: #fff !important;
+    --color-accent-primary-hover: #e6e6e6 !important;
+    --color-accent-primary-active: #d4d4d4 !important;
+    --color-accent-primary-selected: #fff !important;
+    --text-color-accent-primary-selected: #222 !important;
+    --text-color-button-primary: #222 !important;
+    --text-color-link: #fff !important;
+    --border-color: #575757 !important;
+    --border-color-selected: #fff !important;
+    --focus-outline-color: #fff !important;
+  }
+}
