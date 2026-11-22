@@ -10,6 +10,8 @@ The local start page uses DuckDuckGo. Cove defaults to strict tracking protectio
 
 Cove limits the in-memory HTTP cache to 16 MiB and keeps two pages ready for instant back and forward navigation. Older pages may reload. Restored pinned tabs load when selected.
 
+Tab processes and the New Tab page load on demand. Cove suspends decoding of eligible hidden videos after three seconds while audio keeps playing.
+
 ## Storage and updates
 
 Keep the executable, `cove.ico`, and the complete `runtime` directory together in a writable folder. The `profile` directory contains your bookmarks, logins, history, and extensions. Firefox’s **Help → About Firefox** checks the bundled runtime for updates. Restart Cove after an engine update. The Rust host has no background updater.
