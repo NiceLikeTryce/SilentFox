@@ -3,7 +3,6 @@
     "DisableTelemetry": true,
     "DisableFirefoxStudies": true,
     "DisableDefaultBrowserAgent": true,
-    "SearchSuggestEnabled": false,
     "SearchEngines": { "Default": "DuckDuckGo", "DefaultPrivate": "DuckDuckGo" }
   }
 }

@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -18,6 +19,56 @@ use windows_sys::Win32::{
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn browser_arguments(args: impl IntoIterator<Item = OsString>) -> io::Result<Vec<OsString>> {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Ok(Vec::new());
+    };
+    let flag = first.to_string_lossy();
+    let (command, destination) = match flag.as_ref() {
+        "--settings" | "--preferences" => ("-preferences", None),
+        "--private-window" => ("-private-window", args.next()),
+        "--new-tab" | "--new-window" => (
+            if flag == "--new-tab" {
+                "-new-tab"
+            } else {
+                "-new-window"
+            },
+            Some(
+                args.next()
+                    .ok_or_else(|| io::Error::other("Enter a link or local file to open."))?,
+            ),
+        ),
+        _ => ("-url", Some(first)),
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other(
+            "Cove accepts one link or local file per launch.",
+        ));
+    }
+    let mut command_args = vec![OsString::from(command)];
+    if let Some(destination) = destination {
+        let text = destination.to_string_lossy();
+        let lower = text.to_ascii_lowercase();
+        if ["http://", "https://", "file:///"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            && !text.chars().any(char::is_control)
+        {
+            command_args.push(destination);
+        } else {
+            let path = std::path::absolute(Path::new(&destination))?;
+            if !path.is_file() {
+                return Err(io::Error::other(
+                    "Enter an HTTP or HTTPS link, or the path to a local file.",
+                ));
+            }
+            command_args.push(file_url(&path).into());
+        }
+    }
+    Ok(command_args)
 }
 
 fn file_url(path: &Path) -> String {
@@ -130,6 +181,7 @@ unsafe fn browser_window(runtime: &Path) -> HWND {
 }
 
 fn run() -> io::Result<()> {
+    let args = browser_arguments(env::args_os().skip(1))?;
     let exe = env::current_exe()?;
     let root = exe
         .parent()
@@ -141,43 +193,49 @@ fn run() -> io::Result<()> {
         ));
     }
 
+    if args.is_empty() {
+        let window = unsafe { browser_window(&runtime) };
+        if window != 0 {
+            unsafe {
+                if IsIconic(window) != 0 {
+                    ShowWindow(window, SW_RESTORE);
+                }
+                SetForegroundWindow(window);
+            }
+            return Ok(());
+        }
+    }
+
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(root.join("session.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => {
-            for _ in 0..40 {
-                let window = unsafe { browser_window(&runtime) };
-                if window != 0 {
-                    unsafe {
-                        if IsIconic(window) != 0 {
-                            ShowWindow(window, SW_RESTORE);
-                        }
-                        SetForegroundWindow(window);
-                    }
-                    return Ok(());
-                }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            return Err(io::Error::other(
-                "Cove is already starting. Check the taskbar.",
-            ));
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::other(
+                    "Cove is already starting. Check the taskbar.",
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
         }
-        Err(fs::TryLockError::Error(error)) => return Err(error),
     }
 
     let profile = prepare(root)?;
-    // Firefox owns its top-level window so menu panels and dialogs use native focus.
+    // Gecko routes commands on Windows to the explicit profile and owns its lock.
     Command::new(runtime)
-        .args(["-no-remote", "-wait-for-browser", "-profile"])
+        .arg("-profile")
         .arg(profile)
+        .args(args)
         .env("MOZ_CRASHREPORTER_DISABLE", "1")
-        .spawn()?
-        .wait()?;
+        .spawn()?;
     Ok(())
 }
 
@@ -203,5 +261,22 @@ mod tests {
             file_url(Path::new(r"G:\Cove #1\start.html")),
             "file:///G:/Cove%20%231/start.html"
         );
+    }
+
+    #[test]
+    fn launcher_uses_specific_firefox_commands_and_rejects_unexpected_flags() {
+        assert_eq!(
+            browser_arguments(["--settings".into()]).unwrap(),
+            vec![OsString::from("-preferences")]
+        );
+        assert_eq!(
+            browser_arguments(["--new-tab".into(), "https://example.com/?q=a%20b".into()]).unwrap(),
+            vec![
+                OsString::from("-new-tab"),
+                OsString::from("https://example.com/?q=a%20b")
+            ]
+        );
+        assert!(browser_arguments(["--marionette".into()]).is_err());
+        assert!(browser_arguments(["https://example.com".into(), "--marionette".into()]).is_err());
     }
 }

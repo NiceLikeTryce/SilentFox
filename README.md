@@ -4,9 +4,9 @@ A small Windows browser launcher built in Rust. Cove configures a dedicated prof
 
 ## Browse
 
-Launch **Cove Browser.exe**. On first launch, review Firefox’s terms and choose whether to continue. Use **Ctrl+L** for the address bar, **Ctrl+T** for a new tab and **Ctrl+Shift+A** for extensions. Open **☰ → Settings** for Firefox’s built-in settings, in their original sections and order. You can also enter `about:preferences` in the address bar.
+Launch **Cove Browser.exe**. On first launch, review Firefox’s terms. Use **Ctrl+L** for the address bar, **Ctrl+T** for a new tab and **Ctrl+Shift+A** for extensions. Open **☰ → Settings** for Firefox’s built-in settings. To open a link or file with Cove, pass its address or path to the executable. The launcher also accepts `--settings`, `--new-tab`, `--new-window`, and `--private-window`.
 
-The local start page uses DuckDuckGo. Cove defaults to strict tracking protection and HTTPS-only mode. Telemetry uploads, daily usage reports, studies, and search suggestions are turned off by policy. Firefox security services, updates, visited websites, and installed extensions can make network requests. Cove writes the defaults from `src/privacy.js` to its bundled runtime. Settings you change in the browser’s profile take precedence over those defaults.
+The local start page uses DuckDuckGo. Cove defaults to strict tracking protection and HTTPS-only mode. Search suggestions start off and can be enabled in Settings. Policy turns off telemetry uploads, daily usage reports, and studies. Firefox security services, updates, visited websites, and installed extensions can make network requests. Settings you change in your profile take precedence over Cove’s defaults.
 
 ## Storage and updates
 
