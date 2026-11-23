@@ -2817,6 +2817,7 @@ fn run() -> Result<(), nwg::NwgError> {
                             match app.append_tab(Screen::Web) {
                                 Ok(index) => {
                                     app.tabs.borrow_mut()[index].state.address = url.to_string();
+                                    app.switch_tab(index);
                                     app.queue_web_at(index, Destination::Address(url));
                                 }
                                 Err(error) => {
