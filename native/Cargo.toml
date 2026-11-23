@@ -11,7 +11,7 @@ url = "2.5"
 scraper = { version = "0.24", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 native-windows-gui = { version = "1.0", default-features = false, features = ["extern-canvas", "notice", "file-dialog"] }
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 ego-tree = "0.10"
 serde_json = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
