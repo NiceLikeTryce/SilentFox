@@ -76,7 +76,16 @@ use windows_sys::Win32::{
     Foundation::RECT, Graphics::Gdi::InvalidateRect, UI::WindowsAndMessaging::*,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum RuntimeState {
+    Cold,
+    Starting,
+    Ready,
+}
 struct Browser {
+    runtime: Cell<RuntimeState>,
+    prime_tx: mpsc::Sender<Result<(), String>>,
+    prime_rx: mpsc::Receiver<Result<(), String>>,
     surface: surface::Surface,
     prefs: RefCell<Prefs>,
     saved: RefCell<Vec<bookmarks::Bookmark>>,
@@ -197,6 +206,7 @@ impl Browser {
             .map_err(|e| nwg::NwgError::control_create(e.to_string()))?
             .with_file_name("cove-extensions");
         let (web_tx, web_rx) = mpsc::channel();
+        let (prime_tx, prime_rx) = mpsc::channel();
         let web_events = engine::Events(web_tx, notice.sender());
         let dir = std::env::current_exe()
             .unwrap()
@@ -211,6 +221,9 @@ impl Browser {
         let completion =
             autocomplete::Completion::new(address.handle.hwnd().unwrap() as isize).ok();
         let app = Self {
+            runtime: Cell::new(RuntimeState::Cold),
+            prime_tx,
+            prime_rx,
             surface,
             completion,
             prefs: RefCell::new(prefs),
@@ -407,7 +420,11 @@ impl Browser {
             h as i32,
             top,
             &self.prefs.borrow(),
-            &self.tiles(),
+            &if tabs[self.active.get()].screen == Screen::Home {
+                self.tiles()
+            } else {
+                Vec::new()
+            },
         );
         // Visible controls share the canvas rectangle and must receive pointer input first.
         unsafe {
@@ -453,8 +470,9 @@ impl Browser {
                 self.window.handle.hwnd().unwrap() as isize,
                 ptr::null(),
                 0,
-                RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                RDW_ERASE | RDW_INVALIDATE | RDW_NOCHILDREN,
             );
+            InvalidateRect(self.canvas.handle.hwnd().unwrap() as _, ptr::null(), 0);
         }
     }
     fn redraw(&self) {
@@ -539,7 +557,7 @@ impl Browser {
             self.address.set_text(url.as_str());
             self.queue_web(Destination::Address(url));
         }
-        self.resize();
+
         self.nav_buttons();
     }
     fn current_web(&self) -> Option<Rc<engine::Tab>> {
@@ -558,11 +576,36 @@ impl Browser {
         tab.pending = Some((id, target));
         tab.button.set_text("Loading…");
         drop(tabs);
-        self.message("Loading page…");
+        self.message(if self.runtime.get() == RuntimeState::Ready {
+            "Loading page…"
+        } else {
+            "Starting web engine…"
+        });
         self.resize();
         self.start_pending();
     }
+    fn prime_runtime(&self) {
+        if self.runtime.get() != RuntimeState::Cold {
+            return;
+        }
+        self.runtime.set(RuntimeState::Starting);
+        let result = std::env::current_exe().and_then(|p| {
+            engine::prime_runtime(
+                p.with_file_name("cove-web-profile"),
+                self.prime_tx.clone(),
+                self.notice.sender(),
+            )
+        });
+        if let Err(err) = result {
+            let _ = self.prime_tx.send(Err(err.to_string()));
+            self.notice.sender().notice();
+        }
+    }
     fn start_pending(&self) {
+        if self.runtime.get() != RuntimeState::Ready {
+            self.prime_runtime();
+            return;
+        }
         if self.opening.get().is_some() {
             return;
         }
@@ -570,6 +613,7 @@ impl Browser {
         let Some(id) = tabs
             .iter()
             .find_map(|t| t.pending.as_ref().map(|(id, _)| *id))
+            .or_else(|| self.switch_job.borrow().as_ref().map(|_| 0))
         else {
             return;
         };
@@ -589,7 +633,7 @@ impl Browser {
                 self.addons.clone(),
                 self.web_events.clone(),
             ),
-            Err(e) => self.web_ready(id, Err(e.to_string())),
+            Err(e) => self.handle_web(engine::Event::Ready(id, Err(e.to_string()))),
         }
     }
     fn web_ready(&self, id: u64, result: Result<Rc<engine::Tab>, String>) {
@@ -611,6 +655,7 @@ impl Browser {
                 match target {
                     Destination::Address(u) => web.navigate(&u),
                     Destination::Popup(p) => unsafe {
+                        web.present(active);
                         p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
                     },
                 }
@@ -642,6 +687,7 @@ impl Browser {
         }
         if let Event::Ready(token, result) = event {
             if token == 0 {
+                self.opening.set(None);
                 let job = self.switch_job.borrow_mut().take();
                 if let Some((id, on)) = job {
                     let outcome = result.and_then(|w| {
@@ -654,6 +700,7 @@ impl Browser {
                         self.extension_status(&e);
                     }
                 }
+                self.start_pending();
                 return;
             }
             self.web_ready(token, result);
@@ -661,7 +708,8 @@ impl Browser {
         }
         let id = match &event {
             Event::Ready(..) | Event::ExtensionResult(..) => unreachable!(),
-            Event::Listing(i, _)
+            Event::DocumentReady(i)
+            | Event::Listing(i, _)
             | Event::Changed(i)
             | Event::Fullscreen(i, _)
             | Event::Popup(i, ..)
@@ -674,6 +722,13 @@ impl Browser {
             .position(|t| t.web.as_ref().is_some_and(|w| w.id == id));
         let active = index == Some(self.active.get());
         match event {
+            Event::DocumentReady(_) => {
+                if let Some(i) = index {
+                    if let Some(web) = self.tabs.borrow()[i].web.as_ref() {
+                        web.present(active)
+                    }
+                }
+            }
             Event::Listing(_, listing) if active => {
                 if self
                     .current_web()
@@ -873,6 +928,35 @@ impl Browser {
         }
     }
     fn arrived(&self) {
+        if let Ok(result) = self.prime_rx.try_recv() {
+            match result {
+                Ok(()) => {
+                    self.runtime.set(RuntimeState::Ready);
+                    self.start_pending();
+                }
+                Err(e) => {
+                    self.runtime.set(RuntimeState::Cold);
+                    let mut tabs = self.tabs.borrow_mut();
+                    let current = self.active.get();
+                    let mut active_failed = false;
+                    for (i, t) in tabs.iter_mut().enumerate() {
+                        if t.pending.take().is_some() {
+                            t.button.set_text("Page unavailable");
+                            t.state.page = Page::message(&e);
+                            active_failed |= i == current;
+                        }
+                    }
+                    drop(tabs);
+                    if active_failed {
+                        self.message(&e)
+                    }
+                    if self.switch_job.borrow_mut().take().is_some() {
+                        self.installing.set(false);
+                        self.extension_status(&e)
+                    }
+                }
+            }
+        }
         if let Ok((id, listing, result)) = self.preview_rx.try_recv() {
             self.finish_preview(id, listing, result);
         }
@@ -969,7 +1053,7 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        self.add_tab();
+        self.new_tab(Screen::Web);
         self.navigate(url, None, false);
     }
     fn extension_status(&self, msg: &str) {
@@ -1530,6 +1614,9 @@ impl Browser {
         }
     }
     fn add_tab(&self) {
+        self.new_tab(Screen::Home)
+    }
+    fn new_tab(&self, screen: Screen) {
         if self.busy.get() {
             return;
         }
@@ -1537,7 +1624,7 @@ impl Browser {
             Ok(button) => {
                 self.tabs.borrow_mut().push(Tab {
                     pending: None,
-                    screen: Screen::Home,
+                    screen,
                     web: None,
                     manager: false,
                     button,
@@ -1759,17 +1846,9 @@ impl Browser {
         let result = if let Some(web) = web {
             web.change_package(id, on, self.web_events.clone())
         } else {
-            std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
-                self.switch_job.replace(Some((id, on)));
-                engine::Tab::start(
-                    0,
-                    self.canvas.handle.hwnd().unwrap() as _,
-                    &p.with_file_name("cove-web-profile"),
-                    None,
-                    self.addons.clone(),
-                    self.web_events.clone(),
-                );
-            })
+            self.switch_job.replace(Some((id, on)));
+            self.start_pending();
+            Ok(())
         };
         if let Err(e) = result {
             self.installing.set(false);
@@ -2385,6 +2464,7 @@ fn run() -> Result<(), nwg::NwgError> {
             RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
     }
+    app.prime_runtime();
     if private_window() {
         app.window.set_text("Private window — Cove Native");
     }

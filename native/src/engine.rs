@@ -22,6 +22,7 @@ pub enum Event {
     Ready(u64, Result<Rc<Tab>, String>),
     Listing(u64, Url),
     Changed(u64),
+    DocumentReady(u64),
     Fullscreen(u64, bool),
     Popup(
         u64,
@@ -48,6 +49,7 @@ pub struct Tab {
     pub env: ICoreWebView2Environment,
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
+    presentable: std::cell::Cell<bool>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     pub full_ubo: bool,
     pub extension_id: Option<String>,
@@ -101,11 +103,15 @@ impl Opening {
             move |hr, controller| {
                 let result = (|| {
                     hr?;
+
                     let controller = controller.ok_or_else(|| {
                         windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
                     })?;
                     unsafe {
                         controller.SetIsVisible(false)?;
+                        if let Ok(v) = controller.cast::<ICoreWebView2Controller2>() {
+                            let _ = v.SetDefaultBackgroundColor(SURFACE_COLOR);
+                        }
                     }
                     let core = unsafe { controller.CoreWebView2()? };
                     let tab = Tab {
@@ -113,6 +119,7 @@ impl Opening {
                         env: shared,
                         core,
                         controller,
+                        presentable: std::cell::Cell::new(false),
                         permission_blocks: Default::default(),
                         full_ubo: false,
                         extension_id: None,
@@ -126,15 +133,24 @@ impl Opening {
             },
         ));
         unsafe {
-            if crate::private_window() {
-                let environment = env.cast::<ICoreWebView2Environment10>()?;
+            if let Ok(environment) = env.cast::<ICoreWebView2Environment10>() {
                 let options = environment.CreateCoreWebView2ControllerOptions()?;
-                options.SetIsInPrivateModeEnabled(true)?;
+                if crate::private_window() {
+                    options.SetIsInPrivateModeEnabled(true)?;
+                }
+                if let Ok(early) = options.cast::<ICoreWebView2ControllerOptions3>() {
+                    let _ = early.SetDefaultBackgroundColor(SURFACE_COLOR);
+                }
                 environment.CreateCoreWebView2ControllerWithOptions(
                     HWND(self.parent as _),
                     &options,
                     &handler,
                 )
+            } else if crate::private_window() {
+                Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_NOINTERFACE,
+                    "This WebView2 version cannot open private windows",
+                ))
             } else {
                 env.CreateCoreWebView2Controller(HWND(self.parent as _), &handler)
             }
@@ -215,10 +231,89 @@ impl Opening {
         unsafe {
             tab.configure(self.addons.clone(), self.events.clone())?;
         }
+
         self.events.post(Event::Ready(self.token, Ok(Rc::new(tab))));
         Ok(())
     }
 }
+fn environment_options() -> ICoreWebView2EnvironmentOptions {
+    let options = CoreWebView2EnvironmentOptions::default();
+    unsafe {
+        options.set_is_custom_crash_reporting_enabled(true);
+        options.set_are_browser_extensions_enabled(true);
+    }
+    options.into()
+}
+
+// The runtime loader can block inside its first Create call, even though it accepts a
+// completion handler. Prime it on a short-lived STA. Only the result crosses threads;
+// controllers and the environment used by live tabs always belong to the window STA.
+pub fn prime_runtime(
+    folder: std::path::PathBuf,
+    done: mpsc::Sender<Result<(), String>>,
+    notice: native_windows_gui::NoticeSender,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("Cove WebView startup".into())
+        .spawn(move || {
+            let status = prime_on_sta(&folder);
+
+            if done.send(status).is_ok() {
+                notice.notice()
+            }
+        })
+        .map(|_| ())
+}
+fn prime_on_sta(folder: &Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage,
+    };
+    unsafe {
+        result(CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok())?;
+
+        let status = (|| {
+            let completion = Rc::new(RefCell::new(None));
+            let output = completion.clone();
+            let handler =
+                CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+                    *output.borrow_mut() = Some(result(hr).and_then(|_| {
+                        env.map(|_| ())
+                            .ok_or_else(|| "No WebView2 environment was returned.".to_string())
+                    }));
+                    Ok(())
+                }));
+
+            result(CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &HSTRING::from(folder.as_os_str()),
+                &environment_options(),
+                &handler,
+            ))?;
+
+            let mut msg = std::mem::zeroed();
+            loop {
+                if let Some(status) = completion.borrow_mut().take() {
+                    return status;
+                }
+                if GetMessageW(&mut msg, 0, 0, 0) <= 0 {
+                    return Err("WebView2 startup was interrupted.".into());
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        })();
+
+        CoUninitialize();
+        status
+    }
+}
+const SURFACE_COLOR: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
+    A: 255,
+    R: 36,
+    G: 36,
+    B: 36,
+};
 impl Tab {
     pub fn start(
         token: u64,
@@ -241,10 +336,7 @@ impl Tab {
             request.clone().controller(env, Some(id))
         } else {
             unsafe {
-                let options = CoreWebView2EnvironmentOptions::default();
-                options.set_is_custom_crash_reporting_enabled(true);
-                options.set_are_browser_extensions_enabled(true);
-                let options: ICoreWebView2EnvironmentOptions = options.into();
+                let options = environment_options();
                 let open = request.clone();
                 let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                     move |hr, env| {
@@ -315,9 +407,34 @@ impl Tab {
             })),
             &mut token,
         )?;
+        // Keep Cove's native loading surface visible until this controller has a document.
+        // Older runtimes and error pages can deliver NavigationCompleted without DOMContentLoaded.
+        let first = Rc::new(std::cell::Cell::new(true));
+        let present = {
+            let events = events.clone();
+            move |v: &ICoreWebView2| {
+                if first.get() && !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank") {
+                    first.set(false);
+                    events.post(Event::DocumentReady(id));
+                }
+            }
+        };
+        if let Ok(web) = core.cast::<ICoreWebView2_2>() {
+            let present = present.clone();
+            web.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |v, _| {
+                    if let Some(v) = v {
+                        present(&v)
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
                 if let Some(v) = v {
+                    present(&v);
                     if https(&text(|p| v.Source(p))).is_some_and(|u| {
                         u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
                     }) {
@@ -635,9 +752,24 @@ impl Tab {
             }
         }
     }
+    pub fn present(&self, show: bool) {
+        self.presentable.set(true);
+        // Restore WebView2's regular document backdrop for pages without an explicit CSS color.
+        unsafe {
+            if let Ok(c) = self.controller.cast::<ICoreWebView2Controller2>() {
+                let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                });
+            }
+        }
+        self.visible(show);
+    }
     pub fn visible(&self, show: bool) {
         unsafe {
-            let _ = self.controller.SetIsVisible(show);
+            let _ = self.controller.SetIsVisible(show && self.presentable.get());
             if let Ok(v) = self.core.cast::<ICoreWebView2_19>() {
                 let _ = v.SetMemoryUsageTargetLevel(if show {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL

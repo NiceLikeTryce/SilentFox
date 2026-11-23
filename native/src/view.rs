@@ -59,6 +59,7 @@ impl View {
     pub fn replace(&mut self, page: Page) {
         self.pending_main = page.main_start;
         self.page = page;
+        self.rows.clear();
         self.width = -1;
         self.offset = 0;
     }
