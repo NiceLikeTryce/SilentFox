@@ -235,12 +235,13 @@ impl Browser {
     }
     fn import(&self) {
         let mut dialog = nwg::FileDialog::default();
-        if nwg::FileDialog::builder()
+        if let Err(error) = nwg::FileDialog::builder()
             .title("Load a Firefox extension for this session")
-            .filters("Firefox extensions (*.xpi)|*.xpi")
+            .action(nwg::FileDialogAction::Open)
+            .filters("Firefox extensions (*.xpi)")
             .build(&mut dialog)
-            .is_err()
         {
+            nwg::modal_info_message(&self.window, "Firefox extension", &error.to_string());
             return;
         }
         if dialog.run(Some(&self.window)) {
