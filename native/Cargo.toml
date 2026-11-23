@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+image = {version="0.25",default-features=false,features=["jpeg","png","webp"]}
+encoding_rs = "0.8"
 sha2 = "0.10"
 tempfile = "3"
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }

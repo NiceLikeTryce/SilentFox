@@ -5,7 +5,10 @@ mod content_scripts;
 pub mod document;
 pub mod extensions;
 pub mod media;
+mod page_policy;
+mod pictures;
 mod scripting;
+pub mod sites;
 pub mod styling;
 
 /// Resolve an address-bar entry or a link from the displayed document.

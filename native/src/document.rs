@@ -14,12 +14,16 @@ pub enum Style {
 }
 #[derive(Default)]
 pub struct Block {
+    pub picture: Option<crate::pictures::Picture>,
     pub text: String,
     pub style: Style,
     pub paint: crate::styling::Paint,
 }
 #[derive(Default)]
 pub struct Page {
+    pub background: Option<u32>,
+    pub form: Option<crate::sites::SearchForm>,
+    pub main_start: Option<usize>,
     pub offer: Option<std::sync::Arc<crate::catalog::Offer>>,
     pub catalog: bool,
     pub blocks: Vec<Block>,
@@ -28,6 +32,9 @@ pub struct Page {
 impl Page {
     pub fn message(text: &str) -> Self {
         Self {
+            background: None,
+            form: None,
+            main_start: None,
             catalog: false,
             offer: None,
             border: None,
@@ -47,33 +54,60 @@ fn flush(page: &mut Page, block: &mut Block) {
             text,
             style: block.style.clone(),
             paint: block.paint,
+            picture: None,
         });
     }
     block.text.clear();
 }
 
 pub fn render(html: &str, url: &Url) -> Page {
-    render_page(html, url, true, &Addons::default(), None)
+    render_page(
+        html,
+        url,
+        Default::default(),
+        &Addons::default(),
+        None,
+        false,
+    )
 }
 fn render_page(
     html: &str,
     url: &Url,
-    scripts: bool,
+    mut policy: crate::page_policy::PagePolicy,
     addons: &Addons,
     asset_agent: Option<&ureq::Agent>,
+    external_scripts: bool,
 ) -> Page {
     let dom = Html::parse_document(html);
+    for e in dom.select(&Selector::parse("meta[http-equiv]").unwrap()) {
+        if e.attr("http-equiv")
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("content-security-policy"))
+        {
+            policy = policy.restrict(e.attr("content").unwrap_or(""))
+        }
+    }
+    if let Some(mut page) =
+        crate::sites::youtube(&dom, url).or_else(|| crate::sites::google(&dom, url))
+    {
+        if !policy.forms {
+            page.form = None;
+        }
+        return page;
+    }
+    let base = crate::sites::base_url(&dom, url);
     let hidden_nodes = addons.hidden_nodes(url, &dom);
-    let allow_inline = scripts
-        && !dom
-            .select(&Selector::parse("meta[http-equiv]").unwrap())
-            .any(|e| {
-                e.attr("http-equiv")
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
-            });
+    let allow_inline = policy.scripts;
     let assets = asset_agent
-        .filter(|_| allow_inline)
-        .map(|a| crate::assets::load(&dom, url, addons, a))
+        .map(|a| {
+            crate::assets::load(
+                &dom,
+                url,
+                addons,
+                a,
+                policy.styles,
+                policy.scripts && external_scripts,
+            )
+        })
         .unwrap_or_default();
     let mut updates = if allow_inline {
         crate::scripting::changes(&dom, &assets)
@@ -83,13 +117,13 @@ fn render_page(
     let mut sheet = simplecss::StyleSheet::new();
     let mut css_bytes = 0;
     for el in dom.select(&Selector::parse("style:not([media]),link[href]").unwrap()) {
-        for s in el.text().chain(assets.get(&el.id()).map(String::as_str)) {
+        for s in el
+            .text()
+            .filter(|_| policy.inline_style)
+            .chain(assets.get(&el.id()).map(String::as_str))
+        {
             css_bytes += s.len();
-            if allow_inline
-                && css_bytes <= 32768
-                && sheet.rules.len() < 256
-                && s.split('{').all(|part| part.len() < 2048)
-            {
+            if css_bytes <= 524288 && sheet.rules.len() < 1024 {
                 sheet.parse_more(s);
             }
         }
@@ -126,10 +160,30 @@ fn render_page(
         .next()
         .unwrap_or_else(|| dom.root_element());
     let mut page = Page::default();
+    if policy.forms {
+        page.form = crate::sites::search_form(&dom, url, &base);
+    }
     page.border = border;
-    let mut block = Block::default();
+    let (root_paint, _) = crate::styling::compute(
+        &sheet,
+        dom.root_element(),
+        Default::default(),
+        policy.attributes,
+    );
+    let (body_paint, _) = crate::styling::compute(&sheet, body, root_paint, policy.attributes);
+    page.background = body_paint.background.or_else(|| {
+        body_paint
+            .color
+            .filter(|&c| crate::styling::brightness(c) < 90)
+            .map(|_| 0xffffff)
+    });
+    let mut block = Block {
+        paint: root_paint,
+        ..Default::default()
+    };
     let mut parents = Vec::new();
     let mut skipped = 0;
+    let mut pictures = crate::pictures::Pictures::new(asset_agent.filter(|_| policy.images));
     for edge in body.traverse() {
         if page.blocks.len() >= 4096 {
             page.blocks.push(Block {
@@ -148,24 +202,35 @@ fn render_page(
                 match n.value() {
                     Node::Element(e) => {
                         let tag = e.name();
+                        if (tag == "main" || e.attr("role") == Some("main"))
+                            && page.main_start.is_none()
+                            && page.blocks.len() > 12
+                        {
+                            flush(&mut page, &mut block);
+                            page.main_start = Some(page.blocks.len());
+                        }
                         if matches!(
                             tag,
-                            "script" | "style" | "iframe" | "template" | "svg" | "canvas" | "head"
+                            "script"
+                                | "style"
+                                | "iframe"
+                                | "template"
+                                | "svg"
+                                | "canvas"
+                                | "head"
+                                | "noscript"
                         ) || e.attr("hidden").is_some()
                             || hidden_nodes.contains(&n.id())
                         {
                             skipped = 1;
                             continue;
                         }
-                        let (paint, hidden) = if allow_inline {
-                            crate::styling::compute(
-                                &sheet,
-                                scraper::ElementRef::wrap(n).unwrap(),
-                                block.paint,
-                            )
-                        } else {
-                            (block.paint, false)
-                        };
+                        let (paint, hidden) = crate::styling::compute(
+                            &sheet,
+                            scraper::ElementRef::wrap(n).unwrap(),
+                            block.paint,
+                            policy.attributes,
+                        );
                         if hidden {
                             skipped = 1;
                             continue;
@@ -197,15 +262,30 @@ fn render_page(
                         match tag {
                             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => block.style = Style::Heading,
                             "a" => {
-                                if let Some(link) =
-                                    e.attr("href").and_then(|s| destination(s, Some(url)).ok())
+                                if let Some(link) = e
+                                    .attr("href")
+                                    .and_then(|s| destination(s, Some(&base)).ok())
                                 {
                                     block.style = Style::Link(link.into());
                                 }
                             }
                             "li" => block.text.push_str("• "),
                             "img" => {
-                                if let Some(alt) = e.attr("alt") {
+                                if let Some(pic) = pictures.load(
+                                    scraper::ElementRef::wrap(n).unwrap(),
+                                    &base,
+                                    url,
+                                    addons,
+                                    paint.background.or(page.background).unwrap_or(0x242424),
+                                ) {
+                                    flush(&mut page, &mut block);
+                                    page.blocks.push(Block {
+                                        picture: Some(pic),
+                                        style: block.style.clone(),
+                                        paint,
+                                        text: e.attr("alt").unwrap_or("").into(),
+                                    });
+                                } else if let Some(alt) = e.attr("alt") {
                                     block.text.push_str(alt);
                                 }
                             }
@@ -245,7 +325,14 @@ fn render_page(
     }
     flush(&mut page, &mut block);
     if page.blocks.is_empty() {
-        return Page::message("This page has no readable static text.");
+        page.blocks.push(Block {
+            text: page
+                .form
+                .as_ref()
+                .map(|f| f.prompt.clone())
+                .unwrap_or_else(|| "This page has no readable static text.".into()),
+            ..Default::default()
+        });
     }
     page
 }
@@ -286,6 +373,7 @@ pub fn fetch_with_assets(
         let mut response = agent
             .get(&url[..url::Position::AfterQuery])
             .header("Accept", "text/html, text/plain")
+            .header("Accept-Language", "en-US,en;q=0.8")
             .call()
             .map_err(|e| e.to_string())?;
         if response.status().is_redirection() {
@@ -309,11 +397,13 @@ pub fn fetch_with_assets(
             url = next;
             continue;
         }
-        let mime = response
+        let content_type = response
             .headers()
             .get("Content-Type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
+            .to_owned();
+        let mime = content_type
             .split(';')
             .next()
             .unwrap_or("")
@@ -325,24 +415,36 @@ pub fn fetch_with_assets(
         ) {
             return Err(format!("Unsupported page type: {mime}"));
         }
-        let scripts = !response.headers().contains_key("Content-Security-Policy");
+        let policy = response
+            .headers()
+            .get_all("Content-Security-Policy")
+            .iter()
+            .fold(crate::page_policy::PagePolicy::default(), |p, v| {
+                p.restrict(
+                    v.to_str()
+                        .unwrap_or("default-src 'none';form-action 'none'"),
+                )
+            });
         let bytes = response
             .body_mut()
             .with_config()
             .limit(2 * 1024 * 1024)
             .read_to_vec()
             .map_err(|e| e.to_string())?;
-        let content = String::from_utf8_lossy(&bytes);
+        let encoding = content_type
+            .split(';')
+            .skip(1)
+            .filter_map(|s| s.trim().split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
+            .and_then(|(_, v)| {
+                encoding_rs::Encoding::for_label(v.trim().trim_matches('"').as_bytes())
+            })
+            .unwrap_or(encoding_rs::UTF_8);
+        let (content, _, _) = encoding.decode(&bytes);
         let page = if mime == "text/plain" {
             Page::message(&content)
         } else {
-            render_page(
-                &content,
-                &url,
-                scripts,
-                addons,
-                load_assets.then_some(&agent),
-            )
+            render_page(&content, &url, policy, addons, Some(&agent), load_assets)
         };
         return Ok((url, page));
     }
@@ -369,9 +471,10 @@ mod tests {
             let page = render_page(
                 "<p>Test</p>",
                 &Url::parse(url).unwrap(),
-                true,
+                Default::default(),
                 &addons,
                 None,
+                false,
             );
             assert_eq!(page.border, expected);
         }

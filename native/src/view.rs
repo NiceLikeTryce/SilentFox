@@ -22,6 +22,7 @@ pub struct View {
     regular: HFONT,
     heading: HFONT,
     bold: HFONT,
+    pending_main: Option<usize>,
 }
 impl View {
     pub fn new() -> Self {
@@ -52,12 +53,18 @@ impl View {
             regular: font(-18, 400),
             heading: font(-25, 600),
             bold: font(-18, 650),
+            pending_main: None,
         }
     }
     pub fn replace(&mut self, page: Page) {
+        self.pending_main = page.main_start;
         self.page = page;
         self.width = -1;
         self.offset = 0;
+    }
+    pub fn restore_offset(&mut self, offset: i32) {
+        self.pending_main = None;
+        self.offset = offset;
     }
     fn font(&self, index: usize) -> HFONT {
         if self.page.blocks[index].style == Style::Heading {
@@ -106,11 +113,12 @@ impl View {
         let mut client: RECT = zeroed();
         GetClientRect(hwnd, &mut client);
         let margin = self.margin(client.right);
-        let brush = CreateSolidBrush(if self.page.catalog {
+        let background = self.page.background.unwrap_or(if self.page.catalog {
             0x001a1715
         } else {
             0x00242424
         });
+        let brush = CreateSolidBrush(background);
         FillRect(dc, &ps.rcPaint, brush);
         DeleteObject(brush);
         let saved = SaveDC(dc);
@@ -129,12 +137,23 @@ impl View {
                 };
                 SelectObject(dc, self.font(i));
                 let len = text.len() as i32;
-                DrawTextW(dc, text.as_mut_ptr(), len, &mut rect, FLAGS | DT_CALCRECT);
-                let bottom = top + rect.bottom.max(20);
+                text.push(0);
+                if len > 0 && b.picture.is_none() {
+                    DrawTextW(dc, text.as_mut_ptr(), len, &mut rect, FLAGS | DT_CALCRECT);
+                }
+                let height = b
+                    .picture
+                    .as_ref()
+                    .map(|p| p.size(client.right - 2 * margin).1)
+                    .unwrap_or(rect.bottom.max(20));
+                let bottom = top + height;
                 self.rows.push(Row { text, top, bottom });
                 top = bottom + 8;
             }
             self.height = top + 10;
+            if let Some(row) = self.pending_main.take().and_then(|i| self.rows.get(i)) {
+                self.offset = row.top;
+            }
         }
         self.scroll(0, client.bottom);
         let start = self.rows.partition_point(|r| r.bottom <= self.offset);
@@ -145,15 +164,31 @@ impl View {
                 break;
             }
             SelectObject(dc, self.font(i));
+            let surface = self.page.blocks[i].paint.background.unwrap_or(background);
+            let light = cove_native::styling::brightness(surface) > 135;
+            let fallback = if light { 0x181818 } else { 0xf3f3f3 };
+            let ink = self.page.blocks[i].paint.color.unwrap_or(
+                if matches!(self.page.blocks[i].style, Style::Link(_) | Style::Play(_)) {
+                    if light {
+                        0x009c4500
+                    } else {
+                        0x00ffcc85
+                    }
+                } else {
+                    fallback
+                },
+            );
             SetTextColor(
                 dc,
-                self.page.blocks[i].paint.color.unwrap_or(
-                    if matches!(self.page.blocks[i].style, Style::Link(_) | Style::Play(_)) {
-                        0x00ffcc85
-                    } else {
-                        0x00f3f3f3
-                    },
-                ),
+                if (cove_native::styling::brightness(ink)
+                    - cove_native::styling::brightness(surface))
+                .abs()
+                    < 60
+                {
+                    fallback
+                } else {
+                    ink
+                },
             );
             let mut rect = RECT {
                 left: margin,
@@ -171,10 +206,43 @@ impl View {
                 Alignment::Center => DT_CENTER,
                 Alignment::Right => DT_RIGHT,
             };
+            if let Some(picture) = &self.page.blocks[i].picture {
+                let (w, h) = picture.size(client.right - 2 * margin);
+                let x = match alignment {
+                    DT_CENTER => (client.right - w) / 2,
+                    DT_RIGHT => client.right - margin - w,
+                    _ => margin,
+                };
+                let mut info: BITMAPINFO = zeroed();
+                info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = picture.width as i32;
+                info.bmiHeader.biHeight = -(picture.height as i32);
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB;
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+                StretchDIBits(
+                    dc,
+                    x,
+                    top,
+                    w,
+                    h,
+                    0,
+                    0,
+                    picture.width as i32,
+                    picture.height as i32,
+                    picture.pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                continue;
+            }
             DrawTextW(
                 dc,
                 row.text.as_ptr(),
-                row.text.len() as i32,
+                (row.text.len() - 1) as i32,
                 &mut rect,
                 FLAGS | alignment,
             );

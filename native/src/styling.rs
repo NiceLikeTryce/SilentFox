@@ -60,7 +60,15 @@ pub(crate) fn color(s: &str) -> Option<u32> {
     };
     Some((rgb & 255) << 16 | rgb & 0xff00 | rgb >> 16)
 }
-pub fn compute(sheet: &StyleSheet<'_>, el: ElementRef<'_>, mut paint: Paint) -> (Paint, bool) {
+pub fn brightness(color: u32) -> i32 {
+    (((color & 255) * 299 + ((color >> 8) & 255) * 587 + ((color >> 16) & 255) * 114) / 1000) as i32
+}
+pub fn compute(
+    sheet: &StyleSheet<'_>,
+    el: ElementRef<'_>,
+    mut paint: Paint,
+    inline: bool,
+) -> (Paint, bool) {
     let mut hidden = false;
     let mut important = [false; 5];
     let mut apply = |d: &simplecss::Declaration<'_>| {
@@ -68,7 +76,7 @@ pub fn compute(sheet: &StyleSheet<'_>, el: ElementRef<'_>, mut paint: Paint) -> 
             "color" => 0,
             "font-weight" => 1,
             "display" => 2,
-            "background-color" => 3,
+            "background-color" | "background" => 3,
             "text-align" => 4,
             _ => return,
         };
@@ -114,7 +122,11 @@ pub fn compute(sheet: &StyleSheet<'_>, el: ElementRef<'_>, mut paint: Paint) -> 
             }
         }
     }
-    for d in DeclarationTokenizer::from(el.attr("style").unwrap_or("")) {
+    for d in DeclarationTokenizer::from(if inline {
+        el.attr("style").unwrap_or("")
+    } else {
+        ""
+    }) {
         apply(&d)
     }
     (paint, hidden)

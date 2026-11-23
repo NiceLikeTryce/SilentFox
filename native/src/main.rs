@@ -306,7 +306,19 @@ impl Browser {
             }
             bx += bw + 2;
         }
-        let catalog = !tabs[self.active.get()].manager && self.view.borrow().page.catalog;
+        let manager = tabs[self.active.get()].manager;
+        let view = self.view.borrow();
+        let catalog = !manager && (view.page.catalog || view.page.form.is_some());
+        self.panel.search.set_placeholder_text(Some(if manager {
+            "Search addons.mozilla.org"
+        } else {
+            view.page
+                .form
+                .as_ref()
+                .map(|f| f.prompt.as_str())
+                .unwrap_or("Search addons.mozilla.org")
+        }));
+        drop(view);
         let top = if catalog { 160 } else { 107 };
         self.canvas.set_position(0, top);
         self.canvas.set_size(w, h.saturating_sub(top as u32));
@@ -462,6 +474,9 @@ impl Browser {
         self.window.set_text("Cove Native");
         match result {
             Ok((url, page)) => {
+                if let Some(form) = &page.form {
+                    self.panel.search.set_text(&form.value);
+                }
                 if page.catalog && url.path().trim_end_matches('/').ends_with("/search") {
                     let query = url
                         .query_pairs()
@@ -506,6 +521,19 @@ impl Browser {
             return;
         }
         let q = self.panel.search.text();
+        if !self.is_manager() {
+            let target = self
+                .view
+                .borrow()
+                .page
+                .form
+                .as_ref()
+                .map(|form| form.submit(q.trim()));
+            if let Some(url) = target {
+                self.navigate(url, None, false);
+                return;
+            }
+        }
         if self.is_manager() {
             self.add_tab();
         }
@@ -701,6 +729,9 @@ impl Browser {
             self.active.set(index);
             std::mem::take(&mut tabs[index].state)
         };
+        if let Some(form) = &next.page.form {
+            self.panel.search.set_text(&form.value);
+        }
         self.address.set_text(&next.address);
         self.window.set_text(&next.title);
         self.history.replace(next.history);
@@ -708,7 +739,7 @@ impl Browser {
         {
             let mut view = self.view.borrow_mut();
             view.replace(next.page);
-            view.offset = next.offset;
+            view.restore_offset(next.offset);
         }
         self.resize();
         self.nav_buttons();

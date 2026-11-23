@@ -30,7 +30,14 @@ fn target(el: ElementRef<'_>, base: &Url, origin: &Url) -> Option<(Url, &'static
     let target = destination(path, Some(base)).ok()?;
     (target.origin() == origin.origin()).then_some((target, kind))
 }
-pub fn load(dom: &Html, url: &Url, addons: &Addons, agent: &ureq::Agent) -> Assets {
+pub fn load(
+    dom: &Html,
+    url: &Url,
+    addons: &Addons,
+    agent: &ureq::Agent,
+    styles: bool,
+    scripts: bool,
+) -> Assets {
     let mut assets = Assets::new();
     let mut base = url.clone();
     if let Some(el) = dom.select(&Selector::parse("base[href]").unwrap()).next() {
@@ -45,6 +52,9 @@ pub fn load(dom: &Html, url: &Url, addons: &Addons, agent: &ureq::Agent) -> Asse
         let Some((asset, kind)) = target(el, &base, url) else {
             continue;
         };
+        if (kind == "script" && !scripts) || (kind == "stylesheet" && !styles) {
+            continue;
+        }
         if addons.network_blocked(&asset, url, kind) || addons.host_blocked(&asset) {
             continue;
         }
@@ -82,7 +92,12 @@ pub fn load(dom: &Html, url: &Url, addons: &Addons, agent: &ureq::Agent) -> Asse
         ) {
             continue;
         }
-        if let Ok(body) = res.body_mut().with_config().limit(65536).read_to_string() {
+        if let Ok(body) = res
+            .body_mut()
+            .with_config()
+            .limit(if kind == "stylesheet" { 262144 } else { 65536 })
+            .read_to_string()
+        {
             assets.insert(el.id(), body);
         }
     }
