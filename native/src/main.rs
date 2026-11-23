@@ -10,6 +10,7 @@ use cove_native::{
     extensions::Addons,
 };
 use native_windows_gui as nwg;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -71,6 +72,9 @@ struct Browser {
     view: RefCell<View>,
     panel: manager::Panel,
     packages: RefCell<packages::Packages>,
+    installing: Cell<bool>,
+    download_tx: mpsc::Sender<Result<tempfile::NamedTempFile, String>>,
+    download_rx: mpsc::Receiver<Result<tempfile::NamedTempFile, String>>,
     filters_active: Cell<bool>,
     addons: RefCell<Addons>,
     history: RefCell<Vec<Url>>,
@@ -113,6 +117,7 @@ impl Browser {
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
         let (send, receive) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
+        let (download_tx, download_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
         let forward = button("Forward")?;
@@ -140,6 +145,9 @@ impl Browser {
         let app = Self {
             panel,
             packages: RefCell::new(packages::Packages::new(directory)),
+            installing: Cell::new(false),
+            download_tx,
+            download_rx,
             filters_active: Cell::new(false),
             window,
             fullscreen: Cell::new(None),
@@ -298,14 +306,19 @@ impl Browser {
             }
             bx += bw + 2;
         }
-        self.canvas.set_position(0, 107);
-        self.canvas.set_size(w, h.saturating_sub(107));
+        let catalog = !tabs[self.active.get()].manager && self.view.borrow().page.catalog;
+        let top = if catalog { 160 } else { 107 };
+        self.canvas.set_position(0, top);
+        self.canvas.set_size(w, h.saturating_sub(top as u32));
         self.panel.layout(
             w,
             h,
             tabs[self.active.get()].manager,
+            catalog,
+            self.view.borrow().page.offer.as_deref(),
             &self.packages.borrow().entries,
         );
+        self.panel.add.set_enabled(!self.installing.get());
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -394,6 +407,7 @@ impl Browser {
         self.returning.set(target);
         self.address.set_text(url.as_str());
         self.message("Loading page…");
+        self.resize();
         self.window.set_text("Loading — Cove Native");
         let addons = self.addons.borrow().clone();
         let sender = self.send.clone();
@@ -404,6 +418,27 @@ impl Browser {
         });
     }
     fn arrived(&self) {
+        if let Ok(done) = self.download_rx.try_recv() {
+            self.installing.set(false);
+            let still_on_listing = self.view.borrow().page.offer.is_some();
+            let result = done.and_then(|temp| self.packages.borrow_mut().install(temp.path()));
+            let installed = result.is_ok();
+            if self.window.text() == "Downloading extension — Cove Native" {
+                self.window.set_text("Mozilla Add-ons — Cove Native");
+            }
+            self.package_result(result);
+            if installed {
+                if !self.busy.get() && still_on_listing {
+                    self.open_extensions()
+                } else {
+                    nwg::modal_info_message(
+                        &self.window,
+                        "Extensions",
+                        "Extension installed in Cove Native.",
+                    );
+                }
+            }
+        }
         while let Ok((id, result)) = self.media_rx.try_recv() {
             if self
                 .media
@@ -427,6 +462,14 @@ impl Browser {
         self.window.set_text("Cove Native");
         match result {
             Ok((url, page)) => {
+                if page.catalog && url.path().trim_end_matches('/').ends_with("/search") {
+                    let query = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    self.panel.search.set_text(&query);
+                }
                 let mut history = self.history.borrow_mut();
                 if let Some(i) = self.returning.take() {
                     history[i] = url.clone();
@@ -456,6 +499,63 @@ impl Browser {
             Err(error) => self.message(&error),
         }
         self.nav_buttons();
+        self.resize();
+    }
+    fn search_catalog(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let q = self.panel.search.text();
+        if self.is_manager() {
+            self.add_tab();
+        }
+        self.navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
+    }
+    fn install_offer(&self, offer: Arc<cove_native::catalog::Offer>) {
+        if self.installing.get() {
+            return;
+        }
+        if self
+            .packages
+            .borrow()
+            .entries
+            .iter()
+            .any(|e| e.id == offer.guid)
+        {
+            self.open_extensions();
+            return;
+        }
+        let permissions = if offer.permissions.is_empty() {
+            "None listed.".to_owned()
+        } else {
+            offer.permissions.join("\n")
+        };
+        let message=format!("Install {} {} from Mozilla Add-ons in Cove Native?\n\nPublisher: {}\n\nRequested access:\n{}\n\nCove checks native compatibility before saving. Extensions requiring unsupported APIs will be declined.",offer.name,offer.version,offer.author,permissions);
+        let answer = unsafe {
+            MessageBoxW(
+                self.window.handle.hwnd().unwrap() as _,
+                chrome::wide(&message).as_ptr(),
+                chrome::wide("Install extension in Cove?").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        if answer != IDYES {
+            return;
+        }
+        self.installing.set(true);
+        self.panel.add.set_enabled(false);
+        self.window.set_text("Downloading extension — Cove Native");
+        let addons = self.addons.borrow().clone();
+        let tx = self.download_tx.clone();
+        let n = self.notice.sender();
+        std::thread::spawn(move || {
+            if tx
+                .send(cove_native::catalog::download(&offer, &addons))
+                .is_ok()
+            {
+                n.notice();
+            }
+        });
     }
     fn enter(&self, assets: bool) {
         if matches!(
@@ -728,6 +828,7 @@ impl Browser {
         self.window.set_text("Extensions — Cove Native");
         self.resize();
         self.redraw();
+        self.panel.search.set_focus();
     }
     fn manage_entry(&self, index: usize) {
         let Some(entry) = self
@@ -885,7 +986,12 @@ fn run() -> Result<(), nwg::NwgError> {
                     }
                     WM_DRAWITEM if l != 0 => {
                         let item = &*(l as *const DRAWITEMSTRUCT);
+                        let add_label = a.panel.add.text();
                         for (b, face) in [
+                            (&a.panel.add, chrome::Face::Action(&add_label)),
+                            (&a.panel.submit, chrome::Face::Action("Search")),
+                            (&a.panel.installed, chrome::Face::Action("My extensions")),
+                            (&a.panel.browse, chrome::Face::Bookmark("Browse add-ons")),
                             (&a.panel.install, chrome::Face::Action("Install from file…")),
                             (&a.panel.previous, chrome::Face::Glyph("←")),
                             (&a.panel.next, chrome::Face::Glyph("→")),
@@ -1094,6 +1200,20 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.star => a.toggle_bookmark(),
             OnButtonClick if handle == a.extensions => a.open_extensions(),
             OnButtonClick if handle == a.panel.install => a.import(),
+            OnButtonClick if handle == a.panel.submit => a.search_catalog(),
+            OnButtonClick if handle == a.panel.add => {
+                let offer = a.view.borrow().page.offer.clone();
+                if let Some(o) = offer {
+                    a.install_offer(o);
+                }
+            }
+            OnButtonClick if handle == a.panel.installed => a.open_extensions(),
+            OnButtonClick if handle == a.panel.browse => {
+                if !a.busy.get() {
+                    a.add_tab();
+                    a.navigate(cove_native::catalog::home(), None, false);
+                }
+            }
             OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {
                 a.panel.shift(handle == a.panel.next);
                 a.resize();
@@ -1173,6 +1293,10 @@ fn run() -> Result<(), nwg::NwgError> {
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
                 let key = msg.wParam as u16;
+                if key == 13 && msg.hwnd == app.panel.search.handle.hwnd().unwrap() as isize {
+                    app.search_catalog();
+                    continue;
+                }
                 if key == 13 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
                     app.enter(false);
                     continue;

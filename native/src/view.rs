@@ -75,7 +75,8 @@ impl View {
             .clamp(0, (self.height - visible).max(0));
     }
     pub fn link(&self, x: i32, y: i32) -> Option<Style> {
-        if x < 20 || x > self.width - 20 {
+        let margin = self.margin(self.width);
+        if x < margin || x > self.width - margin {
             return None;
         }
         let y = y + self.offset;
@@ -89,6 +90,13 @@ impl View {
             _ => None,
         }
     }
+    fn margin(&self, width: i32) -> i32 {
+        if self.page.catalog {
+            ((width - 760) / 2).max(20)
+        } else {
+            20
+        }
+    }
     pub unsafe fn paint(&mut self, hwnd: HWND) {
         let mut ps: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -97,7 +105,12 @@ impl View {
         }
         let mut client: RECT = zeroed();
         GetClientRect(hwnd, &mut client);
-        let brush = CreateSolidBrush(0x00242424);
+        let margin = self.margin(client.right);
+        let brush = CreateSolidBrush(if self.page.catalog {
+            0x001a1715
+        } else {
+            0x00242424
+        });
         FillRect(dc, &ps.rcPaint, brush);
         DeleteObject(brush);
         let saved = SaveDC(dc);
@@ -109,9 +122,9 @@ impl View {
             for (i, b) in self.page.blocks.iter().enumerate() {
                 let mut text: Vec<u16> = b.text.encode_utf16().collect();
                 let mut rect = RECT {
-                    left: 20,
+                    left: margin,
                     top: 0,
-                    right: (client.right - 20).max(40),
+                    right: (client.right - margin).max(40),
                     bottom: 0,
                 };
                 SelectObject(dc, self.font(i));
@@ -143,9 +156,9 @@ impl View {
                 ),
             );
             let mut rect = RECT {
-                left: 20,
+                left: margin,
                 top,
-                right: (client.right - 20).max(40),
+                right: (client.right - margin).max(40),
                 bottom: row.bottom - self.offset,
             };
             if let Some(color) = self.page.blocks[i].paint.background {

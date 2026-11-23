@@ -6,6 +6,11 @@ use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessa
 const HEADER: i32 = 107;
 const ROW: i32 = 66;
 pub struct Panel {
+    pub search: nwg::TextInput,
+    pub submit: nwg::Button,
+    pub add: nwg::Button,
+    pub browse: nwg::Button,
+    pub installed: nwg::Button,
     pub install: nwg::Button,
     pub previous: nwg::Button,
     pub next: nwg::Button,
@@ -14,19 +19,31 @@ pub struct Panel {
     amount: Cell<usize>,
 }
 fn inset(w: i32) -> i32 {
-    if w > 780 {
-        (w - 720) / 2
+    if w >= 760 {
+        194 + (w - 1020).max(0) / 2
     } else {
         16
     }
 }
 impl Panel {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
+        let mut search = Default::default();
+        nwg::TextInput::builder()
+            .parent(w)
+            .limit(100)
+            .placeholder_text(Some("Search addons.mozilla.org"))
+            .background_color(Some([32, 34, 35]))
+            .build(&mut search)?;
         let mut actions = Vec::new();
         for _ in 0..6 {
             actions.push(chrome::button(w, "Manage extension")?);
         }
         Ok(Self {
+            search,
+            submit: chrome::button(w, "Search")?,
+            add: chrome::button(w, "Add to Firefox")?,
+            browse: chrome::button(w, "Browse add-ons")?,
+            installed: chrome::button(w, "My extensions")?,
             install: chrome::button(w, "Install from file…")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
@@ -35,17 +52,64 @@ impl Panel {
             amount: Cell::new(1),
         })
     }
-    pub fn layout(&self, w: u32, h: u32, open: bool, entries: &[Entry]) {
+    pub fn layout(
+        &self,
+        w: u32,
+        h: u32,
+        open: bool,
+        catalog: bool,
+        offer: Option<&cove_native::catalog::Offer>,
+        entries: &[Entry],
+    ) {
         let w = w as i32;
         let left = inset(w);
-        let right = w - left;
-        let per = (((h as i32 - HEADER - 175) / ROW).clamp(1, self.actions.len() as i32)) as usize;
+        let right = w - if w >= 760 {
+            (w - 1020).max(0) / 2 + 20
+        } else {
+            16
+        };
+        let per = (((h as i32 - HEADER - 220) / ROW).clamp(1, self.actions.len() as i32)) as usize;
+        self.search.set_visible(open || catalog);
+        self.submit.set_visible(open || catalog);
+        self.add.set_visible(catalog && offer.is_some());
+        if open || catalog {
+            let start = if open { left } else { 16 };
+            let mut end = if open { right } else { w - 16 };
+            if catalog {
+                if let Some(offer) = offer {
+                    self.add
+                        .set_text(if entries.iter().any(|e| e.id == offer.guid) {
+                            "Manage extension"
+                        } else {
+                            "Add to Firefox"
+                        });
+                    self.add.set_position(end - 144, HEADER + 12);
+                    self.add.set_size(144, 30);
+                    end -= 152;
+                }
+            }
+            self.search.set_position(start, HEADER + 12);
+            self.search.set_size((end - start - 85).max(80) as u32, 30);
+            self.submit.set_position(end - 78, HEADER + 12);
+            self.submit.set_size(78, 30);
+        }
+        self.installed.set_visible(open && w >= 760);
+        self.browse.set_visible(open);
+        if open && w >= 760 {
+            self.installed.set_position(14, HEADER + 66);
+            self.installed.set_size(162, 34);
+            self.browse.set_position(14, HEADER + 105);
+            self.browse.set_size(162, 34);
+        } else if open {
+            self.browse.set_position(left, HEADER + 97);
+            self.browse.set_size(125, 28);
+        }
         self.amount.set(per);
         let first = self.first.get().min(entries.len().saturating_sub(per));
         self.first.set(first);
         self.install.set_visible(open);
         if open {
-            self.install.set_position(right - 140, HEADER + 22);
+            self.install.set_position(right - 140, HEADER + 61);
             self.install.set_size(140, 34);
         }
         for (i, b) in self.actions.iter().enumerate() {
@@ -53,7 +117,7 @@ impl Panel {
             let visible = open && i < per && e.is_some();
             b.set_visible(visible);
             if visible {
-                b.set_position(right - 51, HEADER + 153 + i as i32 * ROW);
+                b.set_position(right - 51, HEADER + 195 + i as i32 * ROW);
                 b.set_size(35, 30);
                 b.set_text(&format!("Manage {}", e.unwrap().name));
             }
@@ -62,7 +126,7 @@ impl Panel {
             let visible = open && entries.len() > per;
             b.set_visible(visible);
             if visible {
-                b.set_position(right - 84 + i as i32 * 42, HEADER + 106);
+                b.set_position(right - 84 + i as i32 * 42, HEADER + 148);
                 b.set_size(36, 28);
             }
         }
@@ -95,7 +159,12 @@ impl Panel {
             bottom: px(y2),
         };
         let left = inset(logical_width as i32);
-        let right = logical_width as i32 - left;
+        let right = logical_width as i32
+            - if logical_width >= 760 {
+                (logical_width as i32 - 1020).max(0) / 2 + 20
+            } else {
+                16
+            };
         let text = |s: &str, x, y, x2, y2, height, weight, color| {
             let font = CreateFontW(
                 -px(height),
@@ -126,28 +195,45 @@ impl Panel {
             SelectObject(dc, old);
             DeleteObject(font);
         };
-        Icon::Extensions.paint(dc, rect(left, 20, left + 38, 59), chrome::CYAN);
+        if logical_width >= 760 {
+            chrome::fill(
+                dc,
+                &rect(0, 0, 183, (r.bottom as f32 / scale) as i32),
+                0x00241f1c,
+            );
+            text("Add-ons Manager", 17, 12, 179, 49, 18, 600, 0x00f4efeb);
+        }
+        Icon::Extensions.paint(dc, rect(left, 58, left + 36, 96), chrome::CYAN);
         text(
-            "Extensions",
+            if logical_width >= 760 {
+                "Manage your extensions"
+            } else {
+                "Extensions"
+            },
             left + 48,
-            16,
+            53,
             right - 146,
-            60,
-            26,
+            99,
+            22,
             600,
             0x00f4efeb,
         );
-        chrome::fill(dc, &rect(left, 71, right, 98), 0x0028231f);
+        let summary_left = if logical_width >= 760 {
+            left
+        } else {
+            left + 131
+        };
+        chrome::fill(dc, &rect(summary_left, 103, right, 132), 0x0028231f);
         text(
             if filters {
                 "Site protection   ·   Community filters active"
             } else {
                 "Site protection   ·   No community filter pack loaded"
             },
-            left + 12,
-            71,
+            summary_left + 10,
+            103,
             right - 8,
-            98,
+            132,
             13,
             400,
             chrome::CYAN,
@@ -155,20 +241,20 @@ impl Panel {
         text(
             "Installed extensions",
             left,
-            107,
+            149,
             right - 90,
-            136,
+            178,
             16,
             600,
             0x00f4efeb,
         );
         if entries.is_empty() {
             text(
-                "Install a Firefox extension package (.xpi) to get started.",
+                "Find an extension above or install a local XPI file.",
                 left + 12,
-                145,
+                187,
                 right - 8,
-                191,
+                233,
                 14,
                 400,
                 0x00b9afaa,
@@ -180,7 +266,7 @@ impl Panel {
             .take(self.amount.get())
             .enumerate()
         {
-            let y = 143 + i as i32 * ROW;
+            let y = 185 + i as i32 * ROW;
             chrome::fill(dc, &rect(left, y, right, y + 59), 0x002c2724);
             text(
                 &e.name,

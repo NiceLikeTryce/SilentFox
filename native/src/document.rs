@@ -20,12 +20,16 @@ pub struct Block {
 }
 #[derive(Default)]
 pub struct Page {
+    pub offer: Option<std::sync::Arc<crate::catalog::Offer>>,
+    pub catalog: bool,
     pub blocks: Vec<Block>,
     pub border: Option<(i32, u32)>,
 }
 impl Page {
     pub fn message(text: &str) -> Self {
         Self {
+            catalog: false,
+            offer: None,
             border: None,
             blocks: vec![Block {
                 text: text.into(),
@@ -264,6 +268,9 @@ pub fn fetch_with_assets(
     for _ in 0..6 {
         if addons.blocked(&url) {
             return Err("A Firefox extension blocked this destination.".into());
+        }
+        if let Some(result) = crate::catalog::page(&url, &agent, addons) {
+            return result.map(|page| (url, page));
         }
         if let Some(watch) = crate::media::watch_url(&url) {
             let mut page = Page::message(
