@@ -1,10 +1,14 @@
 #![windows_subsystem = "windows"]
 mod view;
 use cove_native::{
-    document::{fetch, Page},
+    document::{fetch_with_assets, Page, Style},
     extensions::Addons,
 };
 use native_windows_gui as nwg;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     cell::{Cell, RefCell},
     mem::{size_of, zeroed},
@@ -15,6 +19,7 @@ use std::{
 };
 use url::Url;
 use view::View;
+type MediaResult = (Arc<AtomicBool>, Result<(), String>);
 use windows_sys::Win32::{
     Foundation::RECT, Graphics::Gdi::InvalidateRect, UI::WindowsAndMessaging::*,
 };
@@ -24,6 +29,7 @@ struct Browser {
     address: nwg::TextInput,
     back: nwg::Button,
     go: nwg::Button,
+    assets: nwg::Button,
     extension: nwg::Button,
     canvas: nwg::ExternCanvas,
     notice: nwg::Notice,
@@ -34,6 +40,9 @@ struct Browser {
     send: mpsc::Sender<Result<(Url, Page), String>>,
     receive: mpsc::Receiver<Result<(Url, Page), String>>,
     returning: Cell<bool>,
+    media: RefCell<Option<Arc<AtomicBool>>>,
+    media_tx: mpsc::Sender<MediaResult>,
+    media_rx: mpsc::Receiver<MediaResult>,
 }
 impl Browser {
     fn new() -> Result<Self, nwg::NwgError> {
@@ -64,14 +73,17 @@ impl Browser {
         let mut notice = Default::default();
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
         let (send, receive) = mpsc::channel();
+        let (media_tx, media_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
+        let assets = button("Go + site assets")?;
         let extension = button("Load XPI")?;
         let app = Self {
             window,
             address,
             back,
             go,
+            assets,
             extension,
             canvas,
             notice,
@@ -82,6 +94,9 @@ impl Browser {
             send,
             receive,
             returning: Cell::new(false),
+            media: RefCell::new(None),
+            media_tx,
+            media_rx,
         };
         app.resize();
         app.back.set_enabled(false);
@@ -93,9 +108,11 @@ impl Browser {
         self.back.set_position(8, 8);
         self.back.set_size(56, 30);
         self.address.set_position(70, 8);
-        self.address.set_size(w.saturating_sub(241).max(20), 30);
-        self.go.set_position(w as i32 - 164, 8);
+        self.address.set_size(w.saturating_sub(365).max(20), 30);
+        self.go.set_position(w as i32 - 288, 8);
         self.go.set_size(52, 30);
+        self.assets.set_position(w as i32 - 230, 8);
+        self.assets.set_size(118, 30);
         self.extension.set_position(w as i32 - 106, 8);
         self.extension.set_size(98, 30);
         self.canvas.set_position(0, 46);
@@ -110,11 +127,13 @@ impl Browser {
         self.view.borrow_mut().replace(Page::message(text));
         self.redraw();
     }
-    fn navigate(&self, url: Url, back: bool) {
+    fn navigate(&self, url: Url, back: bool, assets: bool) {
+        self.stop_video();
         if self.busy.replace(true) {
             return;
         }
         self.go.set_enabled(false);
+        self.assets.set_enabled(false);
         self.back.set_enabled(false);
         self.returning.set(back);
         self.address.set_text(url.as_str());
@@ -124,16 +143,32 @@ impl Browser {
         let sender = self.send.clone();
         let notify = self.notice.sender();
         std::thread::spawn(move || {
-            let _ = sender.send(fetch(url, &addons));
+            let _ = sender.send(fetch_with_assets(url, &addons, assets));
             notify.notice();
         });
     }
     fn arrived(&self) {
+        while let Ok((id, result)) = self.media_rx.try_recv() {
+            if self
+                .media
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &id))
+            {
+                self.stop_video();
+                if let Err(err) = result {
+                    self.message(&err);
+                } else {
+                    self.redraw();
+                }
+            }
+        }
         let Ok(result) = self.receive.try_recv() else {
             return;
         };
         self.busy.set(false);
         self.go.set_enabled(true);
+        self.assets.set_enabled(true);
         self.window.set_text("Cove Native");
         match result {
             Ok((url, page)) => {
@@ -159,12 +194,44 @@ impl Browser {
         }
         self.back.set_enabled(self.history.borrow().len() > 1);
     }
-    fn enter(&self) {
+    fn enter(&self, assets: bool) {
         let address = self.addons.borrow().address(&self.address.text());
         match address {
-            Ok(url) => self.navigate(url, false),
+            Ok(url) => self.navigate(url, false, assets),
             Err(e) => self.message(&e),
         }
+    }
+    fn stop_video(&self) {
+        if let Some(id) = self.media.borrow_mut().take() {
+            id.store(true, Ordering::Release);
+            self.back.set_text("Back");
+            self.back.set_enabled(self.history.borrow().len() > 1);
+            self.redraw();
+        }
+    }
+    fn play_video(&self, url: Url) {
+        if self.media.borrow().is_some() || self.busy.get() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(parent) = exe.parent() else { return };
+        let folder = parent.join("cove-media");
+        let id = Arc::new(AtomicBool::new(false));
+        *self.media.borrow_mut() = Some(id.clone());
+        self.back.set_text("Stop");
+        self.back.set_enabled(true);
+        let sender = self.media_tx.clone();
+        let notice = self.notice.sender();
+        let hwnd = self.canvas.handle.hwnd().unwrap() as isize;
+        let addons = self.addons.borrow().clone();
+        std::thread::spawn(move || {
+            let result = cove_native::media::play(&url, &folder, hwnd, &addons, &id);
+            if sender.send((id, result)).is_ok() {
+                notice.notice();
+            }
+        });
     }
     fn import(&self) {
         let mut dialog = nwg::FileDialog::default();
@@ -242,8 +309,10 @@ fn run() -> Result<(), nwg::NwgError> {
                     .view
                     .borrow()
                     .link(l as i16 as i32, (l >> 16) as i16 as i32);
-                if let Some(url) = link {
-                    a.navigate(url, false);
+                match link {
+                    Some(Style::Link(url)) => a.navigate((*url).clone(), false, false),
+                    Some(Style::Play(url)) => a.play_video((*url).clone()),
+                    _ => {}
                 }
                 Some(0)
             }
@@ -254,16 +323,24 @@ fn run() -> Result<(), nwg::NwgError> {
     let events = nwg::full_bind_event_handler(&app.window.handle, move |event, _, handle| {
         use nwg::Event::*;
         match event {
-            OnWindowClose => nwg::stop_thread_dispatch(),
+            OnWindowClose => {
+                a.stop_video();
+                nwg::stop_thread_dispatch()
+            }
             OnResize if handle == a.window => a.resize(),
             OnNotice if handle == a.notice => a.arrived(),
-            OnButtonClick if handle == a.go => a.enter(),
-            OnKeyEnter if handle == a.address => a.enter(),
+            OnButtonClick if handle == a.go => a.enter(false),
+            OnButtonClick if handle == a.assets => a.enter(true),
+            OnKeyEnter if handle == a.address => a.enter(false),
             OnButtonClick if handle == a.extension => a.import(),
             OnButtonClick if handle == a.back => {
+                if a.media.borrow().is_some() {
+                    a.stop_video();
+                    return;
+                }
                 let previous = a.history.borrow().iter().rev().nth(1).cloned();
                 if let Some(url) = previous {
-                    a.navigate(url, true);
+                    a.navigate(url, true, false);
                 }
             }
             _ => {}
@@ -271,7 +348,7 @@ fn run() -> Result<(), nwg::NwgError> {
     });
     if let Some(arg) = std::env::args().nth(1) {
         app.address.set_text(&arg);
-        app.enter();
+        app.enter(false);
     }
     nwg::dispatch_thread_events();
     nwg::unbind_event_handler(&events);

@@ -8,6 +8,7 @@ use url::Url;
 pub enum Style {
     Heading,
     Link(std::sync::Arc<Url>),
+    Play(std::sync::Arc<Url>),
     #[default]
     Text,
 }
@@ -15,6 +16,7 @@ pub enum Style {
 pub struct Block {
     pub text: String,
     pub style: Style,
+    pub paint: crate::styling::Paint,
 }
 #[derive(Default)]
 pub struct Page {
@@ -26,6 +28,7 @@ impl Page {
             blocks: vec![Block {
                 text: text.into(),
                 style: Style::Text,
+                ..Default::default()
             }],
         }
     }
@@ -37,13 +40,54 @@ fn flush(page: &mut Page, block: &mut Block) {
         page.blocks.push(Block {
             text,
             style: block.style.clone(),
+            paint: block.paint,
         });
     }
     block.text.clear();
 }
 
 pub fn render(html: &str, url: &Url) -> Page {
+    render_page(html, url, true, &Addons::default(), None)
+}
+fn render_page(
+    html: &str,
+    url: &Url,
+    scripts: bool,
+    addons: &Addons,
+    asset_agent: Option<&ureq::Agent>,
+) -> Page {
     let dom = Html::parse_document(html);
+    let hidden_nodes = addons.hidden_nodes(url, &dom);
+    let allow_inline = scripts
+        && !dom
+            .select(&Selector::parse("meta[http-equiv]").unwrap())
+            .any(|e| {
+                e.attr("http-equiv")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
+            });
+    let assets = asset_agent
+        .filter(|_| allow_inline)
+        .map(|a| crate::assets::load(&dom, url, addons, a))
+        .unwrap_or_default();
+    let mut updates = if allow_inline {
+        crate::scripting::changes(&dom, &assets)
+    } else {
+        Default::default()
+    };
+    let mut sheet = simplecss::StyleSheet::new();
+    let mut css_bytes = 0;
+    for el in dom.select(&Selector::parse("style:not([media]),link[href]").unwrap()) {
+        for s in el.text().chain(assets.get(&el.id()).map(String::as_str)) {
+            css_bytes += s.len();
+            if allow_inline
+                && css_bytes <= 32768
+                && sheet.rules.len() < 256
+                && s.split('{').all(|part| part.len() < 2048)
+            {
+                sheet.parse_more(s);
+            }
+        }
+    }
     let body = dom
         .select(&Selector::parse("body").unwrap())
         .next()
@@ -57,6 +101,7 @@ pub fn render(html: &str, url: &Url) -> Page {
             page.blocks.push(Block {
                 text: "Page display limit reached.".into(),
                 style: Style::Text,
+                ..Default::default()
             });
             break;
         }
@@ -73,32 +118,48 @@ pub fn render(html: &str, url: &Url) -> Page {
                             tag,
                             "script" | "style" | "iframe" | "template" | "svg" | "canvas" | "head"
                         ) || e.attr("hidden").is_some()
+                            || hidden_nodes.contains(&n.id())
                         {
                             skipped = 1;
                             continue;
                         }
-                        let boundary = matches!(
-                            tag,
-                            "p" | "div"
-                                | "section"
-                                | "article"
-                                | "li"
-                                | "tr"
-                                | "br"
-                                | "pre"
-                                | "blockquote"
-                                | "h1"
-                                | "h2"
-                                | "h3"
-                                | "h4"
-                                | "h5"
-                                | "h6"
-                                | "a"
-                        );
-                        parents.push((boundary, block.style.clone()));
+                        let (paint, hidden) = if allow_inline {
+                            crate::styling::compute(
+                                &sheet,
+                                scraper::ElementRef::wrap(n).unwrap(),
+                                block.paint,
+                            )
+                        } else {
+                            (block.paint, false)
+                        };
+                        if hidden {
+                            skipped = 1;
+                            continue;
+                        }
+                        let boundary = paint != block.paint
+                            || matches!(
+                                tag,
+                                "p" | "div"
+                                    | "section"
+                                    | "article"
+                                    | "li"
+                                    | "tr"
+                                    | "br"
+                                    | "pre"
+                                    | "blockquote"
+                                    | "h1"
+                                    | "h2"
+                                    | "h3"
+                                    | "h4"
+                                    | "h5"
+                                    | "h6"
+                                    | "a"
+                            );
+                        parents.push((boundary, block.style.clone(), block.paint));
                         if boundary {
                             flush(&mut page, &mut block);
                         }
+                        block.paint = paint;
                         match tag {
                             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => block.style = Style::Heading,
                             "a" => {
@@ -116,6 +177,16 @@ pub fn render(html: &str, url: &Url) -> Page {
                             }
                             _ => {}
                         }
+                        if let Some(text) = e.attr("id").and_then(|id| updates.remove(id)) {
+                            block.text.push_str(&text);
+                            if boundary {
+                                flush(&mut page, &mut block);
+                            }
+                            let (_, style, paint) = parents.pop().unwrap();
+                            block.style = style;
+                            block.paint = paint;
+                            skipped = 1;
+                        }
                     }
                     Node::Text(t) => block.text.push_str(&t.text),
                     _ => {}
@@ -127,11 +198,12 @@ pub fn render(html: &str, url: &Url) -> Page {
                     continue;
                 }
                 if n.value().is_element() {
-                    if let Some((boundary, style)) = parents.pop() {
+                    if let Some((boundary, style, paint)) = parents.pop() {
                         if boundary {
                             flush(&mut page, &mut block);
                         }
                         block.style = style;
+                        block.paint = paint;
                     }
                 }
             }
@@ -144,7 +216,14 @@ pub fn render(html: &str, url: &Url) -> Page {
     page
 }
 
-pub fn fetch(mut url: Url, addons: &Addons) -> Result<(Url, Page), String> {
+pub fn fetch(url: Url, addons: &Addons) -> Result<(Url, Page), String> {
+    fetch_with_assets(url, addons, false)
+}
+pub fn fetch_with_assets(
+    mut url: Url,
+    addons: &Addons,
+    load_assets: bool,
+) -> Result<(Url, Page), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
@@ -155,6 +234,17 @@ pub fn fetch(mut url: Url, addons: &Addons) -> Result<(Url, Page), String> {
     for _ in 0..6 {
         if addons.blocked(&url) {
             return Err("A Firefox extension blocked this destination.".into());
+        }
+        if let Some(watch) = crate::media::watch_url(&url) {
+            let mut page = Page::message(
+                "Playback connects to YouTube and its video CDN using the local media helpers.",
+            );
+            page.blocks.push(Block {
+                text: "Play YouTube video".into(),
+                style: Style::Play(watch.into()),
+                ..Default::default()
+            });
+            return Ok((url, page));
         }
         let mut response = agent
             .get(&url[..url::Position::AfterQuery])
@@ -175,6 +265,7 @@ pub fn fetch(mut url: Url, addons: &Addons) -> Result<(Url, Page), String> {
                 page.blocks.push(Block {
                     text: next.to_string(),
                     style: Style::Link(next.into()),
+                    ..Default::default()
                 });
                 return Ok((url, page));
             }
@@ -197,6 +288,7 @@ pub fn fetch(mut url: Url, addons: &Addons) -> Result<(Url, Page), String> {
         ) {
             return Err(format!("Unsupported page type: {mime}"));
         }
+        let scripts = !response.headers().contains_key("Content-Security-Policy");
         let bytes = response
             .body_mut()
             .with_config()
@@ -207,7 +299,13 @@ pub fn fetch(mut url: Url, addons: &Addons) -> Result<(Url, Page), String> {
         let page = if mime == "text/plain" {
             Page::message(&content)
         } else {
-            render(&content, &url)
+            render_page(
+                &content,
+                &url,
+                scripts,
+                addons,
+                load_assets.then_some(&agent),
+            )
         };
         return Ok((url, page));
     }

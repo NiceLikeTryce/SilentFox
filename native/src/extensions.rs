@@ -6,18 +6,72 @@ use zip::ZipArchive;
 
 #[derive(Default, Clone)]
 pub struct Addons {
+    filters: Option<std::sync::Arc<adblock::Engine>>,
     providers: Vec<(String, String)>,
     domains: Vec<String>,
+    hosts: std::sync::Arc<std::collections::HashSet<String>>,
 }
 impl Addons {
+    pub fn network_blocked(&self, url: &Url, source: &Url, kind: &str) -> bool {
+        self.filters.as_ref().is_some_and(|engine| {
+            adblock::request::Request::new(url.as_str(), source.as_str(), kind, "GET")
+                .is_ok_and(|req| engine.check_network_request(&req).should_block())
+        })
+    }
+    pub fn hidden_nodes(
+        &self,
+        url: &Url,
+        dom: &scraper::Html,
+    ) -> std::collections::HashSet<ego_tree::NodeId> {
+        let mut hidden = std::collections::HashSet::new();
+        let Some(engine) = self.filters.as_ref() else {
+            return hidden;
+        };
+        let resources = engine.url_cosmetic_resources(url.as_str());
+        let mut selectors = resources.hide_selectors.into_iter().collect::<Vec<_>>();
+        if !resources.generichide {
+            let mut ids = std::collections::BTreeSet::new();
+            let mut classes = std::collections::BTreeSet::new();
+            for el in dom
+                .select(&scraper::Selector::parse("[class], [id]").unwrap())
+                .take(4096)
+            {
+                ids.extend(el.value().id());
+                classes.extend(el.value().classes().take(32));
+            }
+            selectors.extend(engine.hidden_class_id_selectors(classes, ids, &resources.exceptions));
+        }
+        selectors.sort_unstable();
+        selectors.dedup();
+        for s in selectors.into_iter().filter(|s| s.len() <= 256).take(256) {
+            if let Ok(selector) = scraper::Selector::parse(&s) {
+                hidden.extend(dom.select(&selector).map(|el| el.id()));
+            }
+        }
+        hidden
+    }
     pub fn blocked(&self, url: &Url) -> bool {
         let host = url.host_str().unwrap_or("").trim_end_matches('.');
-        self.domains.iter().any(|d| {
-            host == d
-                || host
-                    .strip_suffix(d)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        })
+        self.network_blocked(url, url, "document")
+            || self.host_blocked(url)
+            || self.domains.iter().any(|d| {
+                host == d
+                    || host
+                        .strip_suffix(d)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    }
+    pub(crate) fn host_blocked(&self, url: &Url) -> bool {
+        let mut host = url.host_str().unwrap_or("").trim_end_matches('.');
+        loop {
+            if self.hosts.contains(host) {
+                return true;
+            }
+            let Some((_, parent)) = host.split_once('.') else {
+                return false;
+            };
+            host = parent;
+        }
     }
     pub fn address(&self, input: &str) -> Result<Url, String> {
         if let Some((key, terms)) = input.trim().split_once(' ') {
@@ -40,6 +94,62 @@ impl Addons {
         }
         let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
         let manifest = json_entry(&mut zip, "manifest.json")?;
+        if manifest
+            .pointer("/browser_specific_settings/gecko/id")
+            .or_else(|| manifest.pointer("/applications/gecko/id"))
+            .and_then(Value::as_str)
+            == Some("uBlock0@raymondhill.net")
+        {
+            let entry = zip
+                .by_name("assets/thirdparties/pgl.yoyo.org/as/serverlist")
+                .map_err(|_| "This uBlock package has no bundled Peter Lowe host list.")?;
+            let mut list = String::new();
+            entry
+                .take(524289)
+                .read_to_string(&mut list)
+                .map_err(|e| e.to_string())?;
+            if list.len() > 524288 {
+                return Err("Host list exceeds the size limit.".into());
+            }
+            let mut domains = Vec::new();
+            for line in list.lines() {
+                let mut parts = line.split('#').next().unwrap_or("").split_whitespace();
+                if !matches!(parts.next(), Some("127.0.0.1" | "0.0.0.0")) {
+                    continue;
+                }
+                for host in parts {
+                    if let Ok(url::Host::Domain(d)) = url::Host::parse(host) {
+                        domains.push(d)
+                    }
+                }
+            }
+            domains.sort_unstable();
+            domains.dedup();
+            if domains.len() > 20000 {
+                return Err("Too many domain rules.".into());
+            }
+            let mut filters = adblock::lists::FilterSet::new(false);
+            for path in [
+                "assets/thirdparties/easylist/easylist.txt",
+                "assets/thirdparties/easylist/easyprivacy.txt",
+            ] {
+                let entry = zip.by_name(path).map_err(|_| format!("Missing {path}"))?;
+                let mut rules = String::new();
+                entry
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_string(&mut rules)
+                    .map_err(|e| e.to_string())?;
+                if rules.len() > 4 * 1024 * 1024 {
+                    return Err("Filter list exceeds 4 MiB.".into());
+                }
+                filters.add_filter_list(rules, Default::default());
+            }
+            self.filters = Some(std::sync::Arc::new(adblock::Engine::new_with_filter_set(
+                filters,
+            )));
+            self.hosts = std::sync::Arc::new(domains.into_iter().collect());
+            return Ok("Imported EasyList, EasyPrivacy and the Peter Lowe host list into Cove’s native filter engine. The full uBlock Origin extension and dashboard are inactive.".into());
+        }
         let obj = manifest.as_object().ok_or("Invalid manifest.")?;
         for key in obj.keys() {
             if !matches!(

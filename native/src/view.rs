@@ -1,6 +1,6 @@
 use cove_native::document::{Page, Style};
+use cove_native::styling::Alignment;
 use std::mem::{size_of, zeroed};
-use url::Url;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::*,
@@ -21,6 +21,7 @@ pub struct View {
     pub offset: i32,
     regular: HFONT,
     heading: HFONT,
+    bold: HFONT,
 }
 impl View {
     pub fn new() -> Self {
@@ -50,6 +51,7 @@ impl View {
             offset: 0,
             regular: font(-18, 400),
             heading: font(-25, 600),
+            bold: font(-18, 650),
         }
     }
     pub fn replace(&mut self, page: Page) {
@@ -60,6 +62,8 @@ impl View {
     fn font(&self, index: usize) -> HFONT {
         if self.page.blocks[index].style == Style::Heading {
             self.heading
+        } else if self.page.blocks[index].paint.bold {
+            self.bold
         } else {
             self.regular
         }
@@ -70,7 +74,7 @@ impl View {
             .saturating_add(delta)
             .clamp(0, (self.height - visible).max(0));
     }
-    pub fn link(&self, x: i32, y: i32) -> Option<Url> {
+    pub fn link(&self, x: i32, y: i32) -> Option<Style> {
         if x < 20 || x > self.width - 20 {
             return None;
         }
@@ -81,7 +85,7 @@ impl View {
             return None;
         }
         match &self.page.blocks[i].style {
-            Style::Link(url) => Some((**url).clone()),
+            s @ (Style::Link(_) | Style::Play(_)) => Some(s.clone()),
             _ => None,
         }
     }
@@ -130,11 +134,13 @@ impl View {
             SelectObject(dc, self.font(i));
             SetTextColor(
                 dc,
-                if matches!(self.page.blocks[i].style, Style::Link(_)) {
-                    0x00ffcc85
-                } else {
-                    0x00f3f3f3
-                },
+                self.page.blocks[i].paint.color.unwrap_or(
+                    if matches!(self.page.blocks[i].style, Style::Link(_) | Style::Play(_)) {
+                        0x00ffcc85
+                    } else {
+                        0x00f3f3f3
+                    },
+                ),
             );
             let mut rect = RECT {
                 left: 20,
@@ -142,12 +148,22 @@ impl View {
                 right: (client.right - 20).max(40),
                 bottom: row.bottom - self.offset,
             };
+            if let Some(color) = self.page.blocks[i].paint.background {
+                let brush = CreateSolidBrush(color);
+                FillRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+            let alignment = match self.page.blocks[i].paint.alignment {
+                Alignment::Left => DT_LEFT,
+                Alignment::Center => DT_CENTER,
+                Alignment::Right => DT_RIGHT,
+            };
             DrawTextW(
                 dc,
                 row.text.as_ptr(),
                 row.text.len() as i32,
                 &mut rect,
-                FLAGS,
+                FLAGS | alignment,
             );
         }
         let info = SCROLLINFO {
@@ -169,6 +185,7 @@ impl Drop for View {
         unsafe {
             DeleteObject(self.regular);
             DeleteObject(self.heading);
+            DeleteObject(self.bold);
         }
     }
 }

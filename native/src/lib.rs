@@ -1,6 +1,10 @@
 use url::Url;
+mod assets;
 pub mod document;
 pub mod extensions;
+pub mod media;
+mod scripting;
+pub mod styling;
 
 /// Resolve an address-bar entry or a link from the displayed document.
 pub fn destination(input: &str, document: Option<&Url>) -> Result<Url, &'static str> {
