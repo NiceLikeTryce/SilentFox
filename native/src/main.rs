@@ -8,6 +8,7 @@ use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
 mod engine;
+mod gecko_packages;
 #[path = "../../src/gecko_switch.rs"]
 mod gecko_switch;
 mod icons;
@@ -58,10 +59,25 @@ impl Drop for PopupTarget {
 }
 enum Destination {
     Address(Url),
-    Dashboard,
     Popup(PopupTarget),
 }
+enum WebJob {
+    Restore,
+    Change(String, Option<bool>),
+    Install(tempfile::TempDir, webpackages::Installed),
+}
+impl WebJob {
+    fn run(self, w: &engine::Tab, events: engine::Events) -> Result<(), String> {
+        match self {
+            Self::Restore => w.restore_bundled(events),
+            Self::Change(id, on) => w.change_package(id, on, events),
+            Self::Install(dir, record) => w.install_package(dir, record, events),
+        }
+    }
+}
+type Offers = Result<Vec<cove_native::catalog::Offer>, String>;
 type CheckedPackage = (
+    bool,
     Arc<cove_native::catalog::Offer>,
     Result<(tempfile::NamedTempFile, bool, Option<serde_json::Value>), String>,
 );
@@ -113,7 +129,9 @@ struct Browser {
     panel: manager::Panel,
     packages: RefCell<packages::Packages>,
     installing: Cell<bool>,
-    switch_job: RefCell<Option<(String, Option<bool>)>>,
+    switch_job: RefCell<Option<WebJob>>,
+    catalog_tx: mpsc::Sender<Offers>,
+    catalog_rx: mpsc::Receiver<Offers>,
     switch_web: RefCell<Option<Rc<engine::Tab>>>,
     download_tx: mpsc::Sender<CheckedPackage>,
     download_rx: mpsc::Receiver<CheckedPackage>,
@@ -173,6 +191,7 @@ impl Browser {
         let (media_tx, media_rx) = mpsc::channel();
         let (download_tx, download_rx) = mpsc::channel();
         let (offer_tx, offer_rx) = mpsc::channel();
+        let (catalog_tx, catalog_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
         let forward = button("Forward")?;
@@ -226,6 +245,8 @@ impl Browser {
             packages: RefCell::new(packages::Packages::new(directory)),
             installing: Cell::new(false),
             switch_job: Default::default(),
+            catalog_tx,
+            catalog_rx,
             switch_web: Default::default(),
             download_tx,
             download_rx,
@@ -441,11 +462,20 @@ impl Browser {
             &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
+        self.panel.find.set_enabled(!self.installing.get());
+        self.panel.install.set_enabled(!self.installing.get());
         for (i, button) in self.panel.switches.iter().enumerate() {
             let rows = self.extension_rows.borrow();
             if let Some(row) = rows.get(self.panel.first.get() + i) {
+                self.panel.actions[i].set_enabled(
+                    !self.installing.get()
+                        && !row.status.ends_with("Removal queued")
+                        && !(private_window()
+                            && (row.key.starts_with("engine:") || row.key == "web:ubo")),
+                );
                 button.set_enabled(
                     !self.installing.get()
+                        && !row.status.ends_with(" queued")
                         && !(private_window()
                             && (row.key.starts_with("engine:") || row.key == "web:ubo")),
                 );
@@ -614,10 +644,6 @@ impl Browser {
                 web.visible(active);
                 match target {
                     Destination::Address(u) => web.navigate(&u),
-                    Destination::Dashboard => web
-                        .dashboard()
-                        .ok_or_else(|| "uBlock Origin is unavailable in this window.".to_string())
-                        .and_then(|u| web.navigate(&u)),
                     Destination::Popup(p) => unsafe {
                         p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
                     },
@@ -651,10 +677,10 @@ impl Browser {
         if let Event::Ready(token, result) = event {
             if token == 0 {
                 let job = self.switch_job.borrow_mut().take();
-                if let Some((id, on)) = job {
+                if let Some(job) = job {
                     let outcome = result.and_then(|w| {
                         self.switch_web.replace(Some(w.clone()));
-                        w.change_package(id, on, self.web_events.clone())
+                        job.run(&w, self.web_events.clone())
                     });
                     if let Err(e) = outcome {
                         self.switch_web.borrow_mut().take();
@@ -812,6 +838,44 @@ impl Browser {
         });
     }
     fn arrived(&self) {
+        if let Ok(result) = self.catalog_rx.try_recv() {
+            self.installing.set(false);
+            if self.is_manager() {
+                match result {
+                    Ok(offers) if !offers.is_empty() => {
+                        let items = offers
+                            .iter()
+                            .map(|o| {
+                                (
+                                    format!("{}   ·   {}   ·   {}", o.name, o.author, o.version),
+                                    o.guid.clone(),
+                                )
+                            })
+                            .collect();
+                        match dialogs::choose(
+                            &self.window,
+                            "Add add-on from Mozilla",
+                            items,
+                            "Select",
+                        ) {
+                            Ok(Some(id)) => {
+                                if let Some(o) = offers.into_iter().find(|o| o.guid == id) {
+                                    self.install_offer(Arc::new(o))
+                                }
+                            }
+                            Ok(None) => {
+                                self.panel.status.replace(String::new());
+                            }
+                            Err(e) => self.extension_status(&e.to_string()),
+                        }
+                    }
+                    Ok(_) => self.extension_status("No matching add-ons found."),
+                    Err(e) => self.extension_status(&e),
+                }
+            }
+            self.resize();
+            self.redraw();
+        }
         while let Ok((id, listing, result)) = self.offer_rx.try_recv() {
             self.installing.set(false);
             if self.current_web().is_some_and(|w| {
@@ -821,15 +885,6 @@ impl Browser {
             }) {
                 match result {
                     Ok(offer) => self.install_offer(offer),
-                    Err(e) if e.contains("limits") && self.firefox_edition().is_some() => {
-                        let name = listing
-                            .path()
-                            .trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("add-on");
-                        self.confirm_package(Path::new(""), name, &[], false, Some(&listing), None);
-                    }
                     Err(e) => self.extension_status(&e),
                 }
             }
@@ -837,28 +892,31 @@ impl Browser {
         while let Ok(event) = self.web_rx.try_recv() {
             self.handle_web(event);
         }
-        if let Ok((offer, result)) = self.download_rx.try_recv() {
+        if let Ok((manager_request, offer, result)) = self.download_rx.try_recv() {
             self.installing.set(false);
             match result {
                 Ok((package, supported, web_manifest)) => {
-                    if self.current_listing().as_ref().is_some_and(|u| {
-                        u.path().trim_end_matches('/').rsplit('/').next()
-                            == offer
-                                .listing
-                                .path()
-                                .trim_end_matches('/')
-                                .rsplit('/')
-                                .next()
-                    }) {
+                    if (manager_request && self.is_manager())
+                        || (!manager_request
+                            && self.current_listing().as_ref().is_some_and(|u| {
+                                u.path().trim_end_matches('/').rsplit('/').next()
+                                    == offer
+                                        .listing
+                                        .path()
+                                        .trim_end_matches('/')
+                                        .rsplit('/')
+                                        .next()
+                            }))
+                    {
                         self.confirm_package(
                             package.path(),
                             &offer.name,
                             &offer.permissions,
                             supported,
-                            Some(&offer.listing),
+                            Some(offer.as_ref()),
                             web_manifest
                                 .as_ref()
-                                .filter(|_| !private_window() && self.current_web().is_some())
+                                .filter(|_| !private_window())
                                 .map(|m| (m, offer.as_ref())),
                         );
                     }
@@ -951,7 +1009,25 @@ impl Browser {
             }
         }
         if self.is_manager() {
-            self.add_tab();
+            if self.installing.replace(true) {
+                return;
+            }
+            self.panel
+                .status
+                .replace("Searching Mozilla Add-ons…".into());
+            self.redraw();
+            let tx = self.catalog_tx.clone();
+            let n = self.notice.sender();
+            let addons = self.addons.borrow().clone();
+            std::thread::spawn(move || {
+                if tx
+                    .send(cove_native::catalog::find_offers(q.trim(), &addons))
+                    .is_ok()
+                {
+                    n.notice()
+                }
+            });
+            return;
         }
         self.navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
     }
@@ -959,19 +1035,37 @@ impl Browser {
         if self.installing.get() {
             return;
         }
-        self.refresh_rows();
-        if self
-            .extension_rows
-            .borrow()
-            .iter()
-            .any(|e| e.id == offer.guid && !e.key.starts_with("gecko:"))
+        if offer.guid == "uBlock0@raymondhill.net"
+            && !private_window()
+            && webpackages::bundled_removed()
+            && std::env::current_exe().is_ok_and(|p| {
+                ["uBlock0.chromium", "uBlock0.package"].iter().any(|name| {
+                    p.with_file_name("full-extensions")
+                        .join(name)
+                        .join("manifest.json")
+                        .is_file()
+                })
+            })
         {
-            self.open_extensions();
+            if unsafe {
+                MessageBoxW(
+                    self.window.handle.hwnd().unwrap() as _,
+                    chrome::wide("Add the bundled uBlock Origin back to Cove web tabs?").as_ptr(),
+                    chrome::wide("Restore add-on").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2,
+                )
+            } == IDYES
+            {
+                self.manage_web(WebJob::Restore)
+            }
             return;
         }
+        self.refresh_rows();
+
         self.installing.set(true);
         self.panel.add.set_enabled(false);
         let addons = self.addons.borrow().clone();
+        let manager_request = self.is_manager();
         let tx = self.download_tx.clone();
         let n = self.notice.sender();
         std::thread::spawn(move || {
@@ -981,7 +1075,7 @@ impl Browser {
                 let manifest = webpackages::web_manifest(temp.path());
                 Ok((temp, supported, manifest))
             });
-            if tx.send((offer, result)).is_ok() {
+            if tx.send((manager_request, offer, result)).is_ok() {
                 n.notice()
             }
         });
@@ -998,13 +1092,33 @@ impl Browser {
         name: &str,
         permissions: &[String],
         reader: bool,
-        listing: Option<&Url>,
+        offer: Option<&cove_native::catalog::Offer>,
         web_package: Option<(&serde_json::Value, &cove_native::catalog::Offer)>,
     ) {
-        let edition = self.firefox_edition();
+        let installed = self.extension_rows.borrow();
+        let has = |prefix: &str| {
+            offer.is_some_and(|o| {
+                installed.iter().any(|r| {
+                    r.id == o.guid
+                        && r.key.starts_with(prefix)
+                        && !r.status.ends_with("Removal queued")
+                })
+            })
+        };
+        let reader = reader
+            && !offer.is_some_and(|o| {
+                self.packages
+                    .borrow()
+                    .entries
+                    .iter()
+                    .any(|e| e.id == o.guid)
+            });
+        let web_package = web_package.filter(|_| !has("engine:"));
+        let edition = self.firefox_edition().filter(|_| !has("gecko:"));
+        drop(installed);
         if !reader && web_package.is_none() && edition.is_none() {
             self.extension_status(
-                "This add-on needs Cove Firefox Edition. Install that edition to use it.",
+                "No additional compatible installation destination is available. Check My extensions.",
             );
             return;
         }
@@ -1021,11 +1135,10 @@ impl Browser {
         );
         match action {
             Ok(dialogs::Choice::Web) => {
-                if let (Some((manifest, offer)), Some(web)) = (web_package, self.current_web()) {
-                    self.installing.set(true);
-                    let result = webpackages::prepare(path, manifest).and_then(|folder| {
-                        web.install_package(
-                            folder,
+                if let Some((manifest, offer)) = web_package {
+                    match webpackages::prepare(path, manifest) {
+                        Ok(dir) => self.manage_web(WebJob::Install(
+                            dir,
                             webpackages::Installed {
                                 id: String::new(),
                                 guid: offer.guid.clone(),
@@ -1034,12 +1147,8 @@ impl Browser {
                                 enabled: false,
                                 folder: String::new(),
                             },
-                            self.web_events.clone(),
-                        )
-                    });
-                    if let Err(e) = result {
-                        self.installing.set(false);
-                        self.extension_status(&e)
+                        )),
+                        Err(e) => self.extension_status(&e),
                     }
                 }
             }
@@ -1054,21 +1163,17 @@ impl Browser {
                 }
             }
             Ok(dialogs::Choice::Firefox) => {
-                if let Some(launcher) = edition {
-                    let mut command = std::process::Command::new(launcher);
-                    command.arg("--new-tab");
-                    if let Some(u) = listing {
-                        command.arg(u.as_str());
-                    } else {
-                        command.arg(path);
-                    }
-                    match command.spawn() {
-                        Ok(_) => {
-                            self.extension_status("Finish installation in Cove Firefox Edition.")
-                        }
-                        Err(e) => self.extension_status(&e.to_string()),
-                    }
-                }
+                let result = (|| {
+                    let (id, _, version) = packages::firefox_metadata(path)?;
+                    let id = offer.map(|o| o.guid.as_str()).unwrap_or(&id);
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    gecko_packages::install(exe.parent().unwrap(), id, name, &version, path)
+                })();
+                self.extension_status(
+                    &result
+                        .map(|_| format!("{name} queued for the next Firefox Edition start."))
+                        .unwrap_or_else(|e| e),
+                );
             }
             Ok(dialogs::Choice::Cancel) => {}
             Err(e) => self.extension_status(&e.to_string()),
@@ -1844,6 +1949,9 @@ impl Browser {
     }
     fn refresh_extensions(&self) -> Result<(), String> {
         if let Ok(p) = std::env::current_exe() {
+            if let Err(e) = gecko_packages::reconcile(p.parent().unwrap()) {
+                self.panel.status.replace(e.to_string());
+            }
             if let Err(e) = gecko_switch::apply_pending(&p.with_file_name("profile")) {
                 self.panel.status.replace(e.to_string());
             }
@@ -1863,6 +1971,7 @@ impl Browser {
         if let Ok(path) = std::env::current_exe() {
             if let Some(root) = path.parent() {
                 rows.extend(packages::edition_entries(root));
+                gecko_packages::show_pending(root, &mut rows);
                 rows.extend(webpackages::entries());
             }
         }
@@ -1892,16 +2001,19 @@ impl Browser {
         self.panel.search.set_focus();
     }
     fn web_switch(&self, id: String, on: Option<bool>) {
+        self.manage_web(WebJob::Change(id, on))
+    }
+    fn manage_web(&self, job: WebJob) {
         if private_window() || self.installing.replace(true) {
             return;
         }
         self.resize();
         let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
         let result = if let Some(web) = web {
-            web.change_package(id, on, self.web_events.clone())
+            job.run(&web, self.web_events.clone())
         } else {
             std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
-                self.switch_job.replace(Some((id, on)));
+                self.switch_job.replace(Some(job));
                 engine::Tab::start(
                     0,
                     self.canvas.handle.hwnd().unwrap() as _,
@@ -1956,46 +2068,42 @@ impl Browser {
         else {
             return;
         };
-        if let Some(id) = entry.key.strip_prefix("engine:") {
-            let cmd = unsafe {
-                chrome::menu(
-                    self.panel.actions[index].handle.hwnd().unwrap() as _,
-                    self.window.handle.hwnd().unwrap() as _,
-                    &[(2, "Remove extension".into(), !private_window())],
-                )
-            };
-            if cmd == 2 {
-                self.web_switch(id.into(), None)
-            }
+        if self.installing.get() {
             return;
         }
-        if entry.key == "web:ubo" {
-            if entry.enabled && !private_window() {
-                self.add_tab();
-                self.queue_web(Destination::Dashboard);
-            }
-            return;
-        }
-        if entry.key.starts_with("gecko:") {
-            if let Some(launcher) = self.firefox_edition() {
-                if let Err(e) = std::process::Command::new(launcher).arg("--addons").spawn() {
-                    self.extension_status(&e.to_string())
-                }
-            }
-            return;
-        }
-        let cmd = unsafe {
-            chrome::menu(
-                self.panel.actions[index].handle.hwnd().unwrap() as _,
+        let confirm = unsafe {
+            MessageBoxW(
                 self.window.handle.hwnd().unwrap() as _,
-                &[(2, "Remove extension".into(), true)],
+                chrome::wide(&format!(
+                    "Remove {} from {}?",
+                    entry.name,
+                    entry.status.split(" · ").next().unwrap_or(&entry.status)
+                ))
+                .as_ptr(),
+                chrome::wide("Remove add-on").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             )
         };
-        if cmd != 2 {
+        if confirm != IDYES {
             return;
         }
-        let result = self.packages.borrow_mut().change(&entry.key, true);
-        self.package_result(result);
+        if let Some(id) = entry.key.strip_prefix("engine:") {
+            self.web_switch(id.into(), None)
+        } else if entry.key == "web:ubo" {
+            self.web_switch(entry.key, None)
+        } else if entry.key.starts_with("gecko:") {
+            let result = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|p| gecko_packages::remove(p.parent().unwrap(), &entry));
+            self.extension_status(
+                &result
+                    .map(|_| "Removal queued for the next Firefox Edition start.".to_owned())
+                    .unwrap_or_else(|e| e),
+            );
+        } else {
+            let result = self.packages.borrow_mut().change(&entry.key, true);
+            self.package_result(result)
+        }
     }
     fn package_result(&self, result: Result<Addons, String>) {
         match result {
@@ -2024,25 +2132,10 @@ impl Browser {
         if dialog.run(Some(&self.window)) {
             if let Ok(path) = dialog.get_selected_item() {
                 let path = Path::new(&path);
-                match packages::metadata(path) {
+                match packages::firefox_metadata(path) {
                     Ok((_, name, _)) => {
                         let supported = self.addons.borrow().clone().install(path).is_ok();
                         self.confirm_package(path, &name, &[], supported, None, None);
-                    }
-                    Err(_)
-                        if path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("xpi"))
-                            && self.firefox_edition().is_some() =>
-                    {
-                        self.confirm_package(
-                            path,
-                            &path.file_stem().unwrap_or_default().to_string_lossy(),
-                            &[],
-                            false,
-                            None,
-                            None,
-                        );
                     }
                     Err(e) => self.extension_status(&e),
                 }
@@ -2244,6 +2337,7 @@ fn run() -> Result<(), nwg::NwgError> {
                         let add_label = a.panel.add.text();
                         for (b, face) in [
                             (&a.panel.add, chrome::Face::Action(&add_label)),
+                            (&a.panel.find, chrome::Face::Category("Add add-on…", false)),
                             (&a.panel.submit, chrome::Face::Action("Search")),
                             (
                                 &a.panel.installed,
@@ -2283,7 +2377,7 @@ fn run() -> Result<(), nwg::NwgError> {
                             .iter()
                             .any(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
                         {
-                            chrome::draw(item, chrome::Face::Glyph("⋯"));
+                            chrome::draw(item, chrome::Face::Action("Remove"));
                             return Some(1);
                         }
                         for (b, g) in [
@@ -2480,6 +2574,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
+                OnButtonClick if handle == a.panel.find => a.search_catalog(),
                 OnButtonClick if handle == a.panel.install => a.import(),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
                 OnButtonClick if handle == a.panel.add => {

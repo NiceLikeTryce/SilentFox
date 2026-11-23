@@ -204,6 +204,42 @@ pub fn download(o: &Offer, addons: &Addons) -> Result<NamedTempFile, String> {
     Ok(temp)
 }
 
+fn query(
+    agent: &ureq::Agent,
+    addons: &Addons,
+    q: &str,
+    p: u32,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut api = Url::parse(&format!("{SITE}/api/v5/addons/search/")).unwrap();
+    api.query_pairs_mut()
+        .append_pair("app", "firefox")
+        .append_pair("type", "extension")
+        .append_pair("lang", "en-US")
+        .append_pair("page_size", &limit.to_string())
+        .append_pair("page", &p.to_string());
+    if q.is_empty() {
+        api.query_pairs_mut().append_pair("sort", "users");
+    } else {
+        api.query_pairs_mut().append_pair("q", &q);
+    }
+    json(agent, api, addons)
+}
+pub fn find_offers(term: &str, addons: &Addons) -> Result<Vec<Offer>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
+        .into();
+    let v = query(&agent, addons, term, 1, 25)?;
+    Ok(v["results"]
+        .as_array()
+        .ok_or("Invalid Mozilla search results.")?
+        .iter()
+        .filter_map(|a| offer(a).ok())
+        .collect())
+}
 pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Page, String>> {
     if !trusted(url) {
         return None;
@@ -254,19 +290,7 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
                 .and_then(|(_, v)| v.parse::<u32>().ok())
                 .unwrap_or(1)
                 .clamp(1, 1000);
-            let mut api = Url::parse(&format!("{SITE}/api/v5/addons/search/")).unwrap();
-            api.query_pairs_mut()
-                .append_pair("app", "firefox")
-                .append_pair("type", "extension")
-                .append_pair("lang", "en-US")
-                .append_pair("page_size", &PAGE_SIZE.to_string())
-                .append_pair("page", &p.to_string());
-            if q.is_empty() {
-                api.query_pairs_mut().append_pair("sort", "users");
-            } else {
-                api.query_pairs_mut().append_pair("q", &q);
-            }
-            let v = json(agent, api, addons)?;
+            let v = query(agent, addons, &q, p, PAGE_SIZE)?;
             row(
                 &mut page,
                 if q.is_empty() {

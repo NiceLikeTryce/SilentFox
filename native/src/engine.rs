@@ -145,11 +145,14 @@ impl Opening {
         tab: Tab,
         loaded: Option<Option<String>>,
     ) -> windows::core::Result<()> {
-        if crate::private_window() || !self.package.exists() {
+        if crate::private_window()
+            || !self.package.exists()
+            || crate::webpackages::bundled_removed()
+        {
             return self.finish(tab, None);
         }
-        if let Some(id) = loaded {
-            return self.finish(tab, id);
+        if let Some(Some(id)) = loaded {
+            return self.finish(tab, Some(id));
         }
         unsafe {
             let profile = tab
@@ -541,6 +544,42 @@ impl Tab {
             ))
         }
     }
+    pub fn restore_bundled(&self, events: Events) -> Result<(), String> {
+        unsafe {
+            let profile = result(
+                self.core
+                    .cast::<ICoreWebView2_13>()
+                    .and_then(|c| c.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
+            )?;
+            let path = crate::webpackages::restore_source()?;
+            result(profile.AddBrowserExtension(
+                &HSTRING::from(path.as_os_str()),
+                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                    let notify = events.clone();
+                    let outcome = (|| {
+                        result(hr)?;
+                        let ext = ext.ok_or("uBlock Origin is unavailable.")?;
+                        result(ext.Enable(
+                            true,
+                            &BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
+                                let outcome = result(hr)
+                                    .and_then(|_| crate::webpackages::set_bundled(true))
+                                    .and_then(|_| crate::webpackages::mark_bundled_removed(false))
+                                    .map(|_| "uBlock Origin restored.".to_owned());
+                                notify.post(Event::ExtensionResult(outcome));
+                                Ok(())
+                            })),
+                        ))
+                    })();
+                    if let Err(e) = outcome {
+                        events.post(Event::ExtensionResult(Err(e)))
+                    }
+                    Ok(())
+                })),
+            ))
+        }
+    }
     pub fn change_package(
         &self,
         id: String,
@@ -578,9 +617,11 @@ impl Tab {
                                     let status = result(hr)
                                         .and_then(|_| {
                                             if bundled {
-                                                crate::webpackages::set_bundled(enabled.ok_or(
-                                                    "Cannot remove the bundled extension.",
-                                                )?)
+                                                if let Some(on) = enabled {
+                                                    crate::webpackages::set_bundled(on)
+                                                } else {
+                                                    crate::webpackages::mark_bundled_removed(true)
+                                                }
                                             } else {
                                                 crate::webpackages::changed(&key, enabled)
                                             }

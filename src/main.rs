@@ -103,10 +103,10 @@ fn write_asset(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn prepare(root: &Path) -> io::Result<PathBuf> {
     let distribution = root.join("runtime/distribution");
     fs::create_dir_all(&distribution)?;
-    write_asset(
-        &distribution.join("policies.json"),
-        include_bytes!("policies.json"),
-    )?;
+    let policy_path = distribution.join("policies.json");
+    if !policy_path.try_exists()? {
+        write_asset(&policy_path, include_bytes!("policies.json"))?;
+    }
     let profile = root.join("profile");
     fs::create_dir_all(profile.join("chrome"))?;
     let home = root.join("start.html");

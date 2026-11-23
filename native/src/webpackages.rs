@@ -23,7 +23,49 @@ fn store() -> Result<PathBuf, String> {
         .map(|p| p.with_file_name("full-extensions").join("mozilla"))
         .map_err(|e| e.to_string())
 }
+pub fn bundled_removed() -> bool {
+    store().is_ok_and(|d| d.with_file_name("ublock.removed").exists())
+}
+pub fn mark_bundled_removed(removed: bool) -> Result<(), String> {
+    let file = store()?.with_file_name("ublock.removed");
+    if removed {
+        fs::write(&file, b"removed\n").map_err(|e| e.to_string())?;
+        let root = fs::canonicalize(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        let live = root.join("uBlock0.chromium");
+        let archive = root.join("uBlock0.package");
+        if live.exists() && !archive.exists() {
+            if fs::canonicalize(&live).map_err(|e| e.to_string())? != live {
+                return Err("Unexpected bundled extension path.".into());
+            }
+            fs::rename(live, archive).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    } else {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(|e| e.to_string()),
+        }
+    }
+}
+pub fn restore_source() -> Result<PathBuf, String> {
+    let root = fs::canonicalize(store()?.parent().unwrap()).map_err(|e| e.to_string())?;
+    let normal = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("full-extensions")
+        .join("uBlock0.chromium");
+    let archive = root.join("uBlock0.package");
+    if !normal.exists() {
+        if fs::canonicalize(&archive).map_err(|e| e.to_string())? != archive {
+            return Err("Unexpected bundled extension path.".into());
+        }
+        fs::rename(&archive, root.join("uBlock0.chromium")).map_err(|e| e.to_string())?;
+    }
+    Ok(normal)
+}
 pub fn bundled_enabled() -> bool {
+    if bundled_removed() {
+        return false;
+    }
     store()
         .ok()
         .is_none_or(|dir| !dir.with_file_name("ublock.disabled").is_file())

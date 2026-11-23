@@ -126,13 +126,13 @@ pub fn install(
         } else if reader {
             "Install in reader"
         } else {
-            "Open Firefox Edition"
+            "Add to Firefox Edition"
         },
         if (reader || web) && firefox { 18 } else { 195 },
         footer_y,
     )?;
     primary.set_size(if (reader || web) && firefox { 132 } else { 164 }, 30);
-    let alternate = button(&w, "Open Firefox Edition", 156, footer_y)?;
+    let alternate = button(&w, "Add to Firefox Edition", 156, footer_y)?;
     alternate.set_size(164, 30);
     alternate.set_visible((reader || web) && firefox);
     let more = button(&w, "Permissions", 18, 62)?;
@@ -336,13 +336,26 @@ pub fn library(
     title: &str,
     items: Vec<(String, String)>,
 ) -> Result<Option<String>, nwg::NwgError> {
+    choose(owner, title, items, "Open")
+}
+pub fn choose(
+    owner: &nwg::Window,
+    title: &str,
+    items: Vec<(String, String)>,
+    action: &str,
+) -> Result<Option<String>, nwg::NwgError> {
     let w = window(owner, title, (700, 460))?;
+    w.set_size(700, 460);
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&w)
         .position((16, 16))
         .size((666, 30))
-        .placeholder_text(Some("Search"))
+        .placeholder_text(Some(if action == "Select" {
+            "Filter these results"
+        } else {
+            "Search"
+        }))
         .build(&mut search)?;
     let mut list = nwg::ListBox::<String>::default();
     nwg::ListBox::builder()
@@ -351,7 +364,7 @@ pub fn library(
         .size((666, 344))
         .collection(items.iter().map(|(label, _)| label.clone()).collect())
         .build(&mut list)?;
-    let open = button(&w, "Open", 590, 411)?;
+    let open = button(&w, action, 590, 411)?;
     let cancel = button(&w, "Close", 490, 411)?;
     let indices = RefCell::new((0..items.len()).collect::<Vec<_>>());
     let done = Rc::new(Cell::new(false));

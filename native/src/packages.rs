@@ -59,6 +59,12 @@ pub fn metadata(path: &Path) -> Result<(String, String, String), String> {
     if f.metadata().map_err(|e| e.to_string())?.len() > 16 << 20 {
         return Err("Package exceeds 16 MiB.".into());
     }
+    manifest_metadata(f)
+}
+pub fn firefox_metadata(path: &Path) -> Result<(String, String, String), String> {
+    manifest_metadata(File::open(path).map_err(|e| e.to_string())?)
+}
+fn manifest_metadata(f: File) -> Result<(String, String, String), String> {
     let mut z = ZipArchive::new(f).map_err(|e| e.to_string())?;
     let mut b = Vec::new();
     z.by_name("manifest.json")
@@ -95,6 +101,7 @@ pub fn edition_entries(root: &Path) -> Vec<Entry> {
     if let Some(v) = fs::read(root.join("full-extensions/uBlock0.chromium/manifest.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(|_| !crate::webpackages::bundled_removed())
     {
         rows.push(Entry {
             key: "web:ubo".into(),

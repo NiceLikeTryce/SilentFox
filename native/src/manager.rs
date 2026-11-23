@@ -12,6 +12,7 @@ pub struct Panel {
     pub browse: nwg::Button,
     pub installed: nwg::Button,
     pub install: nwg::Button,
+    pub find: nwg::Button,
     pub previous: nwg::Button,
     pub next: nwg::Button,
     pub actions: Vec<nwg::Button>,
@@ -48,6 +49,7 @@ impl Panel {
             add: chrome::button(w, "Add to Firefox")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
+            find: chrome::button(w, "Add add-on…")?,
             install: chrome::button(w, "Install from file…")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
@@ -102,8 +104,9 @@ impl Panel {
         self.installed.set_visible(open);
         self.browse.set_visible(open);
         self.install.set_visible(open);
+        self.find.set_visible(open);
         if open {
-            for (i, button) in [&self.installed, &self.browse, &self.install]
+            for (i, button) in [&self.installed, &self.find, &self.install, &self.browse]
                 .iter()
                 .enumerate()
             {
@@ -122,7 +125,7 @@ impl Panel {
             b.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                switch.set_position(right - 111, HEADER + 194 + i as i32 * ROW);
+                switch.set_position(right - 148, HEADER + 194 + i as i32 * ROW);
                 switch.set_size(54, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
@@ -130,9 +133,9 @@ impl Panel {
                     row.name,
                     row.status
                 ));
-                b.set_position(right - 51, HEADER + 195 + i as i32 * ROW);
-                b.set_size(35, 30);
-                b.set_text(&format!("Manage {}", e.unwrap().name));
+                b.set_position(right - 87, HEADER + 195 + i as i32 * ROW);
+                b.set_size(78, 30);
+                b.set_text(&format!("Remove {} ({})", row.name, row.status));
             }
         }
         for (i, b) in [&self.previous, &self.next].into_iter().enumerate() {
@@ -274,13 +277,15 @@ impl Panel {
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 187,
+                right - 219,
                 y + 31,
                 16,
                 600,
                 0x00f4efeb,
             );
-            let state = if !e.enabled {
+            let state = if e.status.ends_with(" queued") {
+                "Pending"
+            } else if !e.enabled {
                 "Disabled"
             } else if e.status.starts_with("Inactive:") {
                 "Inactive"
@@ -289,9 +294,9 @@ impl Panel {
             };
             text(
                 state,
-                right - 182,
+                right - 217,
                 y + 3,
-                right - 115,
+                right - 151,
                 y + 31,
                 13,
                 500,
