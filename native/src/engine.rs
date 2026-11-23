@@ -18,6 +18,7 @@ use windows::{
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub enum Event {
+    Listing(u64, Url),
     Changed(u64),
     Fullscreen(u64, bool),
     Popup(
@@ -45,6 +46,7 @@ pub struct Tab {
     pub env: ICoreWebView2Environment,
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
+    permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     pub full_ubo: bool,
     pub extension_id: Option<String>,
 }
@@ -107,6 +109,7 @@ impl Tab {
         addons: Rc<RefCell<Addons>>,
         events: Events,
     ) -> Result<Rc<Self>, String> {
+        let private = crate::private_window();
         let already_loaded = shared.as_ref().map(|(_, loaded)| loaded.clone());
         let env = match shared {
             Some((e, _)) => e,
@@ -116,8 +119,18 @@ impl Tab {
         let (tx, rx) = mpsc::channel();
         CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
             Box::new(move |h| unsafe {
-                e.CreateCoreWebView2Controller(HWND(parent as _), &h)
-                    .map_err(Into::into)
+                let parent = HWND(parent as _);
+                if private {
+                    let environment = e.cast::<ICoreWebView2Environment10>()?;
+                    let options = environment.CreateCoreWebView2ControllerOptions()?;
+                    options.SetIsInPrivateModeEnabled(true)?;
+                    environment
+                        .CreateCoreWebView2ControllerWithOptions(parent, &options, &h)
+                        .map_err(Into::into)
+                } else {
+                    e.CreateCoreWebView2Controller(parent, &h)
+                        .map_err(Into::into)
+                }
             }),
             Box::new(move |hr, value| {
                 hr?;
@@ -138,12 +151,15 @@ impl Tab {
             core,
             controller,
             full_ubo: false,
+            permission_blocks: Default::default(),
             extension_id: None,
         };
         let package = folder
             .with_file_name("full-extensions")
             .join("uBlock0.chromium");
-        tab.extension_id = if let Some(loaded) = already_loaded {
+        tab.extension_id = if private {
+            None
+        } else if let Some(loaded) = already_loaded {
             loaded
         } else if package.exists() {
             let profile =
@@ -198,6 +214,50 @@ impl Tab {
             s.SetIsGeneralAutofillEnabled(false)?;
         }
         let mut token = 0;
+        let blocks = self.permission_blocks.clone();
+        core.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(a) = args {
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                    a.PermissionKind(&mut kind)?;
+                    let kinds = [
+                        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+                        COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+                        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                    ];
+                    if kinds
+                        .iter()
+                        .position(|k| *k == kind)
+                        .is_some_and(|i| blocks.get()[i])
+                    {
+                        if let Ok(v) = a.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                            v.SetSavesInProfile(false)?;
+                        }
+                        a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let script = HSTRING::from(include_str!("amo-install.js").replace(
+            "__COVE_FULL_UBO__",
+            if self.full_ubo { "true" } else { "false" },
+        ));
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
+                if let Some(v) = v {
+                    if https(&text(|p| v.Source(p))).is_some_and(|u| {
+                        u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
+                    }) {
+                        v.ExecuteScript(&script, None)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         let signal = events.clone();
         core.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
@@ -238,20 +298,44 @@ impl Tab {
         let native_filtering = !self.full_ubo;
         let dashboard = self.dashboard();
         core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, a| {
-                if let Some(a) = a {
-                    let s = text(|p| a.Uri(p));
-                    if s != "about:blank"
-                        && dashboard
-                            .as_ref()
-                            .is_none_or(|u| s.split('#').next() != Some(u.as_str()))
-                        && https(&s)
-                            .is_none_or(|u| native_filtering && filters.borrow().blocked(&u))
-                    {
-                        a.SetCancel(true)?;
+            &NavigationStartingEventHandler::create(Box::new({
+                let action_events = events.clone();
+                move |v, a| {
+                    if let Some(a) = a {
+                        let s = text(|p| a.Uri(p));
+                        if let Some(target) = https(&s).filter(|u| {
+                            cove_native::catalog::is_listing(u)
+                                && u.query() == Some("cove-action=install")
+                        }) {
+                            a.SetCancel(true)?;
+                            let mut user = BOOL::default();
+                            a.IsUserInitiated(&mut user)?;
+                            if user.as_bool() {
+                                if let Some(mut current) =
+                                    v.and_then(|v| https(&text(|p| v.Source(p)))).filter(|u| {
+                                        cove_native::catalog::is_listing(u)
+                                            && u.path() == target.path()
+                                    })
+                                {
+                                    current.set_query(None);
+                                    current.set_fragment(None);
+                                    action_events.post(Event::Listing(id, current));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        if s != "about:blank"
+                            && dashboard
+                                .as_ref()
+                                .is_none_or(|u| s.split('#').next() != Some(u.as_str()))
+                            && https(&s)
+                                .is_none_or(|u| native_filtering && filters.borrow().blocked(&u))
+                        {
+                            a.SetCancel(true)?;
+                        }
                     }
+                    Ok(())
                 }
-                Ok(())
             })),
             &mut token,
         )?;
@@ -386,6 +470,92 @@ impl Tab {
                 back.as_bool(),
                 forward.as_bool(),
             )
+        }
+    }
+    pub fn apply_prefs(&self, p: &crate::personalize::Prefs) {
+        self.permission_blocks.set(p.blocked_permissions);
+        unsafe {
+            if let Ok(settings) = self.core.Settings() {
+                if let Ok(s) = settings.cast::<ICoreWebView2Settings5>() {
+                    let _ = s.SetIsPinchZoomEnabled(p.pinch_zoom);
+                }
+                if let Ok(s) = settings.cast::<ICoreWebView2Settings6>() {
+                    let _ = s.SetIsSwipeNavigationEnabled(p.swipe_navigation);
+                }
+            }
+            let _ = self
+                .controller
+                .SetZoomFactor(crate::personalize::ZOOMS[p.zoom] as f64 / 100.);
+            if let Ok(s) = self
+                .core
+                .Settings()
+                .and_then(|v| v.cast::<ICoreWebView2Settings4>())
+            {
+                let _ = s.SetIsPasswordAutosaveEnabled(p.passwords);
+                let _ = s.SetIsGeneralAutofillEnabled(p.autofill);
+            }
+            if let Ok(profile) = self
+                .core
+                .cast::<ICoreWebView2_13>()
+                .and_then(|c| c.Profile())
+            {
+                let _ = profile.SetPreferredColorScheme(
+                    [
+                        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+                        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+                        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+                    ][p.appearance],
+                );
+                if let Ok(profile) = profile.cast::<ICoreWebView2Profile3>() {
+                    let _ = profile.SetPreferredTrackingPreventionLevel(
+                        [
+                            COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BASIC,
+                            COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+                            COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+                        ][p.tracking],
+                    );
+                }
+            }
+        }
+    }
+    pub fn menu_action(&self, action: usize) -> windows::core::Result<()> {
+        unsafe {
+            match action {
+                11 => self
+                    .core
+                    .cast::<ICoreWebView2_9>()?
+                    .OpenDefaultDownloadDialog(),
+                18 => self
+                    .core
+                    .cast::<ICoreWebView2_25>()?
+                    .ShowSaveAsUI(&ShowSaveAsUICompletedHandler::create(Box::new(|hr, _| hr))),
+                19 => {
+                    let options = self
+                        .env
+                        .cast::<ICoreWebView2Environment15>()?
+                        .CreateFindOptions()?;
+                    options.SetSuppressDefaultFindDialog(false)?;
+                    self.core.cast::<ICoreWebView2_28>()?.Find()?.Start(
+                        &options,
+                        &FindStartCompletedHandler::create(Box::new(|hr| hr)),
+                    )
+                }
+                20 => self.core.OpenDevToolsWindow(),
+                21 => self.core.cast::<ICoreWebView2_6>()?.OpenTaskManagerWindow(),
+                15 => self
+                    .core
+                    .cast::<ICoreWebView2_16>()?
+                    .ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER),
+                _ => {
+                    let mut factor = 1.;
+                    self.controller.ZoomFactor(&mut factor)?;
+                    self.controller.SetZoomFactor(match action {
+                        12 => (factor + 0.1).min(5.),
+                        13 => (factor - 0.1).max(0.25),
+                        _ => 1.,
+                    })
+                }
+            }
         }
     }
     pub fn step(&self, d: isize) {

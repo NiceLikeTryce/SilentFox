@@ -6,6 +6,8 @@
 /full-extensions/
 /cove-bookmarks.json
 /cove-bookmarks.lock
+/cove-settings.json
+/cove-settings.lock
 /profile/
 /runtime/
 /session.lock
