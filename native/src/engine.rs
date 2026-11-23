@@ -52,8 +52,10 @@ pub struct Tab {
     controller: ICoreWebView2Controller,
     presentable: std::cell::Cell<bool>,
     options_url: Rc<RefCell<Option<String>>>,
+    ubo_start: Rc<RefCell<Option<(String, Url)>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     pub full_ubo: bool,
+    youtube_startup_check: bool,
     pub extension_id: Option<String>,
 }
 impl Drop for Tab {
@@ -80,6 +82,29 @@ fn https(s: &str) -> Option<Url> {
         && u.username().is_empty()
         && u.password().is_none())
     .then_some(u)
+}
+// On a cold profile, YouTube can receive its first player response before uBO
+// registers its document-start filters. Wait on the extension's own page and
+// replace that history entry. Never hold up navigation indefinitely.
+unsafe fn wait_for_ubo(
+    core: &ICoreWebView2,
+    page: &str,
+    target: &Url,
+) -> windows::core::Result<()> {
+    let page = serde_json::json!(page);
+    let target = serde_json::json!(target.as_str());
+    let script = format!(
+        r#"if (location.href === {page}) {{
+        const deadline = performance.now() + 8000;
+        (function check() {{
+            let ready = false;
+            try {{ ready = !!chrome.extension.getBackgroundPage()?.µBlock?.supportStats?.allReadyAfter; }} catch {{}}
+            if (ready || performance.now() >= deadline) location.replace({target});
+            else setTimeout(check, 40);
+        }})();
+    }}"#
+    );
+    core.ExecuteScript(&HSTRING::from(script), None)
 }
 /// WebView2 completes all three steps on the UI thread. Return to its message loop between them.
 struct Opening {
@@ -124,8 +149,10 @@ impl Opening {
                         controller,
                         presentable: std::cell::Cell::new(false),
                         options_url: Default::default(),
+                        ubo_start: Default::default(),
                         permission_blocks: Default::default(),
                         full_ubo: false,
+                        youtube_startup_check: false,
                         extension_id: None,
                     };
                     request.finish_extension(tab, loaded)
@@ -231,6 +258,10 @@ impl Opening {
     }
     fn finish(&self, mut tab: Tab, id: Option<String>) -> windows::core::Result<()> {
         tab.full_ubo = id.is_some();
+        tab.youtube_startup_check = id.is_some()
+            && (!self.package.exists()
+                || crate::webpackages::bundled_removed()
+                || crate::webpackages::bundled_enabled());
         tab.extension_id = id;
         unsafe {
             tab.configure(self.addons.clone())?;
@@ -413,8 +444,12 @@ impl Tab {
         let first = Rc::new(std::cell::Cell::new(true));
         let present = {
             let events = events.clone();
+            let startup = self.ubo_start.clone();
             move |v: &ICoreWebView2| {
-                if first.get() && !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank") {
+                if first.get()
+                    && startup.borrow().is_none()
+                    && !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank")
+                {
                     first.set(false);
                     events.borrow().post(Event::DocumentReady(id));
                 }
@@ -432,11 +467,29 @@ impl Tab {
                 &mut token,
             )?;
         }
+        let startup = self.ubo_start.clone();
         core.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
+            &NavigationCompletedEventHandler::create(Box::new(move |v, args| {
                 if let Some(v) = v {
+                    let source = text(|p| v.Source(p));
+                    let gate = startup
+                        .borrow()
+                        .as_ref()
+                        .filter(|(page, _)| page == &source)
+                        .cloned();
+                    if let Some((page, target)) = gate {
+                        let mut success = BOOL::default();
+                        if let Some(args) = args {
+                            args.IsSuccess(&mut success)?;
+                        }
+                        if !success.as_bool() || wait_for_ubo(&v, &page, &target).is_err() {
+                            startup.borrow_mut().take();
+                            v.Navigate(&HSTRING::from(target.as_str()))?;
+                        }
+                        return Ok(());
+                    }
                     present(&v);
-                    if https(&text(|p| v.Source(p))).is_some_and(|u| {
+                    if https(&source).is_some_and(|u| {
                         u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
                     }) {
                         let script = HSTRING::from(include_str!("amo-install.js"));
@@ -487,12 +540,21 @@ impl Tab {
         let native_filtering = !self.full_ubo;
         let dashboard = self.dashboard();
         let options_url = self.options_url.clone();
+        let startup = self.ubo_start.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let action_events = events.clone();
                 move |v, a| {
                     if let Some(a) = a {
                         let s = text(|p| a.Uri(p));
+                        if startup
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|(page, _)| page == &s)
+                        {
+                            return Ok(());
+                        }
+                        startup.borrow_mut().take();
                         if let Some(target) = https(&s).filter(|u| {
                             cove_native::catalog::is_listing(u)
                                 && u.query() == Some("cove-action=install")
@@ -644,6 +706,26 @@ impl Tab {
         self.navigate(&url)
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
+        self.ubo_start.borrow_mut().take();
+        if self.youtube_startup_check
+            && url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("www.youtube.com" | "m.youtube.com" | "youtube.com" | "youtu.be")
+            )
+        {
+            if let Some(id) = &self.extension_id {
+                let fresh = unsafe { text(|p| self.core.Source(p)) };
+                if matches!(fresh.as_str(), "" | "about:blank") {
+                    let page = format!("chrome-extension://{id}/blank.html");
+                    self.ubo_start.replace(Some((page.clone(), url.clone())));
+                    if unsafe { self.core.Navigate(&HSTRING::from(page)) }.is_ok() {
+                        return Ok(());
+                    }
+                    self.ubo_start.borrow_mut().take();
+                }
+            }
+        }
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
     }
     pub fn install_package(
@@ -813,6 +895,9 @@ impl Tab {
         }
     }
     pub fn state(&self) -> (String, String, bool, bool) {
+        if let Some((_, target)) = self.ubo_start.borrow().as_ref() {
+            return (target.to_string(), crate::LOADING.into(), false, false);
+        }
         unsafe {
             let mut back = BOOL::default();
             let mut forward = BOOL::default();
