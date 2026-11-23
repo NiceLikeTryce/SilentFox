@@ -35,6 +35,7 @@ use std::{
 use url::Url;
 use view::View;
 type MediaResult = (Arc<AtomicBool>, Result<(), String>);
+const LOADING: &str = "Loading...";
 #[derive(Default)]
 struct TabState {
     address: String,
@@ -581,13 +582,9 @@ impl Browser {
             id
         });
         tab.pending = Some((id, target));
-        tab.button.set_text("Loading…");
+        tab.button.set_text(LOADING);
         drop(tabs);
-        self.message(if self.runtime.get() == RuntimeState::Ready {
-            "Loading page…"
-        } else {
-            "Starting web engine…"
-        });
+        self.message(LOADING);
         self.resize();
         self.start_pending();
     }
@@ -834,9 +831,9 @@ impl Browser {
         self.back.set_enabled(false);
         self.returning.set(target);
         self.address.set_text(url.as_str());
-        self.message("Loading page…");
+        self.message(LOADING);
         self.resize();
-        self.window.set_text("Loading — Cove Native");
+        self.window.set_text(&format!("{LOADING} — Cove Native"));
         let addons = self.addons.borrow().clone();
         let sender = self.send.clone();
         let notify = self.notice.sender();
@@ -1647,7 +1644,11 @@ impl Browser {
                     button,
                     state: TabState {
                         title: "Cove Native".into(),
-                        page: Page::message("Enter an HTTPS address to browse."),
+                        page: Page::message(if screen == Screen::Web {
+                            LOADING
+                        } else {
+                            "Enter an HTTPS address to browse."
+                        }),
                         ..Default::default()
                     },
                 });

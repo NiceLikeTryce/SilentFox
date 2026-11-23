@@ -4,6 +4,8 @@ Normal HTTPS tabs embed the installed Microsoft Edge WebView2 runtime inside the
 
 The start page, bookmarks and extension catalog use the native UI. The browser menu also opens the current address in a lightweight reader tab. The reader uses the original Rust engine and the limitations described below.
 
+If the first site consistently takes several seconds to open on a PC running RivaTuner Statistics Server, check its application profile for `Cove Native.exe`. Setting **Application detection level** to **None** turns off RTSS hooking for the browser. On the development PC this removed a repeatable delay in WebView2 startup.
+
 ## Add-ons
 
 Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons`. Search or browse Mozilla’s catalog and click **Add to Cove**. Cove prefers a publisher’s verified Chromium ZIP for the current version. For GitHub project homepages, it matches Mozilla’s XPI checksum to the Firefox artifact in the same stable release, then selects its corresponding Chromium, Chrome, or Edge ZIP. The full uBlock Origin 1.77.0 Chromium build also has a pinned publisher checksum. If no suitable verified native archive is available, Cove checks the Mozilla package against WebView2’s supported manifest features. The permission dialog identifies the selected build. When neither works, Cove reports the incompatibility.
