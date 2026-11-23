@@ -153,77 +153,30 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, if disabled { 0x005c4830 } else { CYAN });
     let mut content = r;
-    let icon = if text == "▱  Bookmarks" {
-        Some(&[(0, 4), (5, 4), (7, 6), (14, 6), (14, 14), (0, 14), (0, 4)][..])
-    } else {
-        match text {
-            "⊞" => Some(
-                &[
-                    (1, 6),
-                    (5, 6),
-                    (5, 4),
-                    (6, 2),
-                    (8, 2),
-                    (9, 4),
-                    (9, 6),
-                    (13, 6),
-                    (13, 10),
-                    (15, 10),
-                    (16, 11),
-                    (16, 13),
-                    (14, 14),
-                    (13, 14),
-                    (13, 16),
-                    (1, 16),
-                    (1, 6),
-                ][..],
-            ),
-            "⌂" => Some(
-                &[
-                    (0, 8),
-                    (8, 1),
-                    (16, 8),
-                    (14, 8),
-                    (14, 15),
-                    (9, 15),
-                    (9, 10),
-                    (6, 10),
-                    (6, 15),
-                    (2, 15),
-                    (2, 8),
-                    (0, 8),
-                ][..],
-            ),
-            _ => None,
-        }
+    use crate::icons::Icon;
+    let icon = match face {
+        Face::Glyph("←") => Some(Icon::Back),
+        Face::Glyph("→") => Some(Icon::Forward),
+        Face::Glyph("↻") => Some(Icon::Reload),
+        Face::Glyph("⌂") => Some(Icon::Home),
+        Face::Glyph("⊞") => Some(Icon::Extensions),
+        Face::FieldGlyph("★") => Some(Icon::Saved),
+        Face::FieldGlyph("☆") => Some(Icon::Star),
+        Face::CloseTab => Some(Icon::Close),
+        Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
+        _ => None,
     };
-    if let Some(points) = icon {
-        let x = if label {
-            r.left + 7
-        } else {
-            (r.right + r.left - 16) / 2
-        };
-        let y = (r.top + r.bottom - 17) / 2;
-        let pen = CreatePen(PS_SOLID, 1, if disabled { 0x005c4830 } else { CYAN });
-        let old = SelectObject(dc, pen);
-        MoveToEx(dc, x + points[0].0, y + points[0].1, ptr::null_mut());
-        for &(px, py) in &points[1..] {
-            LineTo(dc, x + px, y + py);
-        }
-        SelectObject(dc, old);
-        DeleteObject(pen);
-    }
-    let text = if icon.is_some() {
-        if label {
-            "Bookmarks"
-        } else {
-            ""
-        }
+    let ink = if disabled { 0x00967a58 } else { CYAN };
+    let drawn = icon.is_some_and(|shape| shape.paint(dc, r, ink));
+    let text = if drawn && label {
+        "Bookmarks"
+    } else if drawn {
+        ""
     } else {
         text
     };
     if label {
-        content.left += if icon.is_some() { 28 } else { 11 };
+        content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
     let align = if label { DT_LEFT } else { DT_CENTER };

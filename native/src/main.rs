@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod bookmarks;
 mod chrome;
+mod icons;
 mod view;
 use cove_native::{
     document::{fetch_with_assets, Page, Style},
@@ -41,6 +42,8 @@ use windows_sys::Win32::{
 
 struct Browser {
     window: nwg::Window,
+    fullscreen: Cell<Option<(i32, WINDOWPLACEMENT)>>,
+    address_host: nwg::ExternCanvas,
     address: nwg::TextInput,
     back: nwg::Button,
     go: nwg::Button,
@@ -81,9 +84,14 @@ impl Browser {
             .title("Cove Native")
             .ex_flags(WS_EX_DLGMODALFRAME)
             .build(&mut window)?;
+        let mut address_host = Default::default();
+        nwg::ExternCanvas::builder()
+            .parent(Some(&window))
+            .title("Address field")
+            .build(&mut address_host)?;
         let mut address = Default::default();
         nwg::TextInput::builder()
-            .parent(&window)
+            .parent(&address_host)
             .position((72, 10))
             .size((580, 30))
             .placeholder_text(Some("HTTPS address or search keyword"))
@@ -106,7 +114,7 @@ impl Browser {
         let new_tab = button("New tab")?;
         let close_tab = button("Close tab")?;
         let minimize = button("Minimize")?;
-        let maximize = button("Maximize or restore")?;
+        let maximize = button("Fullscreen or restore")?;
         let quit = button("Close window")?;
         let home = button("Home")?;
         let star = button("Toggle bookmark")?;
@@ -119,6 +127,8 @@ impl Browser {
         chrome::style_window(&window, &address);
         let app = Self {
             window,
+            fullscreen: Cell::new(None),
+            address_host,
             address,
             back,
             go,
@@ -241,11 +251,13 @@ impl Browser {
         } else {
             left + 77 + gutter / 2
         };
-        self.address.set_position(address_x, 46);
-        self.address.set_size(
-            w.saturating_sub((address_x + gutter) as u32 + 140).max(12),
-            23,
-        );
+        // The native EDIT may be re-themed by Windows. Its non-client edge lies
+        // outside this clipping parent so it cannot draw a rectangle on the pill.
+        let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
+        self.address_host.set_position(address_x, 47);
+        self.address_host.set_size(width, 21);
+        self.address.set_position(-5, -5);
+        self.address.set_size(width + 10, 31);
         self.go.set_position(w as i32 - 132 - gutter, 43);
         self.go.set_size(28, 30);
         self.star.set_position(w as i32 - 104 - gutter, 43);
@@ -282,6 +294,59 @@ impl Browser {
         unsafe {
             InvalidateRect(self.canvas.handle.hwnd().unwrap() as isize, ptr::null(), 0);
         }
+    }
+    fn toggle_fullscreen(&self) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        unsafe {
+            let h = self.window.handle.hwnd().unwrap() as isize;
+            if let Some((style, placement)) = self.fullscreen.take() {
+                SetWindowLongW(h, GWL_STYLE, style);
+                SetWindowPlacement(h, &placement);
+                SetWindowPos(
+                    h,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                );
+            } else {
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                let mut placement: WINDOWPLACEMENT = zeroed();
+                placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+                if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+                    || GetWindowPlacement(h, &mut placement) == 0
+                {
+                    return;
+                }
+                let style = GetWindowLongW(h, GWL_STYLE);
+                self.fullscreen.set(Some((style, placement)));
+                if IsZoomed(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                }
+                SetWindowLongW(
+                    h,
+                    GWL_STYLE,
+                    (style & !((WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZE) as i32))
+                        | WS_POPUP as i32,
+                );
+                let r = info.rcMonitor;
+                SetWindowPos(
+                    h,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.resize();
     }
     fn message(&self, text: &str) {
         self.view.borrow_mut().replace(Page::message(text));
@@ -620,46 +685,23 @@ impl Browser {
 }
 fn run() -> Result<(), nwg::NwgError> {
     nwg::init()?;
+    let _icons = icons::GraphicsRuntime::start();
     nwg::Font::set_global_family("Segoe UI")?;
     let app = Rc::new(Browser::new()?);
     let a = app.clone();
     let field = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(chrome::FIELD) };
     let edit_frame =
-        nwg::bind_raw_event_handler(&app.address.handle, 0x10003, move |raw, msg, _, _| {
-            if msg != WM_NCPAINT {
-                return None;
-            }
+        nwg::bind_raw_event_handler(&app.address_host.handle, 0x10003, move |_, msg, w, _| {
             use windows_sys::Win32::Graphics::Gdi::*;
-            unsafe {
-                let hwnd = raw as isize;
-                let dc = GetWindowDC(hwnd);
-                if dc != 0 {
-                    let mut outer: RECT = zeroed();
-                    GetWindowRect(hwnd, &mut outer);
-                    let mut client: RECT = zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    MapWindowPoints(hwnd, 0, &mut client as *mut RECT as _, 2);
-                    ExcludeClipRect(
-                        dc,
-                        client.left - outer.left,
-                        client.top - outer.top,
-                        client.right - outer.left,
-                        client.bottom - outer.top,
-                    );
-                    FillRect(
-                        dc,
-                        &RECT {
-                            left: 0,
-                            top: 0,
-                            right: outer.right - outer.left,
-                            bottom: outer.bottom - outer.top,
-                        },
-                        field,
-                    );
-                    ReleaseDC(hwnd, dc);
+            if msg == WM_CTLCOLOREDIT {
+                unsafe {
+                    SetTextColor(w as isize, chrome::CYAN);
+                    SetBkColor(w as isize, chrome::FIELD);
                 }
+                Some(field)
+            } else {
+                None
             }
-            Some(0)
         })?;
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
@@ -676,12 +718,12 @@ fn run() -> Result<(), nwg::NwgError> {
                         chrome::fill(
                             w as isize,
                             &RECT {
-                                bottom: bounds.bottom + 4,
+                                bottom: bounds.bottom + 5,
                                 ..rect
                             },
                             0,
                         );
-                        GetWindowRect(a.address.handle.hwnd().unwrap() as isize, &mut bounds);
+                        GetWindowRect(a.address_host.handle.hwnd().unwrap() as isize, &mut bounds);
                         MapWindowPoints(0, raw as isize, &mut bounds as *mut RECT as _, 2);
                         let dc = w as isize;
                         let saved = SaveDC(dc);
@@ -690,15 +732,17 @@ fn run() -> Result<(), nwg::NwgError> {
                         RoundRect(
                             dc,
                             bounds.left - 8,
-                            bounds.top - 4,
+                            bounds.top - 5,
                             bounds.right + 74,
-                            bounds.bottom + 4,
+                            bounds.bottom + 5,
                             30,
                             30,
                         );
                         RestoreDC(dc, saved);
                         Some(1)
                     }
+                    WM_NCCALCSIZE if a.fullscreen.get().is_some() => Some(0),
+                    WM_NCHITTEST if a.fullscreen.get().is_some() => Some(HTCLIENT as isize),
                     WM_NCHITTEST => {
                         let normal = DefWindowProcW(raw as isize, msg, w, l);
                         if normal != HTCLIENT as isize {
@@ -760,11 +804,13 @@ fn run() -> Result<(), nwg::NwgError> {
                             (&a.minimize, chrome::Face::Strip("−")),
                             (
                                 &a.maximize,
-                                chrome::Face::Strip(if IsZoomed(raw as isize) != 0 {
-                                    "❐"
-                                } else {
-                                    "□"
-                                }),
+                                chrome::Face::Strip(
+                                    if a.fullscreen.get().is_some() || IsZoomed(raw as isize) != 0 {
+                                        "❐"
+                                    } else {
+                                        "□"
+                                    },
+                                ),
                             ),
                             (&a.quit, chrome::Face::Strip("×")),
                             (&a.go, chrome::Face::FieldGlyph("›")),
@@ -888,7 +934,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 a.stop_video();
                 nwg::stop_thread_dispatch()
             }
-            OnResize if handle == a.window => a.resize(),
+            OnResize | OnWindowMaximize if handle == a.window => a.resize(),
             OnNotice if handle == a.notice => a.arrived(),
             OnButtonClick if handle == a.go => a.enter(false),
             OnButtonClick if handle == a.forward => a.history_step(1),
@@ -910,17 +956,7 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.minimize => unsafe {
                 ShowWindow(a.window.handle.hwnd().unwrap() as isize, SW_MINIMIZE);
             },
-            OnButtonClick if handle == a.maximize => unsafe {
-                let h = a.window.handle.hwnd().unwrap() as isize;
-                ShowWindow(
-                    h,
-                    if IsZoomed(h) != 0 {
-                        SW_RESTORE
-                    } else {
-                        SW_MAXIMIZE
-                    },
-                );
-            },
+            OnButtonClick if handle == a.maximize => a.toggle_fullscreen(),
             OnButtonClick if handle == a.quit => unsafe {
                 PostMessageW(a.window.handle.hwnd().unwrap() as isize, WM_CLOSE, 0, 0);
             },
@@ -969,6 +1005,16 @@ fn run() -> Result<(), nwg::NwgError> {
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
                 let key = msg.wParam as u16;
+                if key == 13 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
+                    app.enter(false);
+                    continue;
+                }
+                if (key == 0x7a || (key == 0x1b && app.fullscreen.get().is_some()))
+                    && (msg.lParam & (1 << 30)) == 0
+                {
+                    app.toggle_fullscreen();
+                    continue;
+                }
                 if GetKeyState(VK_CONTROL as i32) < 0 {
                     match key {
                         0x44 => {
