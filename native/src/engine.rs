@@ -46,6 +46,7 @@ impl Events {
 
 pub struct Tab {
     pub id: u64,
+    events: Rc<RefCell<Events>>,
     pub env: ICoreWebView2Environment,
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
@@ -117,6 +118,7 @@ impl Opening {
                     let core = unsafe { controller.CoreWebView2()? };
                     let tab = Tab {
                         id: NEXT.fetch_add(1, Ordering::Relaxed),
+                        events: Rc::new(RefCell::new(request.events.clone())),
                         env: shared,
                         core,
                         controller,
@@ -231,7 +233,7 @@ impl Opening {
         tab.full_ubo = id.is_some();
         tab.extension_id = id;
         unsafe {
-            tab.configure(self.addons.clone(), self.events.clone())?;
+            tab.configure(self.addons.clone())?;
         }
 
         self.events.post(Event::Ready(self.token, Ok(Rc::new(tab))));
@@ -367,11 +369,8 @@ impl Tab {
             request.fail(e)
         }
     }
-    unsafe fn configure(
-        &self,
-        addons: Rc<RefCell<Addons>>,
-        events: Events,
-    ) -> windows::core::Result<()> {
+    unsafe fn configure(&self, addons: Rc<RefCell<Addons>>) -> windows::core::Result<()> {
+        let events = self.events.clone();
         let core = &self.core;
         let id = self.id;
         let settings = core.Settings()?;
@@ -417,7 +416,7 @@ impl Tab {
             move |v: &ICoreWebView2| {
                 if first.get() && !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank") {
                     first.set(false);
-                    events.post(Event::DocumentReady(id));
+                    events.borrow().post(Event::DocumentReady(id));
                 }
             }
         };
@@ -451,7 +450,7 @@ impl Tab {
         let signal = events.clone();
         core.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
-                signal.post(Event::Changed(id));
+                signal.borrow().post(Event::Changed(id));
                 Ok(())
             })),
             &mut token,
@@ -459,7 +458,7 @@ impl Tab {
         let signal = events.clone();
         core.add_DocumentTitleChanged(
             &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
-                signal.post(Event::Changed(id));
+                signal.borrow().post(Event::Changed(id));
                 Ok(())
             })),
             &mut token,
@@ -467,7 +466,7 @@ impl Tab {
         let signal = events.clone();
         core.add_HistoryChanged(
             &HistoryChangedEventHandler::create(Box::new(move |_, _| {
-                signal.post(Event::Changed(id));
+                signal.borrow().post(Event::Changed(id));
                 Ok(())
             })),
             &mut token,
@@ -478,7 +477,7 @@ impl Tab {
                 if let Some(v) = v {
                     let mut full = BOOL::default();
                     v.ContainsFullScreenElement(&mut full)?;
-                    signal.post(Event::Fullscreen(id, full.as_bool()));
+                    signal.borrow().post(Event::Fullscreen(id, full.as_bool()));
                 }
                 Ok(())
             })),
@@ -510,7 +509,7 @@ impl Tab {
                                 {
                                     current.set_query(None);
                                     current.set_fragment(None);
-                                    action_events.post(Event::Listing(id, current));
+                                    action_events.borrow().post(Event::Listing(id, current));
                                 }
                             }
                             return Ok(());
@@ -545,7 +544,7 @@ impl Tab {
                     if user.as_bool() && (s.is_empty() || s == "about:blank" || https(&s).is_some())
                     {
                         let d = a.GetDeferral()?;
-                        signal.post(Event::Popup(id, a, d));
+                        signal.borrow().post(Event::Popup(id, a, d));
                     }
                 }
                 Ok(())
@@ -565,7 +564,7 @@ impl Tab {
                         && (key == 0x7a || ctrl && matches!(key, 0x4c | 0x54 | 0x57))
                     {
                         a.SetHandled(true)?;
-                        events.post(Event::Key(id, key));
+                        events.borrow().post(Event::Key(id, key));
                     }
                 }
                 Ok(())
@@ -623,6 +622,12 @@ impl Tab {
     }
     pub fn runtime_version(&self) -> String {
         unsafe { text(|p| self.env.BrowserVersionString(p)) }
+    }
+    pub fn move_to_window(&self, parent: isize, events: &Events) -> Result<(), String> {
+        result(unsafe { self.controller.SetParentWindow(HWND(parent as _)) })?;
+        self.events.replace(events.clone());
+        self.restore_surface(parent);
+        Ok(())
     }
     pub fn listing_progress(&self, listing: &Url, busy: bool) {
         let detail = serde_json::json!({"path": listing.path(), "busy": busy});

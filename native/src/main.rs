@@ -4,6 +4,7 @@ mod bookmarks;
 mod dialogs;
 mod personalize;
 mod surface;
+mod tab_drag;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
@@ -86,6 +87,7 @@ enum RuntimeState {
     Ready,
 }
 struct Browser {
+    closing: Cell<bool>,
     runtime: Cell<RuntimeState>,
     prime_tx: mpsc::Sender<Result<(), String>>,
     prime_rx: mpsc::Receiver<Result<(), String>>,
@@ -122,7 +124,7 @@ struct Browser {
     notice: nwg::Notice,
     view: RefCell<View>,
     panel: manager::Panel,
-    packages: RefCell<packages::Packages>,
+    packages: Rc<RefCell<packages::Packages>>,
     installing: Cell<bool>,
     preview_tx: mpsc::Sender<InstallReply>,
     preview_rx: mpsc::Receiver<InstallReply>,
@@ -153,7 +155,7 @@ fn private_window() -> bool {
     })
 }
 impl Browser {
-    fn new() -> Result<Self, nwg::NwgError> {
+    fn new(source: Option<&Browser>) -> Result<Self, nwg::NwgError> {
         let mut window = Default::default();
         nwg::Window::builder()
             .flags(nwg::WindowFlags::MAIN_WINDOW)
@@ -228,6 +230,7 @@ impl Browser {
         let completion =
             autocomplete::Completion::new(address.handle.hwnd().unwrap() as isize).ok();
         let app = Self {
+            closing: Cell::new(false),
             runtime: Cell::new(RuntimeState::Cold),
             prime_tx,
             prime_rx,
@@ -239,7 +242,9 @@ impl Browser {
             web_events,
             web_rx,
             panel,
-            packages: RefCell::new(packages::Packages::new(directory)),
+            packages: source
+                .map(|s| s.packages.clone())
+                .unwrap_or_else(|| Rc::new(RefCell::new(packages::Packages::new(directory)))),
             installing: Cell::new(false),
             switch_job: Default::default(),
             preview_tx,
@@ -276,7 +281,7 @@ impl Browser {
             canvas,
             notice,
             view: RefCell::new(View::new()),
-            addons: Default::default(),
+            addons: source.map(|s| s.addons.clone()).unwrap_or_default(),
             history: Default::default(),
             busy: Cell::new(false),
             send,
@@ -304,6 +309,15 @@ impl Browser {
         app.forward.set_enabled(false);
         app.reload.set_enabled(false);
         app.address.set_focus();
+        if let Some(source) = source {
+            app.recent.replace(source.recent.borrow().clone());
+            app.update_completion();
+            app.refresh_rows();
+            if source.runtime.get() == RuntimeState::Ready {
+                app.runtime.set(RuntimeState::Ready);
+            }
+            return Ok(app);
+        }
         if let Ok(executable) = std::env::current_exe() {
             if let Some(folder) = executable.parent() {
                 let pack = folder.join("cove-filters");
@@ -1660,6 +1674,10 @@ impl Browser {
             self.active.set(index);
             std::mem::take(&mut tabs[index].state)
         };
+        self.restore_tab_state(next);
+        self.address.set_focus();
+    }
+    fn restore_tab_state(&self, next: TabState) {
         if let Some(form) = &next.page.form {
             self.panel.search.set_text(&form.value);
         }
@@ -1678,7 +1696,6 @@ impl Browser {
         }
         self.nav_buttons();
         self.redraw();
-        self.address.set_focus();
         unsafe {
             InvalidateRect(self.window.handle.hwnd().unwrap() as isize, ptr::null(), 1);
         }
@@ -2046,11 +2063,27 @@ impl Browser {
         self.redraw();
     }
 }
-fn run() -> Result<(), nwg::NwgError> {
-    nwg::init()?;
-    let _icons = icons::GraphicsRuntime::start();
-    nwg::Font::set_global_family("Segoe UI")?;
-    let app = Rc::new(Browser::new()?);
+struct BrowserWindow {
+    app: Rc<Browser>,
+    events: nwg::EventHandler,
+    paint: nwg::RawEventHandler,
+    toolbar: nwg::RawEventHandler,
+    edit_frame: nwg::RawEventHandler,
+    field: isize,
+}
+impl Drop for BrowserWindow {
+    fn drop(&mut self) {
+        nwg::unbind_event_handler(&self.events);
+        for handler in [&self.paint, &self.toolbar, &self.edit_frame] {
+            let _ = nwg::unbind_raw_event_handler(handler);
+        }
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::DeleteObject(self.field);
+        }
+    }
+}
+fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
+    let app = Rc::new(Browser::new(source)?);
     let a = app.clone();
     let field = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(chrome::FIELD) };
     let edit_frame =
@@ -2474,7 +2507,10 @@ fn run() -> Result<(), nwg::NwgError> {
             match event {
                 OnWindowClose => {
                     a.stop_video();
-                    nwg::stop_thread_dispatch()
+                    a.closing.set(true);
+                    unsafe {
+                        PostMessageW(a.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0);
+                    }
                 }
                 OnResize | OnWindowMaximize if handle == a.window => a.resize(),
                 OnNotice if handle == a.notice => a.arrived(),
@@ -2599,8 +2635,11 @@ fn run() -> Result<(), nwg::NwgError> {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
-    app.window.set_visible(true);
-    app.address.set_focus();
+    // A detached window is shown at its drop position after its tab is attached.
+    if source.is_none() {
+        app.window.set_visible(true);
+        app.address.set_focus();
+    }
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::*;
         RedrawWindow(
@@ -2614,19 +2653,53 @@ fn run() -> Result<(), nwg::NwgError> {
     if private_window() {
         app.window.set_text("Private window — Cove Native");
     }
+    Ok(BrowserWindow {
+        app,
+        events,
+        paint,
+        toolbar,
+        edit_frame,
+        field,
+    })
+}
+fn run() -> Result<(), nwg::NwgError> {
+    nwg::init()?;
+    let _icons = icons::GraphicsRuntime::start();
+    nwg::Font::set_global_family("Segoe UI")?;
+    let first = create_window(None)?;
     if let Some(arg) = std::env::args().skip(1).find(|s| s != "--private-window") {
+        let app = &first.app;
         app.address.set_text(&arg);
         app.enter(false);
     }
+    let mut windows = vec![first];
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT,
         };
         let mut middle_down = 0;
         let mut tile_down = None;
+        let mut drag = tab_drag::Gesture::default();
         let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+        loop {
+            windows.retain(|window| !window.app.closing.get());
+            drag.finish_deferred(&mut windows);
+            if windows.is_empty() || GetMessageW(&mut msg, 0, 0, 0) <= 0 {
+                break;
+            }
             let root = GetAncestor(msg.hwnd, GA_ROOT);
+            let Some(app) = windows
+                .iter()
+                .find(|w| w.app.window.handle.hwnd().unwrap() as isize == root)
+                .map(|w| w.app.clone())
+            else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            };
+            if drag.handle(&app, &msg, &mut windows) {
+                continue;
+            }
             if root == app.window.handle.hwnd().unwrap() as isize
                 && app.surface.screen.get() == Screen::Settings
                 && msg.message == WM_MOUSEWHEEL
@@ -2795,13 +2868,6 @@ fn run() -> Result<(), nwg::NwgError> {
                 DispatchMessageW(&msg);
             }
         }
-    }
-    nwg::unbind_event_handler(&events);
-    let _ = nwg::unbind_raw_event_handler(&paint);
-    let _ = nwg::unbind_raw_event_handler(&toolbar);
-    let _ = nwg::unbind_raw_event_handler(&edit_frame);
-    unsafe {
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(field);
     }
     Ok(())
 }
