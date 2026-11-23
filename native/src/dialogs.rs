@@ -59,6 +59,202 @@ fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, n
         .build(&mut b)?;
     Ok(b)
 }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Choice {
+    Cancel,
+    Reader,
+    Web,
+    Firefox,
+}
+
+pub fn install(
+    owner: &nwg::Window,
+    name: &str,
+    permissions: &[String],
+    reader: bool,
+    web: bool,
+    firefox: bool,
+    appearance: usize,
+) -> Result<Choice, nwg::NwgError> {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+        UI::Controls::DRAWITEMSTRUCT,
+    };
+    let light = appearance == 1;
+    let (bg, fg, button_bg): (u32, u32, u32) = if light {
+        (0xf7f7f7, 0x202020, 0xe7e7e7)
+    } else {
+        (0x001a1715, 0x00eeebe9, 0x003a322c)
+    };
+    let w = window(owner, "Install add-on", (480, 146))?;
+    let mut question = nwg::Label::default();
+    nwg::Label::builder()
+        .parent(&w)
+        .position((18, 15))
+        .size((444, 45))
+        .text(&format!("Would you like to install {name}?"))
+        .build(&mut question)?;
+    let mut details = nwg::TextBox::default();
+    nwg::TextBox::builder()
+        .readonly(true)
+        .flags(
+            nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::TAB_STOP,
+        )
+        .parent(&w)
+        .position((18, 61))
+        .size((444, 97))
+        .text(&permissions.join("\r\n"))
+        .build(&mut details)?;
+    details.set_visible(false);
+    let cancel = button(&w, "Cancel", 367, 102)?;
+    let primary = button(
+        &w,
+        if web {
+            "Install in Cove"
+        } else if reader {
+            "Install in reader"
+        } else {
+            "Open Firefox Edition"
+        },
+        if (reader || web) && firefox { 18 } else { 195 },
+        102,
+    )?;
+    primary.set_size(if (reader || web) && firefox { 132 } else { 164 }, 30);
+    let alternate = button(&w, "Open Firefox Edition", 156, 102)?;
+    alternate.set_size(164, 30);
+    alternate.set_visible((reader || web) && firefox);
+    let more = button(&w, "Permissions", 18, 62)?;
+    more.set_visible(!permissions.is_empty());
+    let colors = unsafe { CreateSolidBrush(bg) };
+    let height = Cell::new(false);
+    let result = Cell::new(Choice::Cancel);
+    let done = Cell::new(false);
+    let h = w.handle.hwnd().unwrap() as isize;
+    unsafe {
+        let dark = (!light) as i32;
+        DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
+        for b in [&cancel, &primary, &alternate, &more] {
+            SendMessageW(
+                b.handle.hwnd().unwrap() as _,
+                BM_SETSTYLE,
+                BS_OWNERDRAW as _,
+                1,
+            );
+        }
+    }
+    let paint = nwg::bind_raw_event_handler(&w.handle, 0x10008, move |hwnd, msg, wp, lp| unsafe {
+        match msg {
+            WM_ERASEBKGND => {
+                let mut r = std::mem::zeroed();
+                GetClientRect(hwnd as _, &mut r);
+                FillRect(wp as _, &r, colors);
+                Some(1)
+            }
+            WM_CTLCOLORSTATIC => {
+                SetTextColor(wp as _, fg);
+                SetBkColor(wp as _, bg);
+                Some(colors)
+            }
+            WM_DRAWITEM if lp != 0 => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                let dc = item.hDC;
+                let saved = SaveDC(dc);
+                FillRect(dc, &item.rcItem, colors);
+                let shade = CreateSolidBrush(if item.itemState & 1 != 0 {
+                    if light {
+                        0xd7d7d7
+                    } else {
+                        0x004c4139
+                    }
+                } else {
+                    button_bg
+                });
+                SelectObject(dc, shade);
+                SelectObject(dc, GetStockObject(NULL_PEN));
+                let mut r: RECT = item.rcItem;
+                RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
+                let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+                if font != 0 {
+                    SelectObject(dc, font);
+                }
+                SetBkMode(dc, TRANSPARENT as _);
+                SetTextColor(dc, fg);
+                let mut label = [0u16; 80];
+                let n = GetWindowTextW(item.hwndItem, label.as_mut_ptr(), 80);
+                DrawTextW(
+                    dc,
+                    label.as_ptr(),
+                    n,
+                    &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if item.itemState & 16 != 0 {
+                    InflateRect(&mut r, -4, -4);
+                    DrawFocusRect(dc, &r);
+                }
+                RestoreDC(dc, saved);
+                DeleteObject(shade);
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+    let result = Rc::new(result);
+    let done = Rc::new(done);
+    let outcome = result.clone();
+    let finished = done.clone();
+    let events = nwg::full_bind_event_handler(&w.handle, move |ev, _, id| {
+        if ev == nwg::Event::OnWindowClose || (ev == nwg::Event::OnButtonClick && id == cancel) {
+            finished.set(true)
+        } else if ev == nwg::Event::OnButtonClick && (id == primary || id == alternate) {
+            outcome.set(if id == primary && web {
+                Choice::Web
+            } else if id == primary && reader {
+                Choice::Reader
+            } else {
+                Choice::Firefox
+            });
+            finished.set(true)
+        } else if ev == nwg::Event::OnButtonClick && id == more {
+            let open = !height.get();
+            height.set(open);
+            let delta = if open { 105 } else { -105 };
+            unsafe {
+                let mut r = std::mem::zeroed();
+                GetWindowRect(h, &mut r);
+                SetWindowPos(
+                    h,
+                    0,
+                    0,
+                    0,
+                    r.right - r.left,
+                    r.bottom - r.top + delta,
+                    SWP_NOMOVE | SWP_NOZORDER,
+                );
+            }
+            details.set_position(18, 99);
+            details.set_visible(open);
+            for b in [&primary, &alternate, &cancel] {
+                let (x, _) = b.position();
+                b.set_position(x, if open { 207 } else { 102 });
+            }
+            more.set_text(if open {
+                "Hide permissions"
+            } else {
+                "Permissions"
+            });
+        }
+    });
+    modal(owner, &w, &done);
+    nwg::unbind_event_handler(&events);
+    let _ = nwg::unbind_raw_event_handler(&paint);
+    drop(question);
+    unsafe {
+        DeleteObject(colors);
+    }
+    Ok(result.get())
+}
 pub fn shortcut(
     owner: &nwg::Window,
     old: Option<&Shortcut>,

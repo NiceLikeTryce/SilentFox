@@ -12,6 +12,7 @@ mod icons;
 mod manager;
 mod packages;
 mod view;
+mod webpackages;
 use cove_native::{
     document::{fetch_with_assets, Page, Style},
     extensions::Addons,
@@ -42,7 +43,29 @@ struct TabState {
     page: Page,
     offset: i32,
 }
+struct PopupTarget(
+    webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
+    webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+);
+impl Drop for PopupTarget {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.1.Complete();
+        }
+    }
+}
+enum Destination {
+    Address(Url),
+    Dashboard,
+    ChangeExtension(String, Option<bool>),
+    Popup(PopupTarget),
+}
+type CheckedPackage = (
+    Arc<cove_native::catalog::Offer>,
+    Result<(tempfile::NamedTempFile, bool, Option<serde_json::Value>), String>,
+);
 struct Tab {
+    pending: Option<(u64, Destination)>,
     screen: Screen,
     web: Option<Rc<engine::Tab>>,
     button: nwg::Button,
@@ -79,6 +102,8 @@ struct Browser {
     bookmarks_menu: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     tabs: RefCell<Vec<Tab>>,
+    opening: Cell<Option<u64>>,
+    token: Cell<u64>,
     active: Cell<usize>,
     position: Cell<usize>,
     canvas: nwg::ExternCanvas,
@@ -87,11 +112,11 @@ struct Browser {
     panel: manager::Panel,
     packages: RefCell<packages::Packages>,
     installing: Cell<bool>,
-    download_tx: mpsc::Sender<Result<tempfile::NamedTempFile, String>>,
-    download_rx: mpsc::Receiver<Result<tempfile::NamedTempFile, String>>,
+    download_tx: mpsc::Sender<CheckedPackage>,
+    download_rx: mpsc::Receiver<CheckedPackage>,
     offer_tx: mpsc::Sender<(u64, Url, Result<Arc<cove_native::catalog::Offer>, String>)>,
     offer_rx: mpsc::Receiver<(u64, Url, Result<Arc<cove_native::catalog::Offer>, String>)>,
-    filters_active: Cell<bool>,
+    extension_rows: RefCell<Vec<packages::Entry>>,
     addons: Rc<RefCell<Addons>>,
     web_events: engine::Events,
     web_rx: mpsc::Receiver<engine::Event>,
@@ -160,6 +185,7 @@ impl Browser {
         let extensions = button("Manage extensions")?;
         let bookmarks_menu = button("Bookmarks")?;
         let first = Tab {
+            pending: None,
             screen: Screen::Home,
             web: None,
             manager: false,
@@ -200,7 +226,7 @@ impl Browser {
             download_rx,
             offer_tx,
             offer_rx,
-            filters_active: Cell::new(false),
+            extension_rows: Default::default(),
             window,
             fullscreen: Cell::new(None),
             address_host,
@@ -222,6 +248,8 @@ impl Browser {
             bookmarks: Default::default(),
             tabs: RefCell::new(vec![first]),
             active: Cell::new(0),
+            opening: Cell::new(None),
+            token: Cell::new(0),
             position: Cell::new(0),
             canvas,
             notice,
@@ -259,14 +287,7 @@ impl Browser {
                 let pack = folder.join("cove-filters");
                 if pack.exists() {
                     match app.addons.borrow_mut().load_filter_pack(&pack) {
-                        Ok(()) => {
-                            app.filters_active.set(true);
-                            app.window
-                                .set_text("Cove Native — Community filters active");
-                            app.message(
-                                "Community filters active. Enter an HTTPS address to browse.",
-                            );
-                        }
+                        Ok(()) => {}
                         Err(error) => {
                             app.message(&format!("Community filters could not load. {error}"))
                         }
@@ -335,14 +356,14 @@ impl Browser {
         // The native EDIT may be re-themed by Windows. Its non-client edge lies
         // outside this clipping parent so it cannot draw a rectangle on the pill.
         let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
-        self.address_host.set_position(address_x, 47);
+        self.address_host.set_position(address_x, 52);
         self.address_host.set_size(width, 21);
         self.address.set_position(-5, -5);
         self.address.set_size(width + 10, 31);
-        self.go.set_position(w as i32 - 132 - gutter, 41);
-        self.go.set_size(28, 30);
-        self.star.set_position(w as i32 - 104 - gutter, 41);
-        self.star.set_size(28, 30);
+        self.go.set_position(w as i32 - 132 - gutter, 49);
+        self.go.set_size(28, 26);
+        self.star.set_position(w as i32 - 104 - gutter, 49);
+        self.star.set_size(28, 26);
         self.extensions.set_position(w as i32 - 71, 43);
         self.extensions.set_size(30, 30);
         self.menu.set_position(w as i32 - 41, 44);
@@ -389,6 +410,18 @@ impl Browser {
             &self.prefs.borrow(),
             &self.tiles(),
         );
+        // Visible controls share the canvas rectangle and must receive pointer input first.
+        unsafe {
+            SetWindowPos(
+                self.canvas.handle.hwnd().unwrap() as _,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+            );
+        }
         self.canvas.set_position(0, top);
         self.canvas.set_size(w, h.saturating_sub(top as u32));
         if let Some(web) = &tabs[self.active.get()].web {
@@ -400,7 +433,7 @@ impl Browser {
             tabs[self.active.get()].manager,
             catalog,
             self.view.borrow().page.offer.as_deref(),
-            &self.packages.borrow().entries,
+            &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
         unsafe {
@@ -481,17 +514,19 @@ impl Browser {
             self.native_navigate(url, target, assets);
             return;
         }
-        if self.busy.replace(true) {
+        if self.busy.get() {
             return;
         }
         self.stop_video();
-        let outcome = self.ensure_web().and_then(|web| web.navigate(&url));
-        self.busy.set(false);
-        if let Err(error) = outcome {
-            self.tabs.borrow_mut()[self.active.get()].web.take();
-            self.message(&error);
+        if let Some(web) = self.current_web() {
+            if let Err(e) = web.navigate(&url) {
+                self.message(&e)
+            } else {
+                self.address.set_text(url.as_str())
+            }
         } else {
             self.address.set_text(url.as_str());
+            self.queue_web(Destination::Address(url));
         }
         self.resize();
         self.nav_buttons();
@@ -499,41 +534,113 @@ impl Browser {
     fn current_web(&self) -> Option<Rc<engine::Tab>> {
         self.tabs.borrow()[self.active.get()].web.clone()
     }
-    fn ensure_web(&self) -> Result<Rc<engine::Tab>, String> {
-        if let Some(tab) = self.current_web() {
-            return Ok(tab);
+    fn queue_web(&self, target: Destination) {
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = &mut tabs[self.active.get()];
+        tab.manager = false;
+        tab.screen = Screen::Web;
+        let id = tab.pending.as_ref().map(|(id, _)| *id).unwrap_or_else(|| {
+            let id = self.token.get() + 1;
+            self.token.set(id);
+            id
+        });
+        tab.pending = Some((id, target));
+        tab.button.set_text("Loading…");
+        drop(tabs);
+        self.message("Loading page…");
+        self.resize();
+        self.start_pending();
+    }
+    fn start_pending(&self) {
+        if self.opening.get().is_some() {
+            return;
         }
-        let shared = self.tabs.borrow().iter().find_map(|t| {
+        let tabs = self.tabs.borrow();
+        let Some(id) = tabs
+            .iter()
+            .find_map(|t| t.pending.as_ref().map(|(id, _)| *id))
+        else {
+            return;
+        };
+        let shared = tabs.iter().find_map(|t| {
             t.web
                 .as_ref()
                 .map(|w| (w.env.clone(), w.extension_id.clone()))
         });
-        let folder = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name("cove-web-profile");
-        let h = self.canvas.handle.hwnd().unwrap() as isize;
-        let web = engine::Tab::create(
-            h,
-            &folder,
-            shared,
-            self.addons.clone(),
-            self.web_events.clone(),
-        )?;
-        {
-            let mut tabs = self.tabs.borrow_mut();
-            let tab = &mut tabs[self.active.get()];
-            tab.manager = false;
-            tab.web = Some(web.clone());
+        drop(tabs);
+        self.opening.set(Some(id));
+        match std::env::current_exe() {
+            Ok(p) => engine::Tab::start(
+                id,
+                self.canvas.handle.hwnd().unwrap() as _,
+                &p.with_file_name("cove-web-profile"),
+                shared,
+                self.addons.clone(),
+                self.web_events.clone(),
+            ),
+            Err(e) => self.web_ready(id, Err(e.to_string())),
         }
-        self.view.borrow_mut().replace(Page::default());
-        self.resize();
-        web.apply_prefs(&self.prefs.borrow());
-        web.visible(true);
-        Ok(web)
+    }
+    fn web_ready(&self, id: u64, result: Result<Rc<engine::Tab>, String>) {
+        self.opening.set(None);
+        let pending = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.iter_mut()
+                .enumerate()
+                .find(|(_, t)| t.pending.as_ref().is_some_and(|(n, _)| *n == id))
+                .map(|(i, t)| (i, t.pending.take().unwrap().1))
+        };
+        if let Some((i, target)) = pending {
+            let active = i == self.active.get();
+            let result = result.and_then(|web| {
+                web.apply_prefs(&self.prefs.borrow());
+                self.tabs.borrow_mut()[i].web = Some(web.clone());
+                web.resize(self.canvas.handle.hwnd().unwrap() as _);
+                web.visible(active);
+                match target {
+                    Destination::Address(u) => web.navigate(&u),
+                    Destination::ChangeExtension(id, enabled) => {
+                        web.change_package(id, enabled, self.web_events.clone())
+                    }
+                    Destination::Dashboard => web
+                        .dashboard()
+                        .ok_or_else(|| "uBlock Origin is unavailable in this window.".to_string())
+                        .and_then(|u| web.navigate(&u)),
+                    Destination::Popup(p) => unsafe {
+                        p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
+                    },
+                }
+            });
+            if let Err(e) = result {
+                let mut tabs = self.tabs.borrow_mut();
+                tabs[i].web.take();
+                tabs[i].button.set_text("Page unavailable");
+                tabs[i].state.page = Page::message(&e);
+                drop(tabs);
+                if active {
+                    self.message(&e)
+                }
+            }
+            if active {
+                self.resize();
+                self.nav_buttons();
+            }
+        }
+        self.start_pending();
     }
     fn handle_web(&self, event: engine::Event) {
         use engine::Event;
+        if let Event::ExtensionResult(result) = event {
+            self.installing.set(false);
+            self.extension_status(&result.unwrap_or_else(|e| e));
+            return;
+        }
+        if let Event::Ready(token, result) = event {
+            self.web_ready(token, result);
+            return;
+        }
         let id = match &event {
+            Event::Ready(..) | Event::ExtensionResult(..) => unreachable!(),
             Event::Listing(i, _)
             | Event::Changed(i)
             | Event::Fullscreen(i, _)
@@ -624,16 +731,10 @@ impl Browser {
             Event::Popup(_, args, deferral) => {
                 if index.is_some() && !self.busy.get() {
                     self.add_tab();
-                    self.busy.set(true);
-                    match self.ensure_web() {
-                        Ok(w) => {
-                            let _ = unsafe { args.SetNewWindow(&w.core) };
-                        }
-                        Err(e) => self.message(&e),
-                    }
-                    self.busy.set(false);
+                    self.queue_web(Destination::Popup(PopupTarget(args, deferral)));
+                } else {
+                    let _ = unsafe { deferral.Complete() };
                 }
-                let _ = unsafe { deferral.Complete() };
             }
             Event::Fullscreen(_, full) if active => {
                 if full != self.fullscreen.get().is_some() {
@@ -659,6 +760,7 @@ impl Browser {
         if self.busy.replace(true) {
             return;
         }
+        self.tabs.borrow_mut()[self.active.get()].pending.take();
         self.tabs.borrow_mut()[self.active.get()].web.take();
         if self.is_manager() {
             self.tabs.borrow_mut()[self.active.get()].manager = false;
@@ -691,35 +793,51 @@ impl Browser {
             }) {
                 match result {
                     Ok(offer) => self.install_offer(offer),
-                    Err(e) => {
-                        nwg::modal_info_message(&self.window, "Extension compatibility", &e);
+                    Err(e) if e.contains("limits") && self.firefox_edition().is_some() => {
+                        let name = listing
+                            .path()
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("add-on");
+                        self.confirm_package(Path::new(""), name, &[], false, Some(&listing), None);
                     }
+                    Err(e) => self.extension_status(&e),
                 }
             }
         }
         while let Ok(event) = self.web_rx.try_recv() {
             self.handle_web(event);
         }
-        if let Ok(done) = self.download_rx.try_recv() {
+        if let Ok((offer, result)) = self.download_rx.try_recv() {
             self.installing.set(false);
-            let still_on_listing = self.view.borrow().page.offer.is_some();
-            let result = done.and_then(|temp| self.packages.borrow_mut().install(temp.path()));
-            let installed = result.is_ok();
-            if self.window.text() == "Downloading extension — Cove Native" {
-                self.window.set_text("Mozilla Add-ons — Cove Native");
-            }
-            self.package_result(result);
-            if installed {
-                if !self.busy.get() && still_on_listing {
-                    self.open_extensions()
-                } else {
-                    nwg::modal_info_message(
-                        &self.window,
-                        "Extensions",
-                        "Extension installed in Cove Native.",
-                    );
+            match result {
+                Ok((package, supported, web_manifest)) => {
+                    if self.current_listing().as_ref().is_some_and(|u| {
+                        u.path().trim_end_matches('/').rsplit('/').next()
+                            == offer
+                                .listing
+                                .path()
+                                .trim_end_matches('/')
+                                .rsplit('/')
+                                .next()
+                    }) {
+                        self.confirm_package(
+                            package.path(),
+                            &offer.name,
+                            &offer.permissions,
+                            supported,
+                            Some(&offer.listing),
+                            web_manifest
+                                .as_ref()
+                                .filter(|_| !private_window() && self.current_web().is_some())
+                                .map(|m| (m, offer.as_ref())),
+                        );
+                    }
                 }
+                Err(e) => self.extension_status(&e),
             }
+            self.resize();
         }
         while let Ok((id, result)) = self.media_rx.try_recv() {
             if self
@@ -813,47 +931,124 @@ impl Browser {
         if self.installing.get() {
             return;
         }
+        self.refresh_rows();
         if self
-            .packages
+            .extension_rows
             .borrow()
-            .entries
             .iter()
-            .any(|e| e.id == offer.guid)
+            .any(|e| e.id == offer.guid && !e.key.starts_with("gecko:"))
         {
             self.open_extensions();
             return;
         }
-        let permissions = if offer.permissions.is_empty() {
-            "None listed.".to_owned()
-        } else {
-            offer.permissions.join("\n")
-        };
-        let message=format!("Install {} {} from Mozilla Add-ons in Cove Native?\n\nPublisher: {}\n\nRequested access:\n{}\n\nCove checks native compatibility before saving. Extensions requiring unsupported APIs will be declined.",offer.name,offer.version,offer.author,permissions);
-        let answer = unsafe {
-            MessageBoxW(
-                self.window.handle.hwnd().unwrap() as _,
-                chrome::wide(&message).as_ptr(),
-                chrome::wide("Install extension in Cove?").as_ptr(),
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-            )
-        };
-        if answer != IDYES {
-            return;
-        }
         self.installing.set(true);
         self.panel.add.set_enabled(false);
-        self.window.set_text("Downloading extension — Cove Native");
         let addons = self.addons.borrow().clone();
         let tx = self.download_tx.clone();
         let n = self.notice.sender();
         std::thread::spawn(move || {
-            if tx
-                .send(cove_native::catalog::download(&offer, &addons))
-                .is_ok()
-            {
-                n.notice();
+            let result = cove_native::catalog::download(&offer, &addons).and_then(|temp| {
+                packages::metadata(temp.path())?;
+                let supported = addons.clone().install(temp.path()).is_ok();
+                let manifest = webpackages::web_manifest(temp.path());
+                Ok((temp, supported, manifest))
+            });
+            if tx.send((offer, result)).is_ok() {
+                n.notice()
             }
         });
+    }
+    fn current_listing(&self) -> Option<Url> {
+        self.current_web()
+            .and_then(|w| Url::parse(&w.state().0).ok())
+            .or_else(|| self.history.borrow().get(self.position.get()).cloned())
+            .filter(cove_native::catalog::is_listing)
+    }
+    fn confirm_package(
+        &self,
+        path: &Path,
+        name: &str,
+        permissions: &[String],
+        reader: bool,
+        listing: Option<&Url>,
+        web_package: Option<(&serde_json::Value, &cove_native::catalog::Offer)>,
+    ) {
+        let edition = self.firefox_edition();
+        if !reader && web_package.is_none() && edition.is_none() {
+            self.extension_status(
+                "This add-on needs Cove Firefox Edition. Install that edition to use it.",
+            );
+            return;
+        }
+        let appearance = self.prefs.borrow().appearance;
+        let access = webpackages::access(path, permissions);
+        let action = dialogs::install(
+            &self.window,
+            name,
+            &access,
+            reader,
+            web_package.is_some(),
+            edition.is_some(),
+            appearance,
+        );
+        match action {
+            Ok(dialogs::Choice::Web) => {
+                if let (Some((manifest, offer)), Some(web)) = (web_package, self.current_web()) {
+                    self.installing.set(true);
+                    let result = webpackages::prepare(path, manifest).and_then(|folder| {
+                        web.install_package(
+                            folder,
+                            webpackages::Installed {
+                                id: String::new(),
+                                guid: offer.guid.clone(),
+                                name: name.into(),
+                                version: offer.version.clone(),
+                                enabled: false,
+                                folder: String::new(),
+                            },
+                            self.web_events.clone(),
+                        )
+                    });
+                    if let Err(e) = result {
+                        self.installing.set(false);
+                        self.extension_status(&e)
+                    }
+                }
+            }
+            Ok(dialogs::Choice::Reader) => {
+                let result = self.packages.borrow_mut().install(path);
+                match result {
+                    Ok(addons) => {
+                        self.addons.replace(addons);
+                        self.extension_status(&format!("{name} installed in the native reader."));
+                    }
+                    Err(e) => self.extension_status(&e),
+                }
+            }
+            Ok(dialogs::Choice::Firefox) => {
+                if let Some(launcher) = edition {
+                    let mut command = std::process::Command::new(launcher);
+                    command.arg("--new-tab");
+                    if let Some(u) = listing {
+                        command.arg(u.as_str());
+                    } else {
+                        command.arg(path);
+                    }
+                    match command.spawn() {
+                        Ok(_) => {
+                            self.extension_status("Finish installation in Cove Firefox Edition.")
+                        }
+                        Err(e) => self.extension_status(&e.to_string()),
+                    }
+                }
+            }
+            Ok(dialogs::Choice::Cancel) => {}
+            Err(e) => self.extension_status(&e.to_string()),
+        }
+    }
+    fn extension_status(&self, msg: &str) {
+        self.panel.status.replace(msg.to_owned());
+        self.open_extensions();
     }
     fn enter(&self, assets: bool) {
         if matches!(
@@ -1415,6 +1610,7 @@ impl Browser {
         match chrome::button(&self.window, "Start page") {
             Ok(button) => {
                 self.tabs.borrow_mut().push(Tab {
+                    pending: None,
                     screen: Screen::Home,
                     web: None,
                     manager: false,
@@ -1621,7 +1817,23 @@ impl Browser {
     fn refresh_extensions(&self) -> Result<(), String> {
         let engine = self.packages.borrow_mut().refresh()?;
         self.addons.replace(engine);
+        self.refresh_rows();
         Ok(())
+    }
+    fn refresh_rows(&self) {
+        let mut rows = self.packages.borrow().entries.clone();
+        for e in &mut rows {
+            if !e.status.starts_with("Inactive:") {
+                e.status = "Cove native reader".into()
+            }
+        }
+        if let Ok(path) = std::env::current_exe() {
+            if let Some(root) = path.parent() {
+                rows.extend(packages::edition_entries(root));
+                rows.extend(webpackages::entries());
+            }
+        }
+        self.extension_rows.replace(rows);
     }
     fn open_extensions(&self) {
         if self.busy.get() {
@@ -1648,14 +1860,57 @@ impl Browser {
     }
     fn manage_entry(&self, index: usize) {
         let Some(entry) = self
-            .packages
+            .extension_rows
             .borrow()
-            .entries
             .get(index + self.panel.first.get())
             .cloned()
         else {
             return;
         };
+        if let Some(id) = entry.key.strip_prefix("engine:") {
+            let cmd = unsafe {
+                chrome::menu(
+                    self.panel.actions[index].handle.hwnd().unwrap() as _,
+                    self.window.handle.hwnd().unwrap() as _,
+                    &[
+                        (
+                            1,
+                            if entry.enabled { "Disable" } else { "Enable" }.into(),
+                            true,
+                        ),
+                        (2, "Remove extension".into(), true),
+                    ],
+                )
+            };
+            if matches!(cmd, 1 | 2) && !private_window() {
+                let on = (cmd == 1).then_some(!entry.enabled);
+                let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
+                if let Some(web) = web {
+                    if let Err(e) = web.change_package(id.into(), on, self.web_events.clone()) {
+                        self.extension_status(&e)
+                    }
+                } else {
+                    self.add_tab();
+                    self.queue_web(Destination::ChangeExtension(id.into(), on))
+                }
+            }
+            return;
+        }
+        if entry.key == "web:ubo" {
+            if !private_window() {
+                self.add_tab();
+                self.queue_web(Destination::Dashboard);
+            }
+            return;
+        }
+        if entry.key.starts_with("gecko:") {
+            if let Some(launcher) = self.firefox_edition() {
+                if let Err(e) = std::process::Command::new(launcher).arg("--addons").spawn() {
+                    self.extension_status(&e.to_string())
+                }
+            }
+            return;
+        }
         let cmd = unsafe {
             chrome::menu(
                 self.panel.actions[index].handle.hwnd().unwrap() as _,
@@ -1680,9 +1935,10 @@ impl Browser {
         match result {
             Ok(engine) => {
                 self.addons.replace(engine);
+                self.refresh_rows();
             }
             Err(error) => {
-                nwg::modal_info_message(&self.window, "Extension compatibility", &error);
+                self.panel.status.replace(error);
             }
         }
         self.resize();
@@ -1701,8 +1957,29 @@ impl Browser {
         }
         if dialog.run(Some(&self.window)) {
             if let Ok(path) = dialog.get_selected_item() {
-                let result = self.packages.borrow_mut().install(Path::new(&path));
-                self.package_result(result);
+                let path = Path::new(&path);
+                match packages::metadata(path) {
+                    Ok((_, name, _)) => {
+                        let supported = self.addons.borrow().clone().install(path).is_ok();
+                        self.confirm_package(path, &name, &[], supported, None, None);
+                    }
+                    Err(_)
+                        if path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("xpi"))
+                            && self.firefox_edition().is_some() =>
+                    {
+                        self.confirm_package(
+                            path,
+                            &path.file_stem().unwrap_or_default().to_string_lossy(),
+                            &[],
+                            false,
+                            None,
+                            None,
+                        );
+                    }
+                    Err(e) => self.extension_status(&e),
+                }
             }
         }
     }
@@ -1827,6 +2104,21 @@ fn run() -> Result<(), nwg::NwgError> {
                     WM_GETMINMAXINFO => {
                         let info = &mut *(l as *mut MINMAXINFO);
                         DefWindowProcW(raw as isize, msg, w, l);
+                        use windows_sys::Win32::Graphics::Gdi::*;
+                        let mut monitor: MONITORINFO = zeroed();
+                        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                        if a.fullscreen.get().is_none()
+                            && GetMonitorInfoW(
+                                MonitorFromWindow(raw as _, MONITOR_DEFAULTTONEAREST),
+                                &mut monitor,
+                            ) != 0
+                        {
+                            let work = monitor.rcWork;
+                            info.ptMaxPosition.x = work.left - monitor.rcMonitor.left;
+                            info.ptMaxPosition.y = work.top - monitor.rcMonitor.top;
+                            info.ptMaxSize.x = work.right - work.left;
+                            info.ptMaxSize.y = work.bottom - work.top;
+                        }
                         info.ptMinTrackSize.x = 400;
                         info.ptMinTrackSize.y = 230;
                         Some(0)
@@ -1835,6 +2127,16 @@ fn run() -> Result<(), nwg::NwgError> {
                         SetTextColor(w as isize, chrome::CYAN);
                         SetBkColor(w as isize, chrome::FIELD);
                         Some(field)
+                    }
+                    WM_ACTIVATEAPP
+                        if w != 0
+                            && a.tabs.try_borrow().is_ok_and(|tabs| {
+                                tabs.get(a.active.get()).is_some_and(|t| t.manager)
+                            }) =>
+                    {
+                        a.refresh_rows();
+                        a.resize();
+                        None
                     }
                     WM_MEASUREITEM if chrome::measure_menu(l) => Some(1),
                     WM_DRAWITEM if l != 0 => {
@@ -1877,9 +2179,18 @@ fn run() -> Result<(), nwg::NwgError> {
                         for (b, face) in [
                             (&a.panel.add, chrome::Face::Action(&add_label)),
                             (&a.panel.submit, chrome::Face::Action("Search")),
-                            (&a.panel.installed, chrome::Face::Action("My extensions")),
-                            (&a.panel.browse, chrome::Face::Bookmark("Browse add-ons")),
-                            (&a.panel.install, chrome::Face::Action("Install from file…")),
+                            (
+                                &a.panel.installed,
+                                chrome::Face::Category("My extensions", true),
+                            ),
+                            (
+                                &a.panel.browse,
+                                chrome::Face::Category("Browse extensions", false),
+                            ),
+                            (
+                                &a.panel.install,
+                                chrome::Face::Category("Install from file…", false),
+                            ),
                             (&a.panel.previous, chrome::Face::Glyph("←")),
                             (&a.panel.next, chrome::Face::Glyph("→")),
                         ] {
@@ -1992,12 +2303,8 @@ fn run() -> Result<(), nwg::NwgError> {
                 }
                 if a.is_manager() {
                     unsafe {
-                        a.panel.paint(
-                            hwnd,
-                            a.window.size().0,
-                            &a.packages.borrow().entries,
-                            a.filters_active.get(),
-                        )
+                        a.panel
+                            .paint(hwnd, a.window.size().0, &a.extension_rows.borrow())
                     };
                     return Some(0);
                 }
@@ -2083,6 +2390,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 }
                 OnResize | OnWindowMaximize if handle == a.window => a.resize(),
                 OnNotice if handle == a.notice => a.arrived(),
+
                 OnButtonClick if handle == a.go => a.enter(false),
                 OnButtonClick if handle == a.forward => a.history_step(1),
                 OnButtonClick if handle == a.reload => a.history_step(0),

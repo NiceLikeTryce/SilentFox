@@ -54,7 +54,7 @@ pub struct Packages {
     pub entries: Vec<Entry>,
     pub base: Addons,
 }
-fn metadata(path: &Path) -> Result<(String, String, String), String> {
+pub fn metadata(path: &Path) -> Result<(String, String, String), String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     if f.metadata().map_err(|e| e.to_string())?.len() > 16 << 20 {
         return Err("Package exceeds 16 MiB.".into());
@@ -89,6 +89,45 @@ fn metadata(path: &Path) -> Result<(String, String, String), String> {
             .take(30)
             .collect(),
     ))
+}
+pub fn edition_entries(root: &Path) -> Vec<Entry> {
+    let mut rows = Vec::new();
+    if let Some(v) = fs::read(root.join("full-extensions/uBlock0.chromium/manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
+        rows.push(Entry {
+            key: "web:ubo".into(),
+            id: "web:ubo".into(),
+            name: "uBlock Origin".into(),
+            version: v["version"].as_str().unwrap_or("").into(),
+            status: "Cove web tabs".into(),
+            enabled: !crate::private_window(),
+        });
+    }
+    if let Some(v) = fs::read(root.join("profile/extensions.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
+        for a in v["addons"].as_array().into_iter().flatten().filter(|a| {
+            a["type"] == "extension" && a["location"] == "app-profile" && a["hidden"] != true
+        }) {
+            let Some(id) = a["id"].as_str() else { continue };
+            rows.push(Entry {
+                key: format!("gecko:{id}"),
+                id: id.into(),
+                name: a
+                    .pointer("/defaultLocale/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .into(),
+                version: a["version"].as_str().unwrap_or("").into(),
+                status: "Cove Firefox Edition".into(),
+                enabled: a["active"].as_bool().unwrap_or(false),
+            });
+        }
+    }
+    rows
 }
 impl Packages {
     pub fn new(dir: PathBuf) -> Self {

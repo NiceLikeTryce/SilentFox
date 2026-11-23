@@ -15,6 +15,7 @@ pub struct Panel {
     pub previous: nwg::Button,
     pub next: nwg::Button,
     pub actions: Vec<nwg::Button>,
+    pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
     amount: Cell<usize>,
 }
@@ -22,7 +23,7 @@ fn inset(w: i32) -> i32 {
     if w >= 760 {
         194 + (w - 1020).max(0) / 2
     } else {
-        16
+        144
     }
 }
 impl Panel {
@@ -42,13 +43,14 @@ impl Panel {
             search,
             submit: chrome::button(w, "Search")?,
             add: chrome::button(w, "Add to Firefox")?,
-            browse: chrome::button(w, "Browse add-ons")?,
+            browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
             install: chrome::button(w, "Install from file…")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             actions,
             first: Cell::new(0),
+            status: Default::default(),
             amount: Cell::new(1),
         })
     }
@@ -88,30 +90,26 @@ impl Panel {
                     end -= 152;
                 }
             }
-            self.search.set_position(start, HEADER + 12);
-            self.search.set_size((end - start - 85).max(80) as u32, 30);
+            self.search.set_position(start, HEADER + 16);
+            self.search.set_size((end - start - 85).max(80) as u32, 23);
             self.submit.set_position(end - 78, HEADER + 12);
             self.submit.set_size(78, 30);
         }
-        self.installed.set_visible(open && w >= 760);
+        self.installed.set_visible(open);
         self.browse.set_visible(open);
-        if open && w >= 760 {
-            self.installed.set_position(14, HEADER + 66);
-            self.installed.set_size(162, 34);
-            self.browse.set_position(14, HEADER + 105);
-            self.browse.set_size(162, 34);
-        } else if open {
-            self.browse.set_position(left, HEADER + 97);
-            self.browse.set_size(125, 28);
+        self.install.set_visible(open);
+        if open {
+            for (i, button) in [&self.installed, &self.browse, &self.install]
+                .iter()
+                .enumerate()
+            {
+                button.set_position(8, HEADER + 61 + i as i32 * 39);
+                button.set_size(if w >= 760 { 166 } else { 128 }, 34);
+            }
         }
         self.amount.set(per);
         let first = self.first.get().min(entries.len().saturating_sub(per));
         self.first.set(first);
-        self.install.set_visible(open);
-        if open {
-            self.install.set_position(right - 140, HEADER + 61);
-            self.install.set_size(140, 34);
-        }
         for (i, b) in self.actions.iter().enumerate() {
             let e = entries.get(first + i);
             let visible = open && i < per && e.is_some();
@@ -140,7 +138,7 @@ impl Panel {
             self.first.get().saturating_sub(self.amount.get())
         });
     }
-    pub unsafe fn paint(&self, hwnd: isize, logical_width: u32, entries: &[Entry], filters: bool) {
+    pub unsafe fn paint(&self, hwnd: isize, logical_width: u32, entries: &[Entry]) {
         let mut ps: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         if dc == 0 {
@@ -195,10 +193,15 @@ impl Panel {
             SelectObject(dc, old);
             DeleteObject(font);
         };
-        if logical_width >= 760 {
+        {
             chrome::fill(
                 dc,
-                &rect(0, 0, 183, (r.bottom as f32 / scale) as i32),
+                &rect(
+                    0,
+                    0,
+                    if logical_width >= 760 { 183 } else { 139 },
+                    (r.bottom as f32 / scale) as i32,
+                ),
                 0x00241f1c,
             );
             text("Add-ons Manager", 17, 12, 179, 49, 18, 600, 0x00f4efeb);
@@ -212,32 +215,16 @@ impl Panel {
             },
             left + 48,
             53,
-            right - 146,
+            right,
             99,
             22,
             600,
             0x00f4efeb,
         );
-        let summary_left = if logical_width >= 760 {
-            left
-        } else {
-            left + 131
-        };
-        chrome::fill(dc, &rect(summary_left, 103, right, 132), 0x0028231f);
-        text(
-            if filters {
-                "Site protection   ·   Community filters active"
-            } else {
-                "Site protection   ·   No community filter pack loaded"
-            },
-            summary_left + 10,
-            103,
-            right - 8,
-            132,
-            13,
-            400,
-            chrome::CYAN,
-        );
+        let status = self.status.borrow();
+        if !status.is_empty() {
+            text(&status, left, 99, right, 145, 13, 400, chrome::CYAN);
+        }
         text(
             "Installed extensions",
             left,
@@ -295,11 +282,7 @@ impl Panel {
                 500,
                 chrome::CYAN,
             );
-            let detail = if e.enabled {
-                format!("{}   ·   {}", e.version, e.status)
-            } else {
-                e.version.clone()
-            };
+            let detail = format!("{}   ·   {}", e.version, e.status);
             text(
                 &detail,
                 left + 14,

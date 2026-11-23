@@ -25,7 +25,7 @@
     const manage = listing[1] === "ublock-origin" && activeBlocker;
     const label = manage ? "Manage uBlock Origin" : "Add to Cove";
     const title = manage ? "Open settings for the active uBlock Origin extension" :
-      "Check this Firefox package and install it for Cove’s native reader";
+      "Check this package for Cove’s native reader or install it with Cove Firefox Edition";
     if (button.href !== target.href) button.href = target.href;
     if (button.textContent !== label) button.textContent = label;
     if (button.title !== title) button.title = title;

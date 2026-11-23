@@ -19,6 +19,7 @@ pub struct Offer {
     pub author: String,
     pub permissions: Vec<String>,
     pub guid: String,
+    pub listing: Url,
     file: Url,
     hash: String,
     size: u64,
@@ -142,7 +143,12 @@ fn offer(v: &Value) -> Result<Offer, String> {
                 .into(),
         );
     }
+    let addon_slug = v["slug"]
+        .as_str()
+        .filter(|s| slug(s))
+        .ok_or("Invalid listing address.")?;
     Ok(Offer {
+        listing: listing(addon_slug),
         name: label(&v["name"], 140),
         guid: v["guid"]
             .as_str()

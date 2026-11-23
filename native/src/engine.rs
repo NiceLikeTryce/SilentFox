@@ -18,6 +18,8 @@ use windows::{
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub enum Event {
+    ExtensionResult(Result<String, String>),
+    Ready(u64, Result<Rc<Tab>, String>),
     Listing(u64, Url),
     Changed(u64),
     Fullscreen(u64, bool),
@@ -75,129 +77,176 @@ fn https(s: &str) -> Option<Url> {
         && u.password().is_none())
     .then_some(u)
 }
-fn environment(folder: &Path) -> Result<ICoreWebView2Environment, String> {
-    let options = CoreWebView2EnvironmentOptions::default();
-    unsafe {
-        options.set_is_custom_crash_reporting_enabled(true);
-        options.set_are_browser_extensions_enabled(true);
+/// WebView2 completes all three steps on the UI thread. Return to its message loop between them.
+struct Opening {
+    token: u64,
+    parent: isize,
+    package: std::path::PathBuf,
+    addons: Rc<RefCell<Addons>>,
+    events: Events,
+}
+impl Opening {
+    fn fail(&self, e: impl std::fmt::Display) {
+        self.events
+            .post(Event::Ready(self.token, Err(e.to_string())))
     }
-    let options: ICoreWebView2EnvironmentOptions = options.into();
-    let folder = HSTRING::from(folder.as_os_str());
-    let (tx, rx) = mpsc::channel();
-    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-        Box::new(move |h| unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &h)
-                .map_err(Into::into)
-        }),
-        Box::new(move |hr, value| {
-            hr?;
-            let _ = tx.send(value);
-            Ok(())
-        }),
-    )
-    .map_err(|e| format!("WebView2 could not start: {e}"))?;
-    rx.recv()
-        .ok()
-        .flatten()
-        .ok_or_else(|| "WebView2 returned no environment.".into())
+    fn controller(
+        self: Rc<Self>,
+        env: ICoreWebView2Environment,
+        loaded: Option<Option<String>>,
+    ) -> windows::core::Result<()> {
+        let request = self.clone();
+        let shared = env.clone();
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |hr, controller| {
+                let result = (|| {
+                    hr?;
+                    let controller = controller.ok_or_else(|| {
+                        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                    })?;
+                    unsafe {
+                        controller.SetIsVisible(false)?;
+                    }
+                    let core = unsafe { controller.CoreWebView2()? };
+                    let tab = Tab {
+                        id: NEXT.fetch_add(1, Ordering::Relaxed),
+                        env: shared,
+                        core,
+                        controller,
+                        permission_blocks: Default::default(),
+                        full_ubo: false,
+                        extension_id: None,
+                    };
+                    request.finish_extension(tab, loaded)
+                })();
+                if let Err(err) = result {
+                    request.fail(err)
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            if crate::private_window() {
+                let environment = env.cast::<ICoreWebView2Environment10>()?;
+                let options = environment.CreateCoreWebView2ControllerOptions()?;
+                options.SetIsInPrivateModeEnabled(true)?;
+                environment.CreateCoreWebView2ControllerWithOptions(
+                    HWND(self.parent as _),
+                    &options,
+                    &handler,
+                )
+            } else {
+                env.CreateCoreWebView2Controller(HWND(self.parent as _), &handler)
+            }
+        }
+    }
+    fn finish_extension(
+        self: &Rc<Self>,
+        tab: Tab,
+        loaded: Option<Option<String>>,
+    ) -> windows::core::Result<()> {
+        if crate::private_window() || !self.package.exists() {
+            return self.finish(tab, None);
+        }
+        if let Some(id) = loaded {
+            return self.finish(tab, id);
+        }
+        unsafe {
+            let profile = tab
+                .core
+                .cast::<ICoreWebView2_13>()?
+                .Profile()?
+                .cast::<ICoreWebView2Profile7>()?;
+            let request = self.clone();
+            let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                move |hr, extension| {
+                    let result = (|| {
+                        hr?;
+                        let ext = extension.ok_or_else(|| {
+                            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                        })?;
+                        let mut enabled = BOOL::default();
+                        ext.IsEnabled(&mut enabled)?;
+                        if !enabled.as_bool() || text(|p| ext.Name(p)) != "uBlock Origin" {
+                            return Err(windows::core::Error::new(
+                                windows::Win32::Foundation::E_FAIL,
+                                "uBlock Origin could not be enabled",
+                            ));
+                        }
+                        request.finish(tab, Some(text(|p| ext.Id(p))))
+                    })();
+                    if let Err(e) = result {
+                        request.fail(e)
+                    }
+                    Ok(())
+                },
+            ));
+            profile.AddBrowserExtension(&HSTRING::from(self.package.as_os_str()), &handler)
+        }
+    }
+    fn finish(&self, mut tab: Tab, id: Option<String>) -> windows::core::Result<()> {
+        tab.full_ubo = id.is_some();
+        tab.extension_id = id;
+        unsafe {
+            tab.configure(self.addons.clone(), self.events.clone())?;
+        }
+        self.events.post(Event::Ready(self.token, Ok(Rc::new(tab))));
+        Ok(())
+    }
 }
 impl Tab {
-    pub fn create(
+    pub fn start(
+        token: u64,
         parent: isize,
         folder: &Path,
         shared: Option<(ICoreWebView2Environment, Option<String>)>,
         addons: Rc<RefCell<Addons>>,
         events: Events,
-    ) -> Result<Rc<Self>, String> {
-        let private = crate::private_window();
-        let already_loaded = shared.as_ref().map(|(_, loaded)| loaded.clone());
-        let env = match shared {
-            Some((e, _)) => e,
-            None => environment(folder)?,
-        };
-        let e = env.clone();
-        let (tx, rx) = mpsc::channel();
-        CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
-            Box::new(move |h| unsafe {
-                let parent = HWND(parent as _);
-                if private {
-                    let environment = e.cast::<ICoreWebView2Environment10>()?;
-                    let options = environment.CreateCoreWebView2ControllerOptions()?;
-                    options.SetIsInPrivateModeEnabled(true)?;
-                    environment
-                        .CreateCoreWebView2ControllerWithOptions(parent, &options, &h)
-                        .map_err(Into::into)
-                } else {
-                    e.CreateCoreWebView2Controller(parent, &h)
-                        .map_err(Into::into)
-                }
-            }),
-            Box::new(move |hr, value| {
-                hr?;
-                let _ = tx.send(value);
-                Ok(())
-            }),
-        )
-        .map_err(|e| format!("Could not create a web tab: {e}"))?;
-        let controller = rx
-            .recv()
-            .ok()
-            .flatten()
-            .ok_or("WebView2 returned no controller.")?;
-        let core = result(unsafe { controller.CoreWebView2() })?;
-        let mut tab = Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            env,
-            core,
-            controller,
-            full_ubo: false,
-            permission_blocks: Default::default(),
-            extension_id: None,
-        };
-        let package = folder
-            .with_file_name("full-extensions")
-            .join("uBlock0.chromium");
-        tab.extension_id = if private {
-            None
-        } else if let Some(loaded) = already_loaded {
-            loaded
-        } else if package.exists() {
-            let profile =
-                result(unsafe { result(tab.core.cast::<ICoreWebView2_13>())?.Profile() })?;
-            let profile = result(profile.cast::<ICoreWebView2Profile7>())?;
-            let path = HSTRING::from(package.as_os_str());
-            let (tx, rx) = mpsc::channel();
-            ProfileAddBrowserExtensionCompletedHandler::wait_for_async_operation(
-                Box::new(move |h| unsafe {
-                    profile.AddBrowserExtension(&path, &h).map_err(Into::into)
-                }),
-                Box::new(move |hr, extension| unsafe {
-                    hr?;
-                    let ext = extension.ok_or_else(|| {
-                        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-                    })?;
-                    let mut enabled = BOOL::default();
-                    ext.IsEnabled(&mut enabled)?;
-                    if !enabled.as_bool() || text(|p| ext.Name(p)) != "uBlock Origin" {
-                        return Err(windows::core::Error::new(
-                            windows::Win32::Foundation::E_FAIL,
-                            "uBlock Origin is missing or disabled",
-                        ));
-                    }
-                    let _ = tx.send(text(|p| ext.Id(p)));
-                    Ok(())
-                }),
-            )
-            .map_err(|e| format!("WebView2 could not enable full uBlock Origin: {e}"))?;
-            Some(rx.recv().map_err(|e| e.to_string())?)
+    ) {
+        let request = Rc::new(Opening {
+            token,
+            parent,
+            package: folder
+                .with_file_name("full-extensions")
+                .join("uBlock0.chromium"),
+            addons,
+            events,
+        });
+        let result = if let Some((env, id)) = shared {
+            request.clone().controller(env, Some(id))
         } else {
-            None
+            unsafe {
+                let options = CoreWebView2EnvironmentOptions::default();
+                options.set_is_custom_crash_reporting_enabled(true);
+                options.set_are_browser_extensions_enabled(true);
+                let options: ICoreWebView2EnvironmentOptions = options.into();
+                let open = request.clone();
+                let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |hr, env| {
+                        let result = hr
+                            .and_then(|_| {
+                                env.ok_or_else(|| {
+                                    windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                                })
+                            })
+                            .and_then(|env| open.clone().controller(env, None));
+                        if let Err(e) = result {
+                            open.fail(e)
+                        }
+                        Ok(())
+                    },
+                ));
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &HSTRING::from(folder.as_os_str()),
+                    &options,
+                    &handler,
+                )
+            }
         };
-        tab.full_ubo = tab.extension_id.is_some();
-        let tab = Rc::new(tab);
-        result(unsafe { tab.configure(addons, events) })?;
-        tab.resize(parent);
-        Ok(tab)
+        if let Err(e) = result {
+            request.fail(e)
+        }
     }
     unsafe fn configure(
         &self,
@@ -428,6 +477,103 @@ impl Tab {
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
+    }
+    pub fn install_package(
+        &self,
+        folder: tempfile::TempDir,
+        mut record: crate::webpackages::Installed,
+        events: Events,
+    ) -> Result<(), String> {
+        unsafe {
+            let profile = result(
+                self.core
+                    .cast::<ICoreWebView2_13>()
+                    .and_then(|c| c.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
+            )?;
+            let lock = crate::webpackages::install_lock(&record.guid)?;
+            let path = HSTRING::from(folder.path().as_os_str());
+            result(profile.AddBrowserExtension(
+                &path,
+                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                    let status = (|| {
+                        result(hr)?;
+                        let ext = ext.ok_or("WebView2 did not return the extension.")?;
+                        record.id = text(|p| ext.Id(p));
+                        let mut enabled = BOOL::default();
+                        result(ext.IsEnabled(&mut enabled))?;
+                        record.enabled = enabled.as_bool();
+                        let installed = folder.keep();
+                        record.folder = installed
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned();
+                        crate::webpackages::remember(&record)?;
+                        Ok(format!("{} installed in Cove web tabs.", record.name))
+                    })();
+                    drop(lock);
+                    events.post(Event::ExtensionResult(status));
+                    Ok(())
+                })),
+            ))
+        }
+    }
+    pub fn change_package(
+        &self,
+        id: String,
+        enabled: Option<bool>,
+        events: Events,
+    ) -> Result<(), String> {
+        unsafe {
+            let profile = result(
+                self.core
+                    .cast::<ICoreWebView2_13>()
+                    .and_then(|c| c.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
+            )?;
+            result(profile.GetBrowserExtensions(
+                &ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+                    let start = (|| {
+                        result(hr)?;
+                        let list = list.ok_or("Extension inventory unavailable.")?;
+                        let mut count = 0;
+                        result(list.Count(&mut count))?;
+                        for i in 0..count {
+                            let ext = result(list.GetValueAtIndex(i))?;
+                            if text(|p| ext.Id(p)) == id {
+                                let complete = events.clone();
+                                let key = id.clone();
+                                let done = move |hr: windows::core::Result<()>| {
+                                    let status = result(hr)
+                                        .and_then(|_| crate::webpackages::changed(&key, enabled))
+                                        .map(|_| "Extension updated.".into());
+                                    complete.post(Event::ExtensionResult(status));
+                                    Ok(())
+                                };
+                                return result(if let Some(on) = enabled {
+                                    ext.Enable(
+                                        on,
+                                        &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                            done,
+                                        )),
+                                    )
+                                } else {
+                                    ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(
+                                        Box::new(done),
+                                    ))
+                                });
+                            }
+                        }
+                        Err("Extension not found in this profile.".into())
+                    })();
+                    if let Err(e) = start {
+                        events.post(Event::ExtensionResult(Err(e)))
+                    }
+                    Ok(())
+                })),
+            ))
+        }
     }
     pub fn dashboard(&self) -> Option<Url> {
         Url::parse(&format!(

@@ -28,6 +28,12 @@ fn browser_arguments(args: impl IntoIterator<Item = OsString>) -> io::Result<Vec
     };
     let flag = first.to_string_lossy();
     let (command, destination) = match flag.as_ref() {
+        "--addons" => {
+            if args.next().is_some() {
+                return Err(io::Error::other("Unexpected add-ons argument."));
+            }
+            return Ok(vec!["-new-tab".into(), "about:addons".into()]);
+        }
         "--settings" | "--preferences" => ("-preferences", None),
         "--private-window" => ("-private-window", args.next()),
         "--new-tab" | "--new-window" => (
