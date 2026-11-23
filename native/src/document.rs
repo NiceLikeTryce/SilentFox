@@ -21,10 +21,12 @@ pub struct Block {
 #[derive(Default)]
 pub struct Page {
     pub blocks: Vec<Block>,
+    pub border: Option<(i32, u32)>,
 }
 impl Page {
     pub fn message(text: &str) -> Self {
         Self {
+            border: None,
             blocks: vec![Block {
                 text: text.into(),
                 style: Style::Text,
@@ -88,11 +90,39 @@ fn render_page(
             }
         }
     }
+    let mut border = None;
+    if allow_inline {
+        for content in addons.content_for(url) {
+            for css in &content.css {
+                if sheet.rules.len() < 256 && css.len() <= 32768 {
+                    sheet.parse_more(css);
+                }
+            }
+            let (edits, style) = crate::scripting::evaluate(&dom, &content.js, &updates);
+            updates.extend(edits);
+            if let Some(style) = style {
+                let mut tokens = style.split_whitespace();
+                if let (Some(px), Some("solid"), Some(color), None) =
+                    (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+                {
+                    if let (Some(width), Some(rgb)) = (
+                        px.strip_suffix("px")
+                            .and_then(|n| n.parse::<i32>().ok())
+                            .filter(|n| (1..=32).contains(n)),
+                        crate::styling::color(color),
+                    ) {
+                        border = Some((width, rgb))
+                    }
+                }
+            }
+        }
+    }
     let body = dom
         .select(&Selector::parse("body").unwrap())
         .next()
         .unwrap_or_else(|| dom.root_element());
     let mut page = Page::default();
+    page.border = border;
     let mut block = Block::default();
     let mut parents = Vec::new();
     let mut skipped = 0;
@@ -315,6 +345,30 @@ pub fn fetch_with_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires Mozilla's Borderify XPI"]
+    fn unmodified_firefox_content_script_sets_border_on_matching_origins() {
+        let mut addons = Addons::default();
+        addons
+            .install(std::path::Path::new(
+                &std::env::var_os("COVE_BORDERIFY").unwrap(),
+            ))
+            .unwrap();
+        for (url, expected) in [
+            ("https://www.mozilla.org/", Some((5, 255))),
+            ("https://other.invalid/", None),
+            ("https://addons.mozilla.org/", None),
+        ] {
+            let page = render_page(
+                "<p>Test</p>",
+                &Url::parse(url).unwrap(),
+                true,
+                &addons,
+                None,
+            );
+            assert_eq!(page.border, expected);
+        }
+    }
     #[test]
     fn render_only_visible_content_and_safe_links() {
         let u = Url::parse("https://example.org/a/").unwrap();

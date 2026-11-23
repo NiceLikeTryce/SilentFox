@@ -2,6 +2,8 @@
 mod bookmarks;
 mod chrome;
 mod icons;
+mod manager;
+mod packages;
 mod view;
 use cove_native::{
     document::{fetch_with_assets, Page, Style},
@@ -35,6 +37,7 @@ struct TabState {
 struct Tab {
     button: nwg::Button,
     state: TabState,
+    manager: bool,
 }
 use windows_sys::Win32::{
     Foundation::RECT, Graphics::Gdi::InvalidateRect, UI::WindowsAndMessaging::*,
@@ -66,6 +69,9 @@ struct Browser {
     canvas: nwg::ExternCanvas,
     notice: nwg::Notice,
     view: RefCell<View>,
+    panel: manager::Panel,
+    packages: RefCell<packages::Packages>,
+    filters_active: Cell<bool>,
     addons: RefCell<Addons>,
     history: RefCell<Vec<Url>>,
     busy: Cell<bool>,
@@ -80,6 +86,7 @@ impl Browser {
     fn new() -> Result<Self, nwg::NwgError> {
         let mut window = Default::default();
         nwg::Window::builder()
+            .flags(nwg::WindowFlags::MAIN_WINDOW)
             .size((920, 650))
             .title("Cove Native")
             .ex_flags(WS_EX_DLGMODALFRAME)
@@ -118,14 +125,22 @@ impl Browser {
         let quit = button("Close window")?;
         let home = button("Home")?;
         let star = button("Toggle bookmark")?;
-        let extensions = button("Open extension package")?;
+        let extensions = button("Manage extensions")?;
         let bookmarks_menu = button("Bookmarks")?;
         let first = Tab {
+            manager: false,
             button: button("Start page")?,
             state: TabState::default(),
         };
         chrome::style_window(&window, &address);
+        let panel = manager::Panel::new(&window)?;
+        let directory = std::env::current_exe()
+            .map_err(|e| nwg::NwgError::control_create(e.to_string()))?
+            .with_file_name("cove-extensions");
         let app = Self {
+            panel,
+            packages: RefCell::new(packages::Packages::new(directory)),
+            filters_active: Cell::new(false),
             window,
             fullscreen: Cell::new(None),
             address_host,
@@ -184,6 +199,7 @@ impl Browser {
                 if pack.exists() {
                     match app.addons.borrow_mut().load_filter_pack(&pack) {
                         Ok(()) => {
+                            app.filters_active.set(true);
                             app.window
                                 .set_text("Cove Native — Community filters active");
                             app.message(
@@ -196,6 +212,10 @@ impl Browser {
                     }
                 }
             }
+        }
+        app.packages.borrow_mut().base = app.addons.borrow().clone();
+        if let Err(error) = app.refresh_extensions() {
+            app.message(&error);
         }
         Ok(app)
     }
@@ -280,6 +300,12 @@ impl Browser {
         }
         self.canvas.set_position(0, 107);
         self.canvas.set_size(w, h.saturating_sub(107));
+        self.panel.layout(
+            w,
+            h,
+            tabs[self.active.get()].manager,
+            &self.packages.borrow().entries,
+        );
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -357,6 +383,10 @@ impl Browser {
         if self.busy.replace(true) {
             return;
         }
+        if self.is_manager() {
+            self.tabs.borrow_mut()[self.active.get()].manager = false;
+            self.resize();
+        }
         self.go.set_enabled(false);
         self.forward.set_enabled(false);
         self.reload.set_enabled(false);
@@ -428,6 +458,13 @@ impl Browser {
         self.nav_buttons();
     }
     fn enter(&self, assets: bool) {
+        if matches!(
+            self.address.text().trim(),
+            "about:addons" | "cove:extensions"
+        ) {
+            self.open_extensions();
+            return;
+        }
         let address = self.addons.borrow().address(&self.address.text());
         match address {
             Ok(url) => self.navigate(url, None, assets),
@@ -588,6 +625,7 @@ impl Browser {
         match chrome::button(&self.window, "Start page") {
             Ok(button) => {
                 self.tabs.borrow_mut().push(Tab {
+                    manager: false,
                     button,
                     state: TabState {
                         title: "Cove Native".into(),
@@ -607,6 +645,8 @@ impl Browser {
         }
         let index = self.active.get();
         if self.tabs.borrow().len() == 1 {
+            self.tabs.borrow_mut()[0].manager = false;
+            self.resize();
             self.stop_video();
             self.history.borrow_mut().clear();
             self.position.set(0);
@@ -631,7 +671,7 @@ impl Browser {
             (1, "New tab".into(), ready),
             (2, "Close tab".into(), ready),
             (0, String::new(), false),
-            (3, "Open extension package (.xpi)…".into(), true),
+            (3, "Manage extensions".into(), ready),
             (4, "Load address with site assets".into(), ready),
         ];
         if self.tabs.borrow().len() > 1 {
@@ -654,16 +694,87 @@ impl Browser {
         match id {
             1 => self.add_tab(),
             2 => self.close_active_tab(),
-            3 => self.import(),
+            3 => self.open_extensions(),
             4 => self.enter(true),
             i if i >= 100 => self.switch_tab(i - 100),
             _ => {}
         }
     }
+    fn is_manager(&self) -> bool {
+        self.tabs.borrow()[self.active.get()].manager
+    }
+    fn refresh_extensions(&self) -> Result<(), String> {
+        let engine = self.packages.borrow_mut().refresh()?;
+        self.addons.replace(engine);
+        Ok(())
+    }
+    fn open_extensions(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let existing = self.tabs.borrow().iter().position(|t| t.manager);
+        if let Some(i) = existing {
+            self.switch_tab(i)
+        } else {
+            self.add_tab();
+            let i = self.active.get();
+            self.tabs.borrow_mut()[i].manager = true;
+            self.tabs.borrow()[i].button.set_text("Extensions");
+        }
+        if let Err(error) = self.refresh_extensions() {
+            nwg::modal_info_message(&self.window, "Extensions", &error);
+        }
+        self.address.set_text("about:addons");
+        self.window.set_text("Extensions — Cove Native");
+        self.resize();
+        self.redraw();
+    }
+    fn manage_entry(&self, index: usize) {
+        let Some(entry) = self
+            .packages
+            .borrow()
+            .entries
+            .get(index + self.panel.first.get())
+            .cloned()
+        else {
+            return;
+        };
+        let cmd = unsafe {
+            chrome::menu(
+                self.panel.actions[index].handle.hwnd().unwrap() as _,
+                self.window.handle.hwnd().unwrap() as _,
+                &[
+                    (
+                        1,
+                        if entry.enabled { "Disable" } else { "Enable" }.into(),
+                        true,
+                    ),
+                    (2, "Remove extension".into(), true),
+                ],
+            )
+        };
+        if !matches!(cmd, 1 | 2) {
+            return;
+        }
+        let result = self.packages.borrow_mut().change(&entry.key, cmd == 2);
+        self.package_result(result);
+    }
+    fn package_result(&self, result: Result<Addons, String>) {
+        match result {
+            Ok(engine) => {
+                self.addons.replace(engine);
+            }
+            Err(error) => {
+                nwg::modal_info_message(&self.window, "Extension compatibility", &error);
+            }
+        }
+        self.resize();
+        self.redraw();
+    }
     fn import(&self) {
         let mut dialog = nwg::FileDialog::default();
         if let Err(error) = nwg::FileDialog::builder()
-            .title("Open a Firefox extension for this session")
+            .title("Install a Firefox extension in Cove")
             .action(nwg::FileDialogAction::Open)
             .filters("Firefox extensions (*.xpi)")
             .build(&mut dialog)
@@ -673,12 +784,8 @@ impl Browser {
         }
         if dialog.run(Some(&self.window)) {
             if let Ok(path) = dialog.get_selected_item() {
-                let result = self.addons.borrow_mut().install(Path::new(&path));
-                nwg::modal_info_message(
-                    &self.window,
-                    "Firefox extension",
-                    &result.unwrap_or_else(|e| e),
-                );
+                let result = self.packages.borrow_mut().install(Path::new(&path));
+                self.package_result(result);
             }
         }
     }
@@ -778,6 +885,24 @@ fn run() -> Result<(), nwg::NwgError> {
                     }
                     WM_DRAWITEM if l != 0 => {
                         let item = &*(l as *const DRAWITEMSTRUCT);
+                        for (b, face) in [
+                            (&a.panel.install, chrome::Face::Action("Install from file…")),
+                            (&a.panel.previous, chrome::Face::Glyph("←")),
+                            (&a.panel.next, chrome::Face::Glyph("→")),
+                        ] {
+                            if b.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                chrome::draw(item, face);
+                                return Some(1);
+                            }
+                        }
+                        if a.panel
+                            .actions
+                            .iter()
+                            .any(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
+                        {
+                            chrome::draw(item, chrome::Face::Glyph("⋯"));
+                            return Some(1);
+                        }
                         for (b, g) in [
                             (
                                 &a.back,
@@ -871,6 +996,17 @@ fn run() -> Result<(), nwg::NwgError> {
         let hwnd = raw as isize;
         match msg {
             WM_PAINT => {
+                if a.is_manager() {
+                    unsafe {
+                        a.panel.paint(
+                            hwnd,
+                            a.window.size().0,
+                            &a.packages.borrow().entries,
+                            a.filters_active.get(),
+                        )
+                    };
+                    return Some(0);
+                }
                 if let Ok(mut v) = a.view.try_borrow_mut() {
                     unsafe { v.paint(hwnd) };
                     return Some(0);
@@ -879,6 +1015,14 @@ fn run() -> Result<(), nwg::NwgError> {
             }
             WM_ERASEBKGND => Some(1),
             WM_MOUSEWHEEL | WM_VSCROLL => {
+                if a.is_manager() {
+                    if msg == WM_MOUSEWHEEL {
+                        a.panel.shift(((w >> 16) as i16) < 0);
+                        a.resize();
+                        a.redraw();
+                    }
+                    return Some(0);
+                }
                 let mut rect: RECT = unsafe { zeroed() };
                 unsafe {
                     GetClientRect(hwnd, &mut rect);
@@ -912,6 +1056,9 @@ fn run() -> Result<(), nwg::NwgError> {
                 Some(0)
             }
             WM_LBUTTONUP => {
+                if a.is_manager() {
+                    return Some(0);
+                }
                 let link = a
                     .view
                     .borrow()
@@ -945,7 +1092,13 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.menu => a.open_menu(),
             OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
             OnButtonClick if handle == a.star => a.toggle_bookmark(),
-            OnButtonClick if handle == a.extensions => a.import(),
+            OnButtonClick if handle == a.extensions => a.open_extensions(),
+            OnButtonClick if handle == a.panel.install => a.import(),
+            OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {
+                a.panel.shift(handle == a.panel.next);
+                a.resize();
+                a.redraw();
+            }
             OnButtonClick if handle == a.home => {
                 if !a.address.text().is_empty() {
                     a.add_tab()
@@ -968,6 +1121,10 @@ fn run() -> Result<(), nwg::NwgError> {
                 a.history_step(-1);
             }
             OnButtonClick => {
+                if let Some(i) = a.panel.actions.iter().position(|b| b.handle == handle) {
+                    a.manage_entry(i);
+                    return;
+                }
                 let bookmark = a
                     .bookmarks
                     .borrow()
@@ -990,6 +1147,17 @@ fn run() -> Result<(), nwg::NwgError> {
             _ => {}
         }
     });
+    app.window.set_visible(true);
+    app.address.set_focus();
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        RedrawWindow(
+            app.window.handle.hwnd().unwrap() as _,
+            ptr::null(),
+            0,
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
     if let Some(arg) = std::env::args().nth(1) {
         app.address.set_text(&arg);
         app.enter(false);
@@ -1016,6 +1184,10 @@ fn run() -> Result<(), nwg::NwgError> {
                     continue;
                 }
                 if GetKeyState(VK_CONTROL as i32) < 0 {
+                    if key == 0x41 && GetKeyState(0x10) < 0 {
+                        app.open_extensions();
+                        continue;
+                    }
                     match key {
                         0x44 => {
                             app.toggle_bookmark();

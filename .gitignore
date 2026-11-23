@@ -1,6 +1,7 @@
 /target/
 /cove-media/
 /cove-filters/
+/cove-extensions/
 /cove-bookmarks.json
 /cove-bookmarks.lock
 /profile/

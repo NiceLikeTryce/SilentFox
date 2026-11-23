@@ -1,5 +1,6 @@
 use url::Url;
 mod assets;
+mod content_scripts;
 pub mod document;
 pub mod extensions;
 pub mod media;

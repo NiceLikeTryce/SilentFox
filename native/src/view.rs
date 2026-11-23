@@ -175,6 +175,15 @@ impl View {
             nPos: self.offset,
             nTrackPos: 0,
         };
+        if let Some((width, color)) = self.page.border {
+            let brush = CreateSolidBrush(color);
+            let mut rect = client;
+            for _ in 0..width {
+                FrameRect(dc, &rect, brush);
+                InflateRect(&mut rect, -1, -1);
+            }
+            DeleteObject(brush);
+        }
         SetScrollInfo(hwnd, SB_VERT, &info, 1);
         RestoreDC(dc, saved);
         EndPaint(hwnd, &ps);

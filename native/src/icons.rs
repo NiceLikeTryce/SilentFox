@@ -97,20 +97,27 @@ impl Icon {
                 Z,
             ],
             Self::Extensions => &[
-                M(4., 7.),
-                L(9., 7.),
-                L(9., 5.),
-                C(9., 1., 15., 1., 15., 5.),
-                L(15., 7.),
-                L(19., 7.),
-                L(19., 11.),
-                L(20., 11.),
-                C(24., 11., 24., 17., 20., 17.),
-                L(19., 17.),
-                L(19., 21.),
-                L(13., 21.),
-                C(14., 16.5, 7., 16.5, 8., 21.),
-                L(4., 21.),
+                M(5.0, 6.5),
+                L(8.5, 6.5),
+                C(8.1, 5.6, 8.0, 5.1, 8.0, 4.5),
+                C(8.0, 1.0, 14.0, 1.0, 14.0, 4.5),
+                C(14.0, 5.1, 13.9, 5.7, 13.6, 6.5),
+                L(16.5, 6.5),
+                C(18.0, 6.5, 18.5, 7.1, 18.5, 8.5),
+                L(18.5, 11.3),
+                C(19.2, 10.9, 19.6, 10.8, 20.1, 10.8),
+                C(23.4, 10.8, 23.4, 16.4, 20.1, 16.4),
+                C(19.5, 16.4, 19.0, 16.2, 18.5, 16.0),
+                L(18.5, 19.0),
+                C(18.5, 20.5, 17.6, 21.0, 16.4, 21.0),
+                L(12.6, 21.0),
+                C(13.3, 17.2, 7.2, 17.2, 7.9, 21.0),
+                L(4.9, 21.0),
+                C(3.5, 21.0, 2.8, 20.3, 2.8, 19.0),
+                L(2.8, 15.6),
+                C(6.7, 16.4, 6.7, 10.8, 2.8, 11.5),
+                L(2.8, 8.5),
+                C(2.8, 7.2, 3.4, 6.5, 5.0, 6.5),
                 Z,
             ],
             Self::Star | Self::Saved => &[
@@ -140,6 +147,8 @@ impl Icon {
         let scale = (r.bottom - r.top) as f32
             / if self == Self::Folder {
                 30.
+            } else if self == Self::Extensions {
+                31.
             } else if self == Self::Close {
                 40.
             } else {
@@ -195,9 +204,17 @@ impl Icon {
                     }
                 }
             }
-            if self == Self::Saved {
+            if matches!(self, Self::Saved | Self::Extensions) {
                 let mut brush = ptr::null_mut();
-                if GdipCreateSolidFill(argb, &mut brush) == 0 {
+                if GdipCreateSolidFill(
+                    if self == Self::Extensions {
+                        (argb & 0x00ffffff) | 0x44000000
+                    } else {
+                        argb
+                    },
+                    &mut brush,
+                ) == 0
+                {
                     GdipFillPath(g, brush.cast(), path);
                     GdipDeleteBrush(brush.cast());
                 }

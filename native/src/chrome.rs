@@ -71,6 +71,7 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
     }
 }
 pub enum Face<'a> {
+    Action(&'a str),
     Tab(&'a str, bool),
     Glyph(&'a str),
     Strip(&'a str),
@@ -89,7 +90,9 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let r = item.rcItem;
     let strip = matches!(face, Face::Tab(..) | Face::Strip(_) | Face::CloseTab);
     let closing = matches!(face, Face::CloseTab);
-    let base = if strip {
+    let base = if matches!(face, Face::Action(_)) {
+        0x001a1715
+    } else if strip {
         0
     } else if matches!(face, Face::FieldGlyph(_)) {
         FIELD
@@ -99,6 +102,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     fill(dc, &r, base);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
+        Face::Action(s) => (s, true, true),
         Face::Glyph(s) | Face::Strip(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::CloseTab => ("×", false, true),
         Face::Bookmark(s) => (s, true, false),
@@ -127,7 +131,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     SelectObject(dc, outline);
     // The selected tab and its independently clickable close button share a capsule.
     let left = if closing { r.left - 26 } else { r.left + 1 };
-    let right = if selected && !closing {
+    let right = if selected && !closing && strip {
         r.right + 26
     } else {
         r.right - 1
@@ -166,7 +170,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
         _ => None,
     };
-    let ink = if disabled { 0x00967a58 } else { CYAN };
+    let ink = if disabled { 0x00ae9174 } else { CYAN };
     let drawn = icon.is_some_and(|shape| shape.paint(dc, r, ink));
     let text = if drawn && label {
         "Bookmarks"

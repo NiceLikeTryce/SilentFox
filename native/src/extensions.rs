@@ -12,6 +12,7 @@ const COMMUNITY_LISTS: [&str; 4] = ["privacy.txt", "badware.txt", "unbreak.txt",
 
 #[derive(Default, Clone)]
 pub struct Addons {
+    content: Vec<std::sync::Arc<crate::content_scripts::Content>>,
     filters: Option<std::sync::Arc<adblock::Engine>>,
     filter_pack: Option<PathBuf>,
     providers: Vec<(String, String)>,
@@ -19,6 +20,15 @@ pub struct Addons {
     hosts: std::sync::Arc<std::collections::HashSet<String>>,
 }
 impl Addons {
+    pub(crate) fn content_for<'a>(
+        &'a self,
+        url: &'a Url,
+    ) -> impl Iterator<Item = &'a crate::content_scripts::Content> {
+        self.content
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(move |c| c.matches(url))
+    }
     pub fn load_filter_pack(&mut self, directory: &Path) -> Result<(), String> {
         let mut staged = self.clone();
         staged.filter_pack = Some(directory.to_path_buf());
@@ -197,6 +207,7 @@ impl Addons {
                     | "chrome_settings_overrides"
                     | "declarative_net_request"
                     | "short_name"
+                    | "content_scripts"
             ) {
                 return Err(format!("Unsupported Firefox extension feature: {key}"));
             }
@@ -206,6 +217,21 @@ impl Addons {
         }
         let mut staged = self.clone();
         let mut labels = Vec::new();
+        if let Some(v) = obj.get("content_scripts") {
+            let entries = v
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 8)
+                .ok_or("Invalid content_scripts.")?;
+            let mut total = 0;
+            for e in entries {
+                staged
+                    .content
+                    .push(std::sync::Arc::new(crate::content_scripts::Content::read(
+                        &mut zip, e, &mut total,
+                    )?));
+            }
+            labels.push("Scoped content scripts and styles (Cove DOM subset).".into());
+        }
         if let Some(perms) = obj.get("permissions") {
             if perms
                 .as_array()

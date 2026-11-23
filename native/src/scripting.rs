@@ -195,9 +195,18 @@ pub fn changes(dom: &Html, assets: &crate::assets::Assets) -> BTreeMap<String, S
         }
         scripts.push(s);
     }
+    evaluate(dom, &scripts, &empty).0
+}
+
+pub fn evaluate(
+    dom: &Html,
+    scripts: &[String],
+    prior: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<String>) {
     if scripts.is_empty() {
-        return empty;
+        return Default::default();
     }
+    let css = |s| Selector::parse(s).unwrap();
     let mut ids = BTreeMap::new();
     let mut size = 0;
     for e in dom.select(&css("[id]")).take(256) {
@@ -205,7 +214,10 @@ pub fn changes(dom: &Html, assets: &crate::assets::Assets) -> BTreeMap<String, S
         if id.len() > 256 {
             continue;
         }
-        let value: String = e.text().collect::<String>();
+        let value = prior
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| e.text().collect::<String>());
         size += value.len();
         if size > 65536 {
             break;
@@ -216,13 +228,14 @@ pub fn changes(dom: &Html, assets: &crate::assets::Assets) -> BTreeMap<String, S
         r#"(()=>{{const initial=JSON.parse({}), nodes=new Map(), updates=new Map(), output=print;
     for(const [id,text] of Object.entries(initial)) nodes.set(id,{{get textContent(){{return updates.get(id)??text}},set textContent(s){{updates.set(id,String(s))}}}});
     globalThis.window=globalThis;
-    globalThis.document={{getElementById:id=>nodes.get(String(id))??null,querySelector:s=>s.startsWith('#')?(nodes.get(s.slice(1))??null):null}};
+    const body={{style:{{}}}};
+    globalThis.document={{body,getElementById:id=>nodes.get(String(id))??null,querySelector:s=>s==='body'?body:s.startsWith('#')?(nodes.get(s.slice(1))??null):null}};
     for(const script of {}){{try{{(0,eval)(script)}}catch{{}}}}
-    output(JSON.stringify(Object.fromEntries(updates)));}})()"#,
+    output(JSON.stringify([Object.fromEntries(updates),typeof body.style.border==='string'?body.style.border:null]));}})()"#,
         serde_json::to_string(&serde_json::to_string(&ids).unwrap()).unwrap(),
         serde_json::to_string(&scripts).unwrap()
     );
     run(source)
-        .and_then(|out| serde_json::from_slice::<BTreeMap<String, String>>(&out).ok())
+        .and_then(|out| serde_json::from_slice(&out).ok())
         .unwrap_or_default()
 }

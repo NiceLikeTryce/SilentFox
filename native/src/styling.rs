@@ -37,7 +37,7 @@ pub enum Alignment {
     Center,
     Right,
 }
-fn color(s: &str) -> Option<u32> {
+pub(crate) fn color(s: &str) -> Option<u32> {
     let hex = match s.trim() {
         "red" => "ff0000",
         "blue" => "0000ff",
