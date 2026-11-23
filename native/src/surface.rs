@@ -21,12 +21,63 @@ pub struct Surface {
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
 }
+
+#[cfg(test)]
+#[test]
+fn saved_engine_matches_the_start_page_hint_and_search_destination() {
+    nwg::init().unwrap();
+    let mut window = nwg::Window::default();
+    nwg::Window::builder()
+        .flags(nwg::WindowFlags::MAIN_WINDOW)
+        .build(&mut window)
+        .unwrap();
+    let surface = Surface::new(&window).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Prefs::load(profile.path()).unwrap().search_hint(),
+        "Search DuckDuckGo"
+    );
+    for (i, (name, host, parameter)) in [
+        ("DuckDuckGo", "duckduckgo.com", "q"),
+        ("Google", "www.google.com", "q"),
+        ("Bing", "www.bing.com", "q"),
+        ("Yahoo", "search.yahoo.com", "p"),
+        ("Yandex", "yandex.com", "text"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(choices(5)[i], name);
+        Prefs::update(profile.path(), |p| set(p, 5, i)).unwrap();
+        let prefs = Prefs::load(profile.path()).unwrap();
+        surface.layout(Screen::Home, 920, 650, 107, &prefs, &[]);
+        let mut cue = [0u16; 64];
+        unsafe {
+            SendMessageW(
+                surface.search.handle.hwnd().unwrap() as _,
+                windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
+                cue.as_mut_ptr() as _,
+                cue.len() as _,
+            );
+        }
+        let end = cue.iter().position(|c| *c == 0).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&cue[..end]),
+            format!("Search {name}")
+        );
+        let url = prefs.query("C++ & Rust");
+        assert_eq!(url.host_str(), Some(host));
+        assert_eq!(
+            url.query_pairs().collect::<Vec<_>>(),
+            [(parameter.into(), "C++ & Rust".into())]
+        );
+    }
+}
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
         let mut search = Default::default();
         nwg::TextInput::builder()
             .parent(w)
-            .placeholder_text(Some("Search or enter an address"))
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
         let mut filter = Default::default();
@@ -65,6 +116,7 @@ impl Surface {
         let y = top + ((h - top) / 5).clamp(25, 128);
         self.search.set_visible(home && p.home_search);
         if home {
+            self.search.set_placeholder_text(Some(&p.search_hint()));
             self.search.set_position(left, y);
             self.search.set_size(width as _, 36);
         }

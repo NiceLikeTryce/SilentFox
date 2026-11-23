@@ -27,7 +27,14 @@ pub struct Prefs {
     pub dismissed_shortcuts: Vec<String>,
 }
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
-pub const ENGINES: [&str; 3] = ["DuckDuckGo", "Google", "Bing"];
+// Positions are stored in cove-settings.json. Append new providers to preserve saved choices.
+const ENGINES: [(&str, &str, &str); 5] = [
+    ("DuckDuckGo", "https://duckduckgo.com/", "q"),
+    ("Google", "https://www.google.com/search", "q"),
+    ("Bing", "https://www.bing.com/search", "q"),
+    ("Yahoo", "https://search.yahoo.com/search", "p"),
+    ("Yandex", "https://yandex.com/search/", "text"),
+];
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -99,16 +106,13 @@ impl Prefs {
         fs::rename(temp, dir.join("cove-settings.json"))?;
         Ok(p)
     }
+    pub fn search_hint(&self) -> String {
+        format!("Search {}", ENGINES[self.search].0)
+    }
     pub fn query(&self, term: &str) -> Url {
-        let mut url = Url::parse(
-            [
-                "https://duckduckgo.com/",
-                "https://www.google.com/search",
-                "https://www.bing.com/search",
-            ][self.search],
-        )
-        .unwrap();
-        url.query_pairs_mut().append_pair("q", term);
+        let (_, endpoint, parameter) = ENGINES[self.search];
+        let mut url = Url::parse(endpoint).unwrap();
+        url.query_pairs_mut().append_pair(parameter, term);
         url
     }
 }
@@ -138,7 +142,10 @@ pub fn choices(i: usize) -> Vec<String> {
         0 => ZOOMS.iter().map(|n| format!("{n}%")).collect(),
         1 => ["System", "Light", "Dark"].map(String::from).to_vec(),
         3 => ["Off", "1", "2", "3", "4"].map(String::from).to_vec(),
-        5 => ENGINES.map(String::from).to_vec(),
+        5 => ENGINES
+            .iter()
+            .map(|(name, _, _)| (*name).to_owned())
+            .collect(),
         13..=16 => ["Use site permissions", "Block requests"]
             .map(String::from)
             .to_vec(),
