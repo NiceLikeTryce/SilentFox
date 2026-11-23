@@ -60,11 +60,16 @@ fn publisher_repo(v: &Value) -> Option<String> {
     let homepage = label(&v["homepage"]["url"], 2048);
     let url = Url::parse(&homepage).ok()?;
     if url.scheme() != "https"
-        || url.host_str() != Some("github.com")
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
     {
+        return None;
+    }
+    if v["guid"] == "addon@darkreader.org" && url.as_str() == "https://darkreader.org/" {
+        return Some("darkreader/darkreader".into());
+    }
+    if url.host_str() != Some("github.com") {
         return None;
     }
     let repo = url.path().trim_matches('/');

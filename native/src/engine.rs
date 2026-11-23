@@ -624,6 +624,11 @@ impl Tab {
     pub fn runtime_version(&self) -> String {
         unsafe { text(|p| self.env.BrowserVersionString(p)) }
     }
+    pub fn listing_progress(&self, listing: &Url, busy: bool) {
+        let detail = serde_json::json!({"path": listing.path(), "busy": busy});
+        let script = format!("if(location.origin==='https://addons.mozilla.org')window.dispatchEvent(new CustomEvent('cove-install-progress',{{detail:{detail}}}))");
+        let _ = unsafe { self.core.ExecuteScript(&HSTRING::from(script), None) };
+    }
     pub fn open_options(&self, page: &crate::webpackages::OptionsPage) -> Result<(), String> {
         let url = page
             .url(self.extension_id.as_deref())

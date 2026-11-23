@@ -125,6 +125,22 @@ fn download_zip(url: &str, sha: &str, size: u64, addons: &Addons) -> Result<Name
         .map_err(|e| e.to_string())?;
     Ok(file)
 }
+// Mozilla signs its own XPI. Bind the publisher's MV3 artifact to the AMO
+// identity and exact stable tag independently of the Firefox archive hash.
+fn dark_reader_asset<'a>(release: &'a Value, version: &str) -> Option<&'a Value> {
+    if release["draft"] != false
+        || release["prerelease"] != false
+        || release["tag_name"] != format!("v{version}")
+    {
+        return None;
+    }
+    let expected = format!("https://github.com/darkreader/darkreader/releases/download/v{version}/darkreader-chrome-mv3.zip");
+    let mut candidates = release["assets"].as_array()?.iter().filter(|a| {
+        a["name"] == "darkreader-chrome-mv3.zip" && a["browser_download_url"] == expected
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
+}
 fn published_zip(offer: &Offer, addons: &Addons) -> Result<Option<NamedTempFile>, String> {
     let Some(repo) = &offer.publisher_repo else {
         return Ok(None);
@@ -143,11 +159,28 @@ fn published_zip(offer: &Offer, addons: &Addons) -> Result<Option<NamedTempFile>
     {
         return download_zip("https://github.com/gorhill/uBlock/releases/download/1.77.0/uBlock0_1.77.0.chromium.zip","914f33995161f6c931a07390cd8d5985bf23f10299369c642a8bfb8e298ec8ab",6225338,addons).map(Some);
     }
-    for tag in [
-        format!("tags/{}", offer.version),
-        format!("tags/v{}", offer.version),
-        "latest".into(),
-    ] {
+    let dark_reader = offer.guid == "addon@darkreader.org" && repo == "darkreader/darkreader";
+    if dark_reader
+        && offer.version == "4.9.135"
+        && offer.package_hash()
+            == "bfed4591d6cc69857f5ed33a2d3cbfbc5811d5b92c4323d0735d2f1757e2dce4"
+    {
+        return download_zip(
+            "https://github.com/darkreader/darkreader/releases/download/v4.9.135/darkreader-chrome-mv3.zip",
+            "6c59ba11f9733f6f1ba42e79113e2bf764c41f9d50103b527af736f55fbccf47",
+            850821, addons,
+        ).map(Some);
+    }
+    let tags = if dark_reader {
+        vec![format!("tags/v{}", offer.version)]
+    } else {
+        vec![
+            format!("tags/{}", offer.version),
+            format!("tags/v{}", offer.version),
+            "latest".into(),
+        ]
+    };
+    for tag in tags {
         let Ok(bytes) = fetch(
             &format!("https://api.github.com/repos/{repo}/releases/{tag}"),
             2 << 20,
@@ -156,7 +189,12 @@ fn published_zip(offer: &Offer, addons: &Addons) -> Result<Option<NamedTempFile>
             continue;
         };
         let info: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let Some(a) = asset(&info, offer.package_hash()) else {
+        let selected = if dark_reader {
+            dark_reader_asset(&info, &offer.version)
+        } else {
+            asset(&info, offer.package_hash())
+        };
+        let Some(a) = selected else {
             continue;
         };
         let url = a["browser_download_url"]
@@ -279,6 +317,20 @@ pub fn select(offer: &Offer, addons: &Addons, runtime: &str) -> Result<Selection
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn dark_reader_selects_only_the_matching_stable_mv3_release() {
+        let mut r = json!({"draft":false,"prerelease":false,"tag_name":"v5.0","assets":[
+            {"name":"darkreader-chrome.zip"},
+            {"name":"darkreader-chrome-mv3.zip","browser_download_url":"https://github.com/darkreader/darkreader/releases/download/v5.0/darkreader-chrome-mv3.zip"}
+        ]});
+        assert!(dark_reader_asset(&r, "5.0").is_some());
+        assert!(dark_reader_asset(&r, "4.9").is_none());
+        r["prerelease"] = json!(true);
+        assert!(dark_reader_asset(&r, "5.0").is_none());
+        r["prerelease"] = json!(false);
+        r["assets"][1]["browser_download_url"] = json!("https://example.com/other.zip");
+        assert!(dark_reader_asset(&r, "5.0").is_none());
+    }
     fn release() -> Value {
         json!({"draft":false,"prerelease":false,"assets":[{"name":"tool_1.firefox.signed.xpi","digest":"sha256:abc"},{"name":"different_1.chromium.zip"},{"name":"tool_1.chrome.zip"},{"name":"tool_1.chromium.zip"}]})
     }

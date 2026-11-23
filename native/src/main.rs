@@ -895,7 +895,10 @@ impl Browser {
         }
         let runtime = self
             .current_web()
-            .map(|web| web.runtime_version())
+            .map(|web| {
+                web.listing_progress(&listing, true);
+                web.runtime_version()
+            })
             .unwrap_or_default();
         let tx = self.preview_tx.clone();
         let notice = self.notice.sender();
@@ -932,6 +935,16 @@ impl Browser {
     }
     fn finish_preview(&self, id: u64, listing: Url, result: Result<InstallPreview, String>) {
         self.installing.set(false);
+        let source = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.web.as_ref())
+            .find(|w| w.id == id)
+            .cloned();
+        if let Some(source) = source {
+            source.listing_progress(&listing, false);
+        }
         let Some(web) = self.current_web().filter(|w| {
             w.id == id
                 && Url::parse(&w.state().0)
