@@ -41,6 +41,32 @@ fn real_ublock_hosts_import() {
 }
 
 #[test]
+#[ignore = "requires the staged community filter downloads"]
+fn installed_filter_pack_adds_cosmetic_and_network_rules() {
+    let folder = std::path::PathBuf::from(std::env::var_os("COVE_FILTER_PACK").unwrap());
+    let mut base = cove_native::extensions::Addons::default();
+    base.install(&folder.join("ublock-origin.xpi")).unwrap();
+    let mut configured = base.clone();
+    configured.load_filter_pack(&folder).unwrap();
+
+    let badware = Url::parse("https://vlc.de/").unwrap();
+    assert!(!base.blocked(&badware));
+    assert!(configured.blocked(&badware));
+
+    let fixture = scraper::Html::parse_document("<div id=COOKIEHINWEIS>notice</div><p>article</p>");
+    let fixture_url = Url::parse("https://example.org/").unwrap();
+    assert!(base.hidden_nodes(&fixture_url, &fixture).is_empty());
+    assert_eq!(configured.hidden_nodes(&fixture_url, &fixture).len(), 1);
+
+    configured
+        .install(&folder.join("ublock-origin.xpi"))
+        .unwrap();
+    assert!(configured.blocked(&badware));
+    let cern = Url::parse("https://info.cern.ch/hypertext/WWW/TheProject.html").unwrap();
+    assert!(cove_native::document::fetch(cern, &configured).is_ok());
+}
+
+#[test]
 fn inline_script_updates_dom_and_style_cascades() {
     let page = render(
         r#"<style>main p {color: #00ff00} .hide{display:none} #result { color:#123456; font-weight:bold }</style>

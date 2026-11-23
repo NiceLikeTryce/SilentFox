@@ -1,17 +1,32 @@
 use crate::destination;
 use serde_json::Value;
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 use url::Url;
 use zip::ZipArchive;
+
+const COMMUNITY_LISTS: [&str; 4] = ["privacy.txt", "badware.txt", "unbreak.txt", "cookies.txt"];
 
 #[derive(Default, Clone)]
 pub struct Addons {
     filters: Option<std::sync::Arc<adblock::Engine>>,
+    filter_pack: Option<PathBuf>,
     providers: Vec<(String, String)>,
     domains: Vec<String>,
     hosts: std::sync::Arc<std::collections::HashSet<String>>,
 }
 impl Addons {
+    pub fn load_filter_pack(&mut self, directory: &Path) -> Result<(), String> {
+        let mut staged = self.clone();
+        staged.filter_pack = Some(directory.to_path_buf());
+        staged.install_package(&directory.join("ublock-origin.xpi"), true)?;
+        *self = staged;
+        Ok(())
+    }
+
     pub fn network_blocked(&self, url: &Url, source: &Url, kind: &str) -> bool {
         self.filters.as_ref().is_some_and(|engine| {
             adblock::request::Request::new(url.as_str(), source.as_str(), kind, "GET")
@@ -88,6 +103,10 @@ impl Addons {
         destination(input, None).map_err(str::to_owned)
     }
     pub fn install(&mut self, path: &Path) -> Result<String, String> {
+        self.install_package(path, false)
+    }
+
+    fn install_package(&mut self, path: &Path, require_ublock: bool) -> Result<String, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
             return Err("Extension exceeds the package size limit.".into());
@@ -134,21 +153,32 @@ impl Addons {
                 "assets/thirdparties/easylist/easyprivacy.txt",
             ] {
                 let entry = zip.by_name(path).map_err(|_| format!("Missing {path}"))?;
-                let mut rules = String::new();
-                entry
-                    .take(4 * 1024 * 1024 + 1)
-                    .read_to_string(&mut rules)
-                    .map_err(|e| e.to_string())?;
-                if rules.len() > 4 * 1024 * 1024 {
-                    return Err("Filter list exceeds 4 MiB.".into());
+                filters.add_filter_list(read_filter_list(entry)?, Default::default());
+            }
+            if let Some(directory) = &self.filter_pack {
+                for name in COMMUNITY_LISTS {
+                    let file = File::open(directory.join(name))
+                        .map_err(|error| format!("{name}: {error}"))?;
+                    let rules =
+                        read_filter_list(file).map_err(|error| format!("{name}: {error}"))?;
+                    let supported = unconditional_rules(&rules).collect::<Vec<_>>().join("\n");
+                    filters.add_filter_list(supported, Default::default());
                 }
-                filters.add_filter_list(rules, Default::default());
             }
             self.filters = Some(std::sync::Arc::new(adblock::Engine::new_with_filter_set(
                 filters,
             )));
             self.hosts = std::sync::Arc::new(domains.into_iter().collect());
-            return Ok("Imported EasyList, EasyPrivacy and the Peter Lowe host list into Cove’s native filter engine. The full uBlock Origin extension and dashboard are inactive.".into());
+            let mut message = "Imported EasyList, EasyPrivacy and the Peter Lowe host list into Cove’s native filter engine.".to_owned();
+            if self.filter_pack.is_some() {
+                message.push_str(
+                    " Privacy, Badware risks, Unbreak and Cookie Notices are also active.",
+                );
+            }
+            return Ok(message);
+        }
+        if require_ublock {
+            return Err("The filter pack requires a uBlock Origin Firefox XPI.".into());
         }
         let obj = manifest.as_object().ok_or("Invalid manifest.")?;
         for key in obj.keys() {
@@ -278,6 +308,35 @@ impl Addons {
         ))
     }
 }
+
+fn read_filter_list(source: impl Read) -> Result<String, String> {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut rules = String::new();
+    source
+        .take((LIMIT + 1) as u64)
+        .read_to_string(&mut rules)
+        .map_err(|e| e.to_string())?;
+    if rules.len() > LIMIT {
+        return Err("Filter list exceeds 4 MiB.".into());
+    }
+    Ok(rules)
+}
+
+fn unconditional_rules(rules: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_usize;
+    rules.lines().map(str::trim).filter(move |line| {
+        if line.starts_with("!#if ") {
+            depth += 1;
+            return false;
+        }
+        if *line == "!#endif" {
+            depth = depth.saturating_sub(1);
+            return false;
+        }
+        depth == 0 && !line.is_empty() && !line.starts_with('!')
+    })
+}
+
 fn json_entry(zip: &mut ZipArchive<File>, name: &str) -> Result<Value, String> {
     let entry = zip.by_name(name).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();

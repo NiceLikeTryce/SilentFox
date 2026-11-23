@@ -101,6 +101,25 @@ impl Browser {
         app.resize();
         app.back.set_enabled(false);
         app.address.set_focus();
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(folder) = executable.parent() {
+                let pack = folder.join("cove-filters");
+                if pack.exists() {
+                    match app.addons.borrow_mut().load_filter_pack(&pack) {
+                        Ok(()) => {
+                            app.window
+                                .set_text("Cove Native — Community filters active");
+                            app.message(
+                                "Community filters active. Enter an HTTPS address to browse.",
+                            );
+                        }
+                        Err(error) => {
+                            app.message(&format!("Community filters could not load. {error}"))
+                        }
+                    }
+                }
+            }
+        }
         Ok(app)
     }
     fn resize(&self) {

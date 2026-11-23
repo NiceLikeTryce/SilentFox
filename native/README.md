@@ -10,6 +10,8 @@ Open a public YouTube watch URL and click **Play YouTube video** to play inside 
 
 **Load XPI** enables supported search providers and declarative domain rules for the session. Selecting a uBlock Origin Firefox XPI imports the packaged EasyList, EasyPrivacy and Peter Lowe lists. Cove runs its own network and cosmetic filtering using adblock-rust. Full uBlock Origin, background pages, scriptlets, dashboard controls, automatic list updates and interception of media helpers’ internal requests remain unsupported. Loading a package does not verify its publisher signature.
 
+An optional `cove-filters` folder beside the executable activates a local filter pack on startup. It contains the uBlock Origin Firefox XPI as `ublock-origin.xpi` plus `privacy.txt`, `badware.txt`, `unbreak.txt` and `cookies.txt` from the official uAssets CDN. Cove reads these as local snapshots and uses supported unconditional rules. Moving the folder away disables startup filtering.
+
 Ordinary navigation uses HTTPS, in-memory history and no telemetry or cookie jar. Cross-origin document redirects require a click. The document renderer shares the application process and has not undergone a security audit.
 
 Build with cargo build --release --locked. The sandbox uses [QuickJS-NG v0.18.0](https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0), vendored under its upstream license. The SHA-256 of qjs-wasi.wasm is 2c218412cb8b17e46ee91bea7556ec38f5b9b6bd6312fddd3ceeed14aa71eaaa.

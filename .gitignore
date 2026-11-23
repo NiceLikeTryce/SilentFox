@@ -1,5 +1,6 @@
 /target/
 /cove-media/
+/cove-filters/
 /profile/
 /runtime/
 /session.lock
