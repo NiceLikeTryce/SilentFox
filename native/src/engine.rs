@@ -495,6 +495,47 @@ impl Tab {
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
     }
+    pub fn install_package(
+        &self,
+        folder: tempfile::TempDir,
+        mut record: crate::webpackages::Installed,
+        events: Events,
+    ) -> Result<(), String> {
+        unsafe {
+            let profile = result(
+                self.core
+                    .cast::<ICoreWebView2_13>()
+                    .and_then(|c| c.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
+            )?;
+            let lock = crate::webpackages::install_lock(&record.guid)?;
+            let path = HSTRING::from(folder.path().as_os_str());
+            result(profile.AddBrowserExtension(
+                &path,
+                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                    let status = (|| {
+                        result(hr)?;
+                        let ext = ext.ok_or("WebView2 did not return the extension.")?;
+                        record.id = text(|p| ext.Id(p));
+                        let mut enabled = BOOL::default();
+                        result(ext.IsEnabled(&mut enabled))?;
+                        record.enabled = enabled.as_bool();
+                        let installed = folder.keep();
+                        record.folder = installed
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned();
+                        crate::webpackages::remember(&record)?;
+                        Ok(format!("{} installed in Cove web tabs.", record.name))
+                    })();
+                    drop(lock);
+                    events.post(Event::ExtensionResult(status));
+                    Ok(())
+                })),
+            ))
+        }
+    }
     pub fn set_extension_enabled(
         &self,
         id: String,

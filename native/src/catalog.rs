@@ -355,7 +355,7 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
                     page.offer = Some(Arc::new(o));
                     row(
                         &mut page,
-                        "Firefox Edition handles installation and permissions for this add-on.",
+                        "Open the Mozilla listing to review this add-on in Cove.",
                         Style::Text,
                     );
                 }

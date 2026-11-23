@@ -21,8 +21,8 @@
     if (!originals.has(button)) originals.set(button, { href: button.href, text: button.textContent });
     const target = new URL(location.pathname, location.origin);
     target.searchParams.set("cove-action", "install");
-    const label = "Add in Firefox";
-    const title = "Open this listing in Cove Firefox Edition to install the add-on";
+    const label = "Add to Cove";
+    const title = "Review permissions and add this extension to Cove web tabs";
     if (button.href !== target.href) button.href = target.href;
     if (button.textContent !== label) button.textContent = label;
     if (button.title !== title) button.title = title;

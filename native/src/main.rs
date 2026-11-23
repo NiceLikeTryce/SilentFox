@@ -61,6 +61,13 @@ enum Destination {
     Address(Url),
     Popup(PopupTarget),
 }
+struct InstallPreview {
+    offer: Arc<cove_native::catalog::Offer>,
+    package: tempfile::NamedTempFile,
+    manifest: serde_json::Value,
+    permissions: Vec<String>,
+}
+type InstallReply = (u64, Url, Result<InstallPreview, String>);
 struct Tab {
     pending: Option<(u64, Destination)>,
     screen: Screen,
@@ -109,6 +116,8 @@ struct Browser {
     panel: manager::Panel,
     packages: RefCell<packages::Packages>,
     installing: Cell<bool>,
+    preview_tx: mpsc::Sender<InstallReply>,
+    preview_rx: mpsc::Receiver<InstallReply>,
     switch_job: RefCell<Option<(String, bool)>>,
     switch_web: RefCell<Option<Rc<engine::Tab>>>,
     extension_rows: RefCell<Vec<packages::Entry>>,
@@ -163,6 +172,7 @@ impl Browser {
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
         let (send, receive) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
         let forward = button("Forward")?;
@@ -216,6 +226,8 @@ impl Browser {
             packages: RefCell::new(packages::Packages::new(directory)),
             installing: Cell::new(false),
             switch_job: Default::default(),
+            preview_tx,
+            preview_rx,
             switch_web: Default::default(),
             extension_rows: Default::default(),
             window,
@@ -672,7 +684,7 @@ impl Browser {
                     .and_then(|w| Url::parse(&w.state().0).ok())
                     .is_some_and(|u| u.origin() == listing.origin() && u.path() == listing.path())
                 {
-                    self.firefox_addons(Some(&listing));
+                    self.request_install(id, listing);
                 }
             }
             Event::Changed(_) => {
@@ -774,7 +786,98 @@ impl Browser {
             notify.notice();
         });
     }
+    fn request_install(&self, id: u64, listing: Url) {
+        if private_window() {
+            self.extension_status("Open a regular Cove window to install add-ons.");
+            return;
+        }
+        if self.installing.replace(true) {
+            return;
+        }
+        let tx = self.preview_tx.clone();
+        let notice = self.notice.sender();
+        let addons = self.addons.borrow().clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let (_, page) = fetch_with_assets(listing.clone(), &addons, false)?;
+                let offer = page.offer.ok_or_else(|| {
+                    "Mozilla did not offer a compatible download for this listing.".to_string()
+                })?;
+                if webpackages::entries().iter().any(|e| e.id == offer.guid) {
+                    return Err(format!(
+                        "{} is already installed in Cove web tabs.",
+                        offer.name
+                    ));
+                }
+                let package = cove_native::catalog::download(&offer, &addons)?;
+                let manifest = webpackages::web_manifest(package.path()).ok_or_else(|| {
+                    format!(
+                        "{} requires extension features that Cove web tabs do not support.",
+                        offer.name
+                    )
+                })?;
+                let permissions = webpackages::access(package.path(), &offer.permissions);
+                Ok(InstallPreview {
+                    offer,
+                    package,
+                    manifest,
+                    permissions,
+                })
+            })();
+            if tx.send((id, listing, result)).is_ok() {
+                notice.notice()
+            }
+        });
+    }
+    fn finish_preview(&self, id: u64, listing: Url, result: Result<InstallPreview, String>) {
+        self.installing.set(false);
+        let Some(web) = self.current_web().filter(|w| {
+            w.id == id
+                && Url::parse(&w.state().0)
+                    .is_ok_and(|u| u.origin() == listing.origin() && u.path() == listing.path())
+        }) else {
+            return;
+        };
+        let preview = match result {
+            Ok(p) => p,
+            Err(e) => {
+                self.extension_status(&e);
+                return;
+            }
+        };
+        let appearance = self.prefs.borrow().appearance;
+        match dialogs::install(
+            &self.window,
+            &preview.offer.name,
+            &preview.permissions,
+            appearance,
+        ) {
+            Ok(false) => {}
+            Err(e) => self.extension_status(&e.to_string()),
+            Ok(true) => {
+                self.installing.set(true);
+                let record = webpackages::Installed {
+                    id: String::new(),
+                    guid: preview.offer.guid.clone(),
+                    name: preview.offer.name.clone(),
+                    version: preview.offer.version.clone(),
+                    enabled: false,
+                    folder: String::new(),
+                };
+                let result = webpackages::prepare(preview.package.path(), &preview.manifest)
+                    .and_then(|dir| web.install_package(dir, record, self.web_events.clone()));
+                if let Err(e) = result {
+                    self.installing.set(false);
+                    self.extension_status(&e)
+                }
+            }
+        }
+    }
     fn arrived(&self) {
+        if let Ok((id, listing, result)) = self.preview_rx.try_recv() {
+            self.finish_preview(id, listing, result);
+        }
+
         while let Ok(event) = self.web_rx.try_recv() {
             self.handle_web(event);
         }
@@ -861,20 +964,23 @@ impl Browser {
                 return;
             }
         }
-        self.firefox_addons(Some(&cove_native::catalog::search_url(q.trim(), 1)));
+        self.open_catalog(cove_native::catalog::search_url(q.trim(), 1));
     }
-    fn firefox_addons(&self, url: Option<&Url>) {
+    fn open_catalog(&self, url: Url) {
+        if self.busy.get() {
+            return;
+        }
+        self.add_tab();
+        self.navigate(url, None, false);
+    }
+    fn firefox_addons(&self) {
         let Some(launcher) = self.firefox_edition() else {
             nwg::modal_info_message(&self.window, "Firefox Add-ons Manager", "Cove Firefox Edition is missing. Check that its launcher and runtime are beside Cove Native.");
             return;
         };
         let mut command = std::process::Command::new(&launcher);
         command.current_dir(launcher.parent().unwrap());
-        if let Some(listing_or_search) = url {
-            command.args(["--new-tab", listing_or_search.as_str()]);
-        } else {
-            command.arg("--addons");
-        }
+        command.arg("--addons");
         if let Err(err) = command.spawn() {
             nwg::modal_info_message(&self.window, "Firefox Add-ons Manager", &err.to_string());
         }
@@ -1537,7 +1643,7 @@ impl Browser {
             .and_then(|w| Url::parse(&w.state().0).ok())
             .filter(cove_native::catalog::is_listing);
         if listing.is_some() {
-            items.push((6, "Add in Firefox…".into(), ready));
+            items.push((6, "Add to Cove…".into(), ready));
         }
         if self.tabs.borrow().len() > 1 {
             items.push((26, "List all tabs…".into(), ready));
@@ -1584,7 +1690,9 @@ impl Browser {
             3 => self.open_extensions(),
             6 => {
                 if let Some(url) = listing {
-                    self.firefox_addons(Some(&url));
+                    if let Some(web) = self.current_web() {
+                        self.request_install(web.id, url);
+                    }
                 }
             }
             5 => {
@@ -1936,7 +2044,7 @@ fn run() -> Result<(), nwg::NwgError> {
                             (&a.panel.add, chrome::Face::Action(&add_label)),
                             (
                                 &a.panel.find,
-                                chrome::Face::Category("Add / remove in Firefox", false),
+                                chrome::Face::Category("Firefox Add-ons Manager", false),
                             ),
                             (&a.panel.submit, chrome::Face::Action("Search")),
                             (
@@ -2162,17 +2270,17 @@ fn run() -> Result<(), nwg::NwgError> {
                 OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
-                OnButtonClick if handle == a.panel.find => a.firefox_addons(None),
+                OnButtonClick if handle == a.panel.find => a.firefox_addons(),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
                 OnButtonClick if handle == a.panel.add => {
                     let offer = a.view.borrow().page.offer.clone();
                     if let Some(o) = offer {
-                        a.firefox_addons(Some(&o.listing))
+                        a.open_catalog(o.listing.clone())
                     }
                 }
                 OnButtonClick if handle == a.panel.installed => a.open_extensions(),
                 OnButtonClick if handle == a.panel.browse => {
-                    a.firefox_addons(Some(&cove_native::catalog::home()))
+                    a.open_catalog(cove_native::catalog::home())
                 }
                 OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {
                     a.panel.shift(handle == a.panel.next);

@@ -44,10 +44,10 @@ impl Panel {
         Ok(Self {
             search,
             submit: chrome::button(w, "Search")?,
-            add: chrome::button(w, "Add to Firefox")?,
+            add: chrome::button(w, "Add to Cove")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
-            find: chrome::button(w, "Add / remove in Firefox")?,
+            find: chrome::button(w, "Firefox Add-ons Manager")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             switches,
@@ -81,7 +81,7 @@ impl Panel {
             let mut end = if open { right } else { w - 16 };
             if catalog {
                 if offer.is_some() {
-                    self.add.set_text("Add in Firefox");
+                    self.add.set_text("Add to Cove");
                     self.add.set_position(end - 144, HEADER + 12);
                     self.add.set_size(144, 30);
                     end -= 152;
@@ -240,7 +240,7 @@ impl Panel {
         );
         if entries.is_empty() {
             text(
-                "Add extensions using the Firefox Add-ons Manager.",
+                "Search Mozilla Add-ons above to add an extension to Cove.",
                 left + 12,
                 187,
                 right - 8,

@@ -6,9 +6,9 @@ The start page, bookmarks and extension catalog use the native UI. The browser m
 
 ## Add-ons
 
-Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons`. Use **Add / remove in Firefox** for Firefox’s own Add-ons Manager, including its **Install Add-on From File** command. Searching or browsing the catalog from this page opens Mozilla Add-ons in the bundled Cove Firefox Edition. The **Add in Firefox** button on a Mozilla listing in a normal Cove tab hands off that listing. Ordinary browsing and Cove settings stay in the native application.
+Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons`. Search or browse to open Mozilla’s catalog in a Cove tab. **Add to Cove** checks the download against Mozilla’s published SHA-256 and size, shows a Cove permission dialog, and installs compatible extensions into the WebView2 profile used by normal Cove web tabs. Firefox-only packages are reported as unsupported. **Firefox Add-ons Manager** is a separate action for managing the bundled Firefox Edition’s own profile.
 
-Cove shows switches for user-installed extensions in its Firefox Edition profile and for existing native-reader and WebView2 extensions. Firefox Edition changes made with these switches are queued if its profile is in use, and apply on its next startup. WebView2 and reader switches take effect immediately. Firefox manages packages in its own profile; extensions installed there run in Firefox Edition. Existing WebView2 and reader copies remain separately scoped.
+Cove shows switches for user-installed extensions in its Firefox Edition profile and for existing native-reader and WebView2 extensions. Firefox Edition changes made with these switches are queued if its profile is in use, and apply on its next startup. WebView2 and reader switches take effect immediately. Extensions installed through Firefox Edition run in that separate profile. Existing WebView2 and reader copies remain separately scoped.
 
 ## Lightweight reader
 
