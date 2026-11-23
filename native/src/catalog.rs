@@ -337,30 +337,32 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
             }
             Ok(page)
         })()),
-        ["addon", sl] | ["downloads", "latest", sl, "latest.xpi"] if slug(sl) => {
-            Some((|| {
-                let v = json(
-                    agent,
-                    Url::parse(&format!("{SITE}/api/v5/addons/addon/{sl}/?lang=en-US")).unwrap(),
-                    addons,
-                )?;
-                row(&mut page, label(&v["name"], 140), Style::Heading);
-                row(&mut page, label(&v["summary"], 512), Style::Text);
-                match offer(&v) {
-                    Ok(o) => {
-                        row(
-                            &mut page,
-                            format!("{}   ·   Version {}", o.author, o.version),
-                            Style::Text,
-                        );
-                        page.offer = Some(Arc::new(o));
-                        row(&mut page,"This installs the package in Cove Native if its features are supported.",Style::Text);
-                    }
-                    Err(e) => row(&mut page, e, Style::Text),
+        ["addon", sl] | ["downloads", "latest", sl, "latest.xpi"] if slug(sl) => Some((|| {
+            let v = json(
+                agent,
+                Url::parse(&format!("{SITE}/api/v5/addons/addon/{sl}/?lang=en-US")).unwrap(),
+                addons,
+            )?;
+            row(&mut page, label(&v["name"], 140), Style::Heading);
+            row(&mut page, label(&v["summary"], 512), Style::Text);
+            match offer(&v) {
+                Ok(o) => {
+                    row(
+                        &mut page,
+                        format!("{}   ·   Version {}", o.author, o.version),
+                        Style::Text,
+                    );
+                    page.offer = Some(Arc::new(o));
+                    row(
+                        &mut page,
+                        "Firefox Edition handles installation and permissions for this add-on.",
+                        Style::Text,
+                    );
                 }
-                Ok(page)
-            })())
-        }
+                Err(e) => row(&mut page, e, Style::Text),
+            }
+            Ok(page)
+        })()),
         _ => None,
     }
 }

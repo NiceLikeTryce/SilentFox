@@ -310,21 +310,13 @@ impl Tab {
             })),
             &mut token,
         )?;
-        let bundled = self.full_ubo;
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
                 if let Some(v) = v {
                     if https(&text(|p| v.Source(p))).is_some_and(|u| {
                         u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
                     }) {
-                        let script = HSTRING::from(include_str!("amo-install.js").replace(
-                            "__COVE_FULL_UBO__",
-                            if bundled && crate::webpackages::bundled_enabled() {
-                                "true"
-                            } else {
-                                "false"
-                            },
-                        ));
+                        let script = HSTRING::from(include_str!("amo-install.js"));
                         v.ExecuteScript(&script, None)?;
                     }
                 }
@@ -503,87 +495,10 @@ impl Tab {
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
     }
-    pub fn install_package(
-        &self,
-        folder: tempfile::TempDir,
-        mut record: crate::webpackages::Installed,
-        events: Events,
-    ) -> Result<(), String> {
-        unsafe {
-            let profile = result(
-                self.core
-                    .cast::<ICoreWebView2_13>()
-                    .and_then(|c| c.Profile())
-                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
-            )?;
-            let lock = crate::webpackages::install_lock(&record.guid)?;
-            let path = HSTRING::from(folder.path().as_os_str());
-            result(profile.AddBrowserExtension(
-                &path,
-                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
-                    let status = (|| {
-                        result(hr)?;
-                        let ext = ext.ok_or("WebView2 did not return the extension.")?;
-                        record.id = text(|p| ext.Id(p));
-                        let mut enabled = BOOL::default();
-                        result(ext.IsEnabled(&mut enabled))?;
-                        record.enabled = enabled.as_bool();
-                        let installed = folder.keep();
-                        record.folder = installed
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned();
-                        crate::webpackages::remember(&record)?;
-                        Ok(format!("{} installed in Cove web tabs.", record.name))
-                    })();
-                    drop(lock);
-                    events.post(Event::ExtensionResult(status));
-                    Ok(())
-                })),
-            ))
-        }
-    }
-    pub fn restore_bundled(&self, events: Events) -> Result<(), String> {
-        unsafe {
-            let profile = result(
-                self.core
-                    .cast::<ICoreWebView2_13>()
-                    .and_then(|c| c.Profile())
-                    .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
-            )?;
-            let path = crate::webpackages::restore_source()?;
-            result(profile.AddBrowserExtension(
-                &HSTRING::from(path.as_os_str()),
-                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
-                    let notify = events.clone();
-                    let outcome = (|| {
-                        result(hr)?;
-                        let ext = ext.ok_or("uBlock Origin is unavailable.")?;
-                        result(ext.Enable(
-                            true,
-                            &BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
-                                let outcome = result(hr)
-                                    .and_then(|_| crate::webpackages::set_bundled(true))
-                                    .and_then(|_| crate::webpackages::mark_bundled_removed(false))
-                                    .map(|_| "uBlock Origin restored.".to_owned());
-                                notify.post(Event::ExtensionResult(outcome));
-                                Ok(())
-                            })),
-                        ))
-                    })();
-                    if let Err(e) = outcome {
-                        events.post(Event::ExtensionResult(Err(e)))
-                    }
-                    Ok(())
-                })),
-            ))
-        }
-    }
-    pub fn change_package(
+    pub fn set_extension_enabled(
         &self,
         id: String,
-        enabled: Option<bool>,
+        enabled: bool,
         events: Events,
     ) -> Result<(), String> {
         unsafe {
@@ -617,11 +532,7 @@ impl Tab {
                                     let status = result(hr)
                                         .and_then(|_| {
                                             if bundled {
-                                                if let Some(on) = enabled {
-                                                    crate::webpackages::set_bundled(on)
-                                                } else {
-                                                    crate::webpackages::mark_bundled_removed(true)
-                                                }
+                                                crate::webpackages::set_bundled(enabled)
                                             } else {
                                                 crate::webpackages::changed(&key, enabled)
                                             }
@@ -630,18 +541,10 @@ impl Tab {
                                     complete.post(Event::ExtensionResult(status));
                                     Ok(())
                                 };
-                                return result(if let Some(on) = enabled {
-                                    ext.Enable(
-                                        on,
-                                        &BrowserExtensionEnableCompletedHandler::create(Box::new(
-                                            done,
-                                        )),
-                                    )
-                                } else {
-                                    ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(
-                                        Box::new(done),
-                                    ))
-                                });
+                                return result(ext.Enable(
+                                    enabled,
+                                    &BrowserExtensionEnableCompletedHandler::create(Box::new(done)),
+                                ));
                             }
                         }
                         Err("Extension not found in this profile.".into())

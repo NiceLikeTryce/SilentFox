@@ -57,6 +57,7 @@ fn array<'a>(v: &'a mut Value, key: &str) -> io::Result<&'a mut Vec<Value>> {
         .as_array_mut()
         .ok_or_else(|| io::Error::other("Invalid extension policy list."))
 }
+#[cfg(test)]
 fn request(
     root: &Path,
     id: &str,
@@ -173,6 +174,7 @@ fn request(
     }
     Ok(())
 }
+#[cfg(test)]
 pub fn install(
     root: &Path,
     id: &str,
@@ -182,6 +184,7 @@ pub fn install(
 ) -> Result<(), String> {
     request(root, id, name, version, Some(source)).map_err(|e| e.to_string())
 }
+#[cfg(test)]
 pub fn remove(root: &Path, e: &Entry) -> Result<(), String> {
     request(root, &e.id, &e.name, &e.version, None).map_err(|e| e.to_string())
 }

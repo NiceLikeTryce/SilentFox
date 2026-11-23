@@ -445,9 +445,9 @@ unsafe fn popup(
     if grouped {
         for (title, ids) in [
             ("Bookmarks", &[9usize, 10][..]),
-            ("Extensions", &[3, 5, 6, 27][..]),
+            ("Extensions", &[3, 5, 6][..]),
             ("Zoom", &[12, 13, 14][..]),
-            ("More tools", &[4, 20, 21, 26, 25][..]),
+            ("More tools", &[4, 20, 21, 26][..]),
         ] {
             if ids.iter().any(|id| items.iter().any(|i| i.0 == *id)) {
                 let sub = CreatePopupMenu();

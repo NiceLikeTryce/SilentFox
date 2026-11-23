@@ -11,11 +11,11 @@ pub struct Panel {
     pub add: nwg::Button,
     pub browse: nwg::Button,
     pub installed: nwg::Button,
-    pub install: nwg::Button,
+
     pub find: nwg::Button,
     pub previous: nwg::Button,
     pub next: nwg::Button,
-    pub actions: Vec<nwg::Button>,
+
     pub switches: Vec<nwg::Button>,
     pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
@@ -37,10 +37,8 @@ impl Panel {
             .placeholder_text(Some("Search addons.mozilla.org"))
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
-        let mut actions = Vec::new();
         let mut switches = Vec::new();
         for _ in 0..6 {
-            actions.push(chrome::button(w, "Manage extension")?);
             switches.push(chrome::button(w, "Toggle extension")?);
         }
         Ok(Self {
@@ -49,11 +47,9 @@ impl Panel {
             add: chrome::button(w, "Add to Firefox")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
-            find: chrome::button(w, "Add add-on…")?,
-            install: chrome::button(w, "Install from file…")?,
+            find: chrome::button(w, "Add / remove in Firefox")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
-            actions,
             switches,
             first: Cell::new(0),
             status: Default::default(),
@@ -76,7 +72,7 @@ impl Panel {
         } else {
             16
         };
-        let per = (((h as i32 - HEADER - 220) / ROW).clamp(1, self.actions.len() as i32)) as usize;
+        let per = (((h as i32 - HEADER - 220) / ROW).clamp(1, self.switches.len() as i32)) as usize;
         self.search.set_visible(open || catalog);
         self.submit.set_visible(open || catalog);
         self.add.set_visible(catalog && offer.is_some());
@@ -84,13 +80,8 @@ impl Panel {
             let start = if open { left } else { 16 };
             let mut end = if open { right } else { w - 16 };
             if catalog {
-                if let Some(offer) = offer {
-                    self.add
-                        .set_text(if entries.iter().any(|e| e.id == offer.guid) {
-                            "Manage extension"
-                        } else {
-                            "Add to Firefox"
-                        });
+                if offer.is_some() {
+                    self.add.set_text("Add in Firefox");
                     self.add.set_position(end - 144, HEADER + 12);
                     self.add.set_size(144, 30);
                     end -= 152;
@@ -103,10 +94,9 @@ impl Panel {
         }
         self.installed.set_visible(open);
         self.browse.set_visible(open);
-        self.install.set_visible(open);
         self.find.set_visible(open);
         if open {
-            for (i, button) in [&self.installed, &self.find, &self.install, &self.browse]
+            for (i, button) in [&self.installed, &self.find, &self.browse]
                 .iter()
                 .enumerate()
             {
@@ -117,15 +107,13 @@ impl Panel {
         self.amount.set(per);
         let first = self.first.get().min(entries.len().saturating_sub(per));
         self.first.set(first);
-        for (i, b) in self.actions.iter().enumerate() {
+        for (i, switch) in self.switches.iter().enumerate() {
             let e = entries.get(first + i);
             let visible = open && i < per && e.is_some();
-            let switch = &self.switches[i];
             switch.set_visible(visible);
-            b.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                switch.set_position(right - 148, HEADER + 194 + i as i32 * ROW);
+                switch.set_position(right - 64, HEADER + 194 + i as i32 * ROW);
                 switch.set_size(54, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
@@ -133,9 +121,6 @@ impl Panel {
                     row.name,
                     row.status
                 ));
-                b.set_position(right - 87, HEADER + 195 + i as i32 * ROW);
-                b.set_size(78, 30);
-                b.set_text(&format!("Remove {} ({})", row.name, row.status));
             }
         }
         for (i, b) in [&self.previous, &self.next].into_iter().enumerate() {
@@ -255,7 +240,7 @@ impl Panel {
         );
         if entries.is_empty() {
             text(
-                "Find an extension above or install a local XPI file.",
+                "Add extensions using the Firefox Add-ons Manager.",
                 left + 12,
                 187,
                 right - 8,
@@ -277,7 +262,7 @@ impl Panel {
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 219,
+                right - 141,
                 y + 31,
                 16,
                 600,
@@ -294,9 +279,9 @@ impl Panel {
             };
             text(
                 state,
-                right - 217,
+                right - 139,
                 y + 3,
-                right - 151,
+                right - 69,
                 y + 31,
                 13,
                 500,

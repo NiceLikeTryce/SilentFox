@@ -2,8 +2,12 @@ use cove_native::extensions::Addons;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::Read,
     path::{Path, PathBuf},
+};
+#[cfg(test)]
+use std::{
+    io,
     time::{SystemTime, UNIX_EPOCH},
 };
 use zip::ZipArchive;
@@ -60,9 +64,6 @@ pub fn metadata(path: &Path) -> Result<(String, String, String), String> {
         return Err("Package exceeds 16 MiB.".into());
     }
     manifest_metadata(f)
-}
-pub fn firefox_metadata(path: &Path) -> Result<(String, String, String), String> {
-    manifest_metadata(File::open(path).map_err(|e| e.to_string())?)
 }
 fn manifest_metadata(f: File) -> Result<(String, String, String), String> {
     let mut z = ZipArchive::new(f).map_err(|e| e.to_string())?;
@@ -219,6 +220,7 @@ impl Packages {
         self.entries = entries;
         Ok(engine)
     }
+    #[cfg(test)]
     pub fn install(&mut self, source: &Path) -> Result<Addons, String> {
         let _lock = self.lock()?;
         let mut probe = self.scan()?;
@@ -256,6 +258,7 @@ impl Packages {
     pub fn set_enabled(&mut self, key: &str, enabled: bool) -> Result<Addons, String> {
         self.edit_entry(key, false, Some(enabled))
     }
+    #[cfg(test)]
     pub fn change(&mut self, key: &str, remove: bool) -> Result<Addons, String> {
         self.edit_entry(key, remove, None)
     }
