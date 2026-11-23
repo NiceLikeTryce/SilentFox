@@ -87,7 +87,18 @@ pub fn install(
     } else {
         (0x001a1715, 0x00eeebe9, 0x003a322c)
     };
-    let w = window(owner, "Install add-on", (480, 146))?;
+    const WIDTH: u32 = 480;
+    const COLLAPSED_HEIGHT: u32 = 146;
+    const DETAILS_HEIGHT: u32 = 105;
+    const FOOTER_SPACE: i32 = 30 + 14;
+    let w = window(
+        owner,
+        "Install add-on",
+        (WIDTH as i32, COLLAPSED_HEIGHT as i32),
+    )?;
+    // The builder sizes the outer frame; the controls use client-area coordinates.
+    w.set_size(WIDTH, COLLAPSED_HEIGHT);
+    let footer_y = w.size().1 as i32 - FOOTER_SPACE;
     let mut question = nwg::Label::default();
     nwg::Label::builder()
         .parent(&w)
@@ -107,7 +118,7 @@ pub fn install(
         .text(&permissions.join("\r\n"))
         .build(&mut details)?;
     details.set_visible(false);
-    let cancel = button(&w, "Cancel", 367, 102)?;
+    let cancel = button(&w, "Cancel", 367, footer_y)?;
     let primary = button(
         &w,
         if web {
@@ -118,10 +129,10 @@ pub fn install(
             "Open Firefox Edition"
         },
         if (reader || web) && firefox { 18 } else { 195 },
-        102,
+        footer_y,
     )?;
     primary.set_size(if (reader || web) && firefox { 132 } else { 164 }, 30);
-    let alternate = button(&w, "Open Firefox Edition", 156, 102)?;
+    let alternate = button(&w, "Open Firefox Edition", 156, footer_y)?;
     alternate.set_size(164, 30);
     alternate.set_visible((reader || web) && firefox);
     let more = button(&w, "Permissions", 18, 62)?;
@@ -204,6 +215,8 @@ pub fn install(
     let done = Rc::new(done);
     let outcome = result.clone();
     let finished = done.clone();
+    let w = Rc::new(w);
+    let dialog = Rc::clone(&w);
     let events = nwg::full_bind_event_handler(&w.handle, move |ev, _, id| {
         if ev == nwg::Event::OnWindowClose || (ev == nwg::Event::OnButtonClick && id == cancel) {
             finished.set(true)
@@ -219,25 +232,16 @@ pub fn install(
         } else if ev == nwg::Event::OnButtonClick && id == more {
             let open = !height.get();
             height.set(open);
-            let delta = if open { 105 } else { -105 };
-            unsafe {
-                let mut r = std::mem::zeroed();
-                GetWindowRect(h, &mut r);
-                SetWindowPos(
-                    h,
-                    0,
-                    0,
-                    0,
-                    r.right - r.left,
-                    r.bottom - r.top + delta,
-                    SWP_NOMOVE | SWP_NOZORDER,
-                );
-            }
+            dialog.set_size(
+                WIDTH,
+                COLLAPSED_HEIGHT + if open { DETAILS_HEIGHT } else { 0 },
+            );
+            let footer_y = dialog.size().1 as i32 - FOOTER_SPACE;
             details.set_position(18, 99);
             details.set_visible(open);
             for b in [&primary, &alternate, &cancel] {
                 let (x, _) = b.position();
-                b.set_position(x, if open { 207 } else { 102 });
+                b.set_position(x, footer_y);
             }
             more.set_text(if open {
                 "Hide permissions"
