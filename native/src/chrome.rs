@@ -89,6 +89,43 @@ pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     FillRect(dc, r, b);
     DeleteObject(b);
 }
+pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, on: bool) {
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    let r = item.rcItem;
+    fill(dc, &r, 0x002c2724);
+    let height = (r.bottom - r.top) * 5 / 8;
+    let width = height * 2;
+    let left = (r.right + r.left - width) / 2;
+    let top = (r.top + r.bottom - height) / 2;
+    let track = CreateSolidBrush(if item.itemState & ODS_DISABLED != 0 {
+        0x0055514e
+    } else if on {
+        CYAN
+    } else {
+        0x00706864
+    });
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SelectObject(dc, track);
+    RoundRect(dc, left, top, left + width, top + height, height, height);
+    let knob = CreateSolidBrush(if on { 0x00251a11 } else { 0x00f6f4f2 });
+    SelectObject(dc, knob);
+    let x = if on { left + width - height } else { left };
+    let pad = (height / 7).max(2);
+    Ellipse(dc, x + pad, top + pad, x + height - pad, top + height - pad);
+    if item.itemState & ODS_FOCUS != 0 {
+        let ring = RECT {
+            left: left - 2,
+            top: top - 2,
+            right: left + width + 2,
+            bottom: top + height + 2,
+        };
+        DrawFocusRect(dc, &ring);
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(knob);
+    DeleteObject(track);
+}
 pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let dc = item.hDC;
     let saved = SaveDC(dc);

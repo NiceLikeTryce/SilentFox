@@ -102,9 +102,10 @@ pub fn edition_entries(root: &Path) -> Vec<Entry> {
             name: "uBlock Origin".into(),
             version: v["version"].as_str().unwrap_or("").into(),
             status: "Cove web tabs".into(),
-            enabled: !crate::private_window(),
+            enabled: !crate::private_window() && crate::webpackages::bundled_enabled(),
         });
     }
+    let queue = crate::gecko_switch::pending(&root.join("profile")).unwrap_or_default();
     if let Some(v) = fs::read(root.join("profile/extensions.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -122,8 +123,18 @@ pub fn edition_entries(root: &Path) -> Vec<Entry> {
                     .unwrap_or(id)
                     .into(),
                 version: a["version"].as_str().unwrap_or("").into(),
-                status: "Cove Firefox Edition".into(),
-                enabled: a["active"].as_bool().unwrap_or(false),
+                status: if let Some(on) = queue.get(id) {
+                    format!(
+                        "Cove Firefox Edition · {} at next start",
+                        if *on { "Enable" } else { "Disable" }
+                    )
+                } else {
+                    "Cove Firefox Edition".into()
+                },
+                enabled: queue
+                    .get(id)
+                    .copied()
+                    .unwrap_or_else(|| a["active"].as_bool().unwrap_or(false)),
             });
         }
     }
@@ -235,9 +246,20 @@ impl Packages {
         }
         result
     }
+    pub fn set_enabled(&mut self, key: &str, enabled: bool) -> Result<Addons, String> {
+        self.edit_entry(key, false, Some(enabled))
+    }
     pub fn change(&mut self, key: &str, remove: bool) -> Result<Addons, String> {
+        self.edit_entry(key, remove, None)
+    }
+    fn edit_entry(
+        &mut self,
+        key: &str,
+        remove: bool,
+        target: Option<bool>,
+    ) -> Result<Addons, String> {
         let _lock = self.lock()?;
-        self.scan()?;
+        let current = self.scan()?;
         let row = self
             .entries
             .iter()
@@ -247,6 +269,9 @@ impl Packages {
             .dir
             .join(key)
             .with_extension(if row.enabled { "xpi" } else { "disabled" });
+        if target == Some(row.enabled) {
+            return Ok(current);
+        }
         if remove {
             fs::remove_file(path)
         } else {

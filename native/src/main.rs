@@ -8,6 +8,8 @@ use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
 mod engine;
+#[path = "../../src/gecko_switch.rs"]
+mod gecko_switch;
 mod icons;
 mod manager;
 mod packages;
@@ -57,7 +59,6 @@ impl Drop for PopupTarget {
 enum Destination {
     Address(Url),
     Dashboard,
-    ChangeExtension(String, Option<bool>),
     Popup(PopupTarget),
 }
 type CheckedPackage = (
@@ -112,6 +113,8 @@ struct Browser {
     panel: manager::Panel,
     packages: RefCell<packages::Packages>,
     installing: Cell<bool>,
+    switch_job: RefCell<Option<(String, Option<bool>)>>,
+    switch_web: RefCell<Option<Rc<engine::Tab>>>,
     download_tx: mpsc::Sender<CheckedPackage>,
     download_rx: mpsc::Receiver<CheckedPackage>,
     offer_tx: mpsc::Sender<(u64, Url, Result<Arc<cove_native::catalog::Offer>, String>)>,
@@ -222,6 +225,8 @@ impl Browser {
             panel,
             packages: RefCell::new(packages::Packages::new(directory)),
             installing: Cell::new(false),
+            switch_job: Default::default(),
+            switch_web: Default::default(),
             download_tx,
             download_rx,
             offer_tx,
@@ -436,6 +441,16 @@ impl Browser {
             &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
+        for (i, button) in self.panel.switches.iter().enumerate() {
+            let rows = self.extension_rows.borrow();
+            if let Some(row) = rows.get(self.panel.first.get() + i) {
+                button.set_enabled(
+                    !self.installing.get()
+                        && !(private_window()
+                            && (row.key.starts_with("engine:") || row.key == "web:ubo")),
+                );
+            }
+        }
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -599,9 +614,6 @@ impl Browser {
                 web.visible(active);
                 match target {
                     Destination::Address(u) => web.navigate(&u),
-                    Destination::ChangeExtension(id, enabled) => {
-                        web.change_package(id, enabled, self.web_events.clone())
-                    }
                     Destination::Dashboard => web
                         .dashboard()
                         .ok_or_else(|| "uBlock Origin is unavailable in this window.".to_string())
@@ -632,10 +644,26 @@ impl Browser {
         use engine::Event;
         if let Event::ExtensionResult(result) = event {
             self.installing.set(false);
+            self.switch_web.borrow_mut().take();
             self.extension_status(&result.unwrap_or_else(|e| e));
             return;
         }
         if let Event::Ready(token, result) = event {
+            if token == 0 {
+                let job = self.switch_job.borrow_mut().take();
+                if let Some((id, on)) = job {
+                    let outcome = result.and_then(|w| {
+                        self.switch_web.replace(Some(w.clone()));
+                        w.change_package(id, on, self.web_events.clone())
+                    });
+                    if let Err(e) = outcome {
+                        self.switch_web.borrow_mut().take();
+                        self.installing.set(false);
+                        self.extension_status(&e);
+                    }
+                }
+                return;
+            }
             self.web_ready(token, result);
             return;
         }
@@ -1682,7 +1710,7 @@ impl Browser {
             (3, "Manage extensions".into(), ready),
             (4, "Open address in lightweight reader".into(), ready),
         ];
-        if self.current_web().is_some_and(|w| w.full_ubo) {
+        if webpackages::bundled_enabled() && self.current_web().is_some_and(|w| w.full_ubo) {
             items.push((5, "uBlock Origin settings".into(), ready));
         }
         items.extend([
@@ -1815,6 +1843,11 @@ impl Browser {
         self.tabs.borrow()[self.active.get()].manager
     }
     fn refresh_extensions(&self) -> Result<(), String> {
+        if let Ok(p) = std::env::current_exe() {
+            if let Err(e) = gecko_switch::apply_pending(&p.with_file_name("profile")) {
+                self.panel.status.replace(e.to_string());
+            }
+        }
         let engine = self.packages.borrow_mut().refresh()?;
         self.addons.replace(engine);
         self.refresh_rows();
@@ -1858,6 +1891,62 @@ impl Browser {
         self.redraw();
         self.panel.search.set_focus();
     }
+    fn web_switch(&self, id: String, on: Option<bool>) {
+        if private_window() || self.installing.replace(true) {
+            return;
+        }
+        self.resize();
+        let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
+        let result = if let Some(web) = web {
+            web.change_package(id, on, self.web_events.clone())
+        } else {
+            std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
+                self.switch_job.replace(Some((id, on)));
+                engine::Tab::start(
+                    0,
+                    self.canvas.handle.hwnd().unwrap() as _,
+                    &p.with_file_name("cove-web-profile"),
+                    None,
+                    self.addons.clone(),
+                    self.web_events.clone(),
+                );
+            })
+        };
+        if let Err(e) = result {
+            self.installing.set(false);
+            self.extension_status(&e)
+        }
+    }
+    fn toggle_entry(&self, index: usize) {
+        let row = self
+            .extension_rows
+            .borrow()
+            .get(self.panel.first.get() + index)
+            .cloned();
+        let Some(row) = row else { return };
+        if let Some(id) = row.key.strip_prefix("gecko:") {
+            let result = std::env::current_exe().and_then(|p| {
+                gecko_switch::request(&p.with_file_name("profile"), id, !row.enabled)
+            });
+            self.panel
+                .status
+                .replace(result.err().map(|e| e.to_string()).unwrap_or_default());
+            self.refresh_rows();
+            self.resize();
+            self.redraw();
+        } else if row.key == "web:ubo" || row.key.starts_with("engine:") {
+            self.web_switch(
+                row.key.trim_start_matches("engine:").into(),
+                Some(!row.enabled),
+            );
+        } else {
+            let result = self
+                .packages
+                .borrow_mut()
+                .set_enabled(&row.key, !row.enabled);
+            self.package_result(result);
+        }
+    }
     fn manage_entry(&self, index: usize) {
         let Some(entry) = self
             .extension_rows
@@ -1872,32 +1961,16 @@ impl Browser {
                 chrome::menu(
                     self.panel.actions[index].handle.hwnd().unwrap() as _,
                     self.window.handle.hwnd().unwrap() as _,
-                    &[
-                        (
-                            1,
-                            if entry.enabled { "Disable" } else { "Enable" }.into(),
-                            true,
-                        ),
-                        (2, "Remove extension".into(), true),
-                    ],
+                    &[(2, "Remove extension".into(), !private_window())],
                 )
             };
-            if matches!(cmd, 1 | 2) && !private_window() {
-                let on = (cmd == 1).then_some(!entry.enabled);
-                let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
-                if let Some(web) = web {
-                    if let Err(e) = web.change_package(id.into(), on, self.web_events.clone()) {
-                        self.extension_status(&e)
-                    }
-                } else {
-                    self.add_tab();
-                    self.queue_web(Destination::ChangeExtension(id.into(), on))
-                }
+            if cmd == 2 {
+                self.web_switch(id.into(), None)
             }
             return;
         }
         if entry.key == "web:ubo" {
-            if !private_window() {
+            if entry.enabled && !private_window() {
                 self.add_tab();
                 self.queue_web(Destination::Dashboard);
             }
@@ -1915,20 +1988,13 @@ impl Browser {
             chrome::menu(
                 self.panel.actions[index].handle.hwnd().unwrap() as _,
                 self.window.handle.hwnd().unwrap() as _,
-                &[
-                    (
-                        1,
-                        if entry.enabled { "Disable" } else { "Enable" }.into(),
-                        true,
-                    ),
-                    (2, "Remove extension".into(), true),
-                ],
+                &[(2, "Remove extension".into(), true)],
             )
         };
-        if !matches!(cmd, 1 | 2) {
+        if cmd != 2 {
             return;
         }
-        let result = self.packages.borrow_mut().change(&entry.key, cmd == 2);
+        let result = self.packages.borrow_mut().change(&entry.key, true);
         self.package_result(result);
     }
     fn package_result(&self, result: Result<Addons, String>) {
@@ -2198,6 +2264,19 @@ fn run() -> Result<(), nwg::NwgError> {
                                 chrome::draw(item, face);
                                 return Some(1);
                             }
+                        }
+                        if let Some(i) = a
+                            .panel
+                            .switches
+                            .iter()
+                            .position(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
+                        {
+                            if let Ok(rows) = a.extension_rows.try_borrow() {
+                                if let Some(row) = rows.get(a.panel.first.get() + i) {
+                                    chrome::draw_switch(item, row.enabled);
+                                }
+                            }
+                            return Some(1);
                         }
                         if a.panel
                             .actions
@@ -2471,6 +2550,10 @@ fn run() -> Result<(), nwg::NwgError> {
                                 a.navigate(url, None, false)
                             }
                         }
+                        return;
+                    }
+                    if let Some(i) = a.panel.switches.iter().position(|b| b.handle == handle) {
+                        a.toggle_entry(i);
                         return;
                     }
                     if let Some(i) = a.panel.actions.iter().position(|b| b.handle == handle) {

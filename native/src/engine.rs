@@ -167,13 +167,30 @@ impl Opening {
                         })?;
                         let mut enabled = BOOL::default();
                         ext.IsEnabled(&mut enabled)?;
-                        if !enabled.as_bool() || text(|p| ext.Name(p)) != "uBlock Origin" {
+                        if text(|p| ext.Name(p)) != "uBlock Origin" {
                             return Err(windows::core::Error::new(
                                 windows::Win32::Foundation::E_FAIL,
                                 "uBlock Origin could not be enabled",
                             ));
                         }
-                        request.finish(tab, Some(text(|p| ext.Id(p))))
+                        let id = Some(text(|p| ext.Id(p)));
+                        let want = crate::webpackages::bundled_enabled();
+                        if enabled.as_bool() != want {
+                            let open = request.clone();
+                            ext.Enable(
+                                want,
+                                &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                    move |hr| {
+                                        if let Err(e) = hr.and_then(|_| open.finish(tab, id)) {
+                                            open.fail(e)
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                            )
+                        } else {
+                            request.finish(tab, id)
+                        }
                     })();
                     if let Err(e) = result {
                         request.fail(e)
@@ -290,16 +307,21 @@ impl Tab {
             })),
             &mut token,
         )?;
-        let script = HSTRING::from(include_str!("amo-install.js").replace(
-            "__COVE_FULL_UBO__",
-            if self.full_ubo { "true" } else { "false" },
-        ));
+        let bundled = self.full_ubo;
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
                 if let Some(v) = v {
                     if https(&text(|p| v.Source(p))).is_some_and(|u| {
                         u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
                     }) {
+                        let script = HSTRING::from(include_str!("amo-install.js").replace(
+                            "__COVE_FULL_UBO__",
+                            if bundled && crate::webpackages::bundled_enabled() {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                        ));
                         v.ExecuteScript(&script, None)?;
                     }
                 }
@@ -532,6 +554,14 @@ impl Tab {
                     .and_then(|c| c.Profile())
                     .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
             )?;
+            let bundled = id == "web:ubo";
+            let id = if bundled {
+                self.extension_id
+                    .clone()
+                    .ok_or("Bundled extension unavailable.")?
+            } else {
+                id
+            };
             result(profile.GetBrowserExtensions(
                 &ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
                     let start = (|| {
@@ -546,7 +576,15 @@ impl Tab {
                                 let key = id.clone();
                                 let done = move |hr: windows::core::Result<()>| {
                                     let status = result(hr)
-                                        .and_then(|_| crate::webpackages::changed(&key, enabled))
+                                        .and_then(|_| {
+                                            if bundled {
+                                                crate::webpackages::set_bundled(enabled.ok_or(
+                                                    "Cannot remove the bundled extension.",
+                                                )?)
+                                            } else {
+                                                crate::webpackages::changed(&key, enabled)
+                                            }
+                                        })
                                         .map(|_| "Extension updated.".into());
                                     complete.post(Event::ExtensionResult(status));
                                     Ok(())

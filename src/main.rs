@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod gecko_switch;
 use std::{
     env,
     ffi::OsString,
@@ -242,6 +243,9 @@ fn run() -> io::Result<()> {
     }
 
     let profile = prepare(root)?;
+    if let Err(e) = gecko_switch::apply_pending(&profile) {
+        eprintln!("Could not apply pending extension switches: {e}");
+    }
     // Gecko routes commands on Windows to the explicit profile and owns its lock.
     Command::new(runtime)
         .arg("-profile")

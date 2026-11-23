@@ -23,6 +23,23 @@ fn store() -> Result<PathBuf, String> {
         .map(|p| p.with_file_name("full-extensions").join("mozilla"))
         .map_err(|e| e.to_string())
 }
+pub fn bundled_enabled() -> bool {
+    store()
+        .ok()
+        .is_none_or(|dir| !dir.with_file_name("ublock.disabled").is_file())
+}
+pub fn set_bundled(on: bool) -> Result<(), String> {
+    let marker = store()?.with_file_name("ublock.disabled");
+    if on {
+        match fs::remove_file(marker) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        fs::write(marker, b"disabled\n").map_err(|e| e.to_string())
+    }
+}
 fn id_ok(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c))
 }

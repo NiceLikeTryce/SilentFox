@@ -15,6 +15,7 @@ pub struct Panel {
     pub previous: nwg::Button,
     pub next: nwg::Button,
     pub actions: Vec<nwg::Button>,
+    pub switches: Vec<nwg::Button>,
     pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
     amount: Cell<usize>,
@@ -36,8 +37,10 @@ impl Panel {
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
         let mut actions = Vec::new();
+        let mut switches = Vec::new();
         for _ in 0..6 {
             actions.push(chrome::button(w, "Manage extension")?);
+            switches.push(chrome::button(w, "Toggle extension")?);
         }
         Ok(Self {
             search,
@@ -49,6 +52,7 @@ impl Panel {
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             actions,
+            switches,
             first: Cell::new(0),
             status: Default::default(),
             amount: Cell::new(1),
@@ -113,8 +117,19 @@ impl Panel {
         for (i, b) in self.actions.iter().enumerate() {
             let e = entries.get(first + i);
             let visible = open && i < per && e.is_some();
+            let switch = &self.switches[i];
+            switch.set_visible(visible);
             b.set_visible(visible);
             if visible {
+                let row = e.unwrap();
+                switch.set_position(right - 111, HEADER + 194 + i as i32 * ROW);
+                switch.set_size(54, 32);
+                switch.set_text(&format!(
+                    "Turn {} {} ({})",
+                    if row.enabled { "off" } else { "on" },
+                    row.name,
+                    row.status
+                ));
                 b.set_position(right - 51, HEADER + 195 + i as i32 * ROW);
                 b.set_size(35, 30);
                 b.set_text(&format!("Manage {}", e.unwrap().name));
@@ -259,7 +274,7 @@ impl Panel {
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 140,
+                right - 187,
                 y + 31,
                 16,
                 600,
@@ -274,9 +289,9 @@ impl Panel {
             };
             text(
                 state,
-                right - 135,
+                right - 182,
                 y + 3,
-                right - 55,
+                right - 115,
                 y + 31,
                 13,
                 500,
