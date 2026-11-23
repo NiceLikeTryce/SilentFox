@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
+use url::Url;
 use zip::ZipArchive;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -88,6 +89,83 @@ pub fn entries() -> Vec<Entry> {
         }
     }
     rows
+}
+pub struct OptionsPage {
+    runtime_id: Option<String>, // Bundled uBlock gets its ID when the web controller starts.
+    resource: String,
+}
+impl OptionsPage {
+    pub fn url(&self, bundled: Option<&str>) -> Option<Url> {
+        let id = self
+            .runtime_id
+            .as_deref()
+            .or(bundled)
+            .filter(|s| id_ok(s))?;
+        let base = Url::parse(&format!("chrome-extension://{id}/")).ok()?;
+        let url = base.join(&self.resource).ok()?;
+        (url.scheme() == base.scheme()
+            && url.host_str() == Some(id)
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(url)
+    }
+}
+pub fn options_page(row: &Entry) -> Option<OptionsPage> {
+    if !row.enabled {
+        return None;
+    }
+    let store = store().ok()?;
+    let (dir, runtime_id) = if row.key == "web:ubo" {
+        (store.with_file_name("uBlock0.chromium"), None)
+    } else {
+        let id = row.key.strip_prefix("engine:").filter(|s| id_ok(s))?;
+        let r: Installed =
+            serde_json::from_reader(File::open(store.join(format!("{id}.json"))).ok()?).ok()?;
+        if r.id != id
+            || !r.enabled
+            || !r.folder.starts_with("addon-")
+            || !r
+                .folder
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        (store.join(r.folder), Some(id.to_owned()))
+    };
+    let manifest: Value =
+        serde_json::from_reader(File::open(dir.join("manifest.json")).ok()?).ok()?;
+    let base = Url::from_directory_path(&dir).ok()?;
+    let root = dir.canonicalize().ok()?;
+    for key in [
+        "/options_ui/page",
+        "/options_page",
+        "/action/default_popup",
+        "/browser_action/default_popup",
+        "/page_action/default_popup",
+    ] {
+        let Some(res) = manifest.pointer(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let res = res.strip_prefix('/').unwrap_or(res);
+        if res.is_empty() || res.starts_with('/') || res.contains([':', '\\']) {
+            continue;
+        }
+        if base
+            .join(res)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p.starts_with(&root) && p.is_file())
+        {
+            return Some(OptionsPage {
+                runtime_id,
+                resource: res.into(),
+            });
+        }
+    }
+    None
 }
 pub const UBO: &str = "uBlock0@raymondhill.net";
 pub fn active_ubo() -> Option<String> {

@@ -50,6 +50,7 @@ pub struct Tab {
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
     presentable: std::cell::Cell<bool>,
+    options_url: Rc<RefCell<Option<String>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     pub full_ubo: bool,
     pub extension_id: Option<String>,
@@ -120,6 +121,7 @@ impl Opening {
                         core,
                         controller,
                         presentable: std::cell::Cell::new(false),
+                        options_url: Default::default(),
                         permission_blocks: Default::default(),
                         full_ubo: false,
                         extension_id: None,
@@ -485,6 +487,7 @@ impl Tab {
         let filters = addons.clone();
         let native_filtering = !self.full_ubo;
         let dashboard = self.dashboard();
+        let options_url = self.options_url.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let action_events = events.clone();
@@ -513,6 +516,10 @@ impl Tab {
                             return Ok(());
                         }
                         if s != "about:blank"
+                            && !options_url
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|u| s.split('#').next() == Some(u.as_str()))
                             && dashboard
                                 .as_ref()
                                 .is_none_or(|u| s.split('#').next() != Some(u.as_str()))
@@ -616,6 +623,15 @@ impl Tab {
     }
     pub fn runtime_version(&self) -> String {
         unsafe { text(|p| self.env.BrowserVersionString(p)) }
+    }
+    pub fn open_options(&self, page: &crate::webpackages::OptionsPage) -> Result<(), String> {
+        let url = page
+            .url(self.extension_id.as_deref())
+            .ok_or("Extension settings unavailable.")?;
+        let mut allowed = url.clone();
+        allowed.set_fragment(None);
+        self.options_url.replace(Some(allowed.into()));
+        self.navigate(&url)
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })

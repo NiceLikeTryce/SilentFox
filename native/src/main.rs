@@ -57,6 +57,7 @@ impl Drop for PopupTarget {
 }
 enum Destination {
     Address(Url),
+    ExtensionOptions(webpackages::OptionsPage),
     Popup(PopupTarget),
 }
 struct InstallPreview {
@@ -123,6 +124,9 @@ struct Browser {
     installing: Cell<bool>,
     preview_tx: mpsc::Sender<InstallReply>,
     preview_rx: mpsc::Receiver<InstallReply>,
+    listing_tx: mpsc::Sender<Result<Url, String>>,
+    listing_rx: mpsc::Receiver<Result<Url, String>>,
+    finding_listing: Cell<bool>,
     switch_job: RefCell<Option<(String, Option<bool>)>>,
     switch_web: RefCell<Option<Rc<engine::Tab>>>,
     extension_rows: RefCell<Vec<packages::Entry>>,
@@ -178,6 +182,7 @@ impl Browser {
         let (send, receive) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
         let (preview_tx, preview_rx) = mpsc::channel();
+        let (listing_tx, listing_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
         let forward = button("Forward")?;
@@ -237,6 +242,9 @@ impl Browser {
             switch_job: Default::default(),
             preview_tx,
             preview_rx,
+            listing_tx,
+            listing_rx,
+            finding_listing: Cell::new(false),
             switch_web: Default::default(),
             extension_rows: Default::default(),
             window,
@@ -455,7 +463,6 @@ impl Browser {
         for (i, button) in self.panel.switches.iter().enumerate() {
             let rows = self.extension_rows.borrow();
             if let Some(row) = rows.get(self.panel.first.get() + i) {
-                self.panel.remove[i].set_enabled(!self.installing.get() && !private_window());
                 button.set_enabled(
                     !self.installing.get()
                         && !row.status.ends_with(" queued")
@@ -654,6 +661,7 @@ impl Browser {
                 web.visible(active);
                 match target {
                     Destination::Address(u) => web.navigate(&u),
+                    Destination::ExtensionOptions(page) => web.open_options(&page),
                     Destination::Popup(p) => unsafe {
                         web.present(active);
                         p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
@@ -928,6 +936,15 @@ impl Browser {
         }
     }
     fn arrived(&self) {
+        if let Ok(result) = self.listing_rx.try_recv() {
+            self.finding_listing.set(false);
+            if self.is_manager() {
+                match result {
+                    Ok(url) => self.open_catalog(url),
+                    Err(e) => self.extension_status(&e),
+                }
+            }
+        }
         if let Ok(result) = self.prime_rx.try_recv() {
             match result {
                 Ok(()) => {
@@ -1875,13 +1892,68 @@ impl Browser {
             self.package_result(result);
         }
     }
-    fn remove_extension(&self, index: usize) {
-        let entry = self
+    fn extension_menu(&self, index: usize) {
+        let row = self
             .extension_rows
             .borrow()
             .get(self.panel.first.get() + index)
             .cloned();
-        let Some(row) = entry else { return };
+        let Some(row) = row else { return };
+        let settings = if private_window() {
+            None
+        } else {
+            webpackages::options_page(&row)
+        };
+        let items = [
+            (1, "Settings".into(), settings.is_some()),
+            (
+                2,
+                "View on Firefox Add-ons".into(),
+                !self.finding_listing.get(),
+            ),
+            (0, String::new(), false),
+            (
+                3,
+                "Remove…".into(),
+                !private_window() && !self.installing.get(),
+            ),
+        ];
+        let choice = unsafe {
+            chrome::menu(
+                self.panel.more[index].handle.hwnd().unwrap() as _,
+                self.window.handle.hwnd().unwrap() as _,
+                &items,
+            )
+        };
+        match choice {
+            1 => {
+                if let Some(page) = settings {
+                    self.new_tab(Screen::Web);
+                    self.queue_web(Destination::ExtensionOptions(page));
+                }
+            }
+            2 => {
+                self.finding_listing.set(true);
+                let id = if row.key == "web:ubo" {
+                    webpackages::UBO.to_owned()
+                } else {
+                    row.id
+                };
+                let tx = self.listing_tx.clone();
+                let n = self.notice.sender();
+                let addons = self.addons.borrow().clone();
+                std::thread::spawn(move || {
+                    let result = cove_native::catalog::listing_for_id(&id, &addons);
+                    if tx.send(result).is_ok() {
+                        n.notice()
+                    }
+                });
+            }
+            3 => self.remove_extension(&row),
+            _ => {}
+        }
+    }
+    fn remove_extension(&self, row: &packages::Entry) {
         if private_window() || self.installing.get() {
             return;
         }
@@ -2078,11 +2150,11 @@ fn run() -> Result<(), nwg::NwgError> {
                             return Some(1);
                         }
                         if a.panel
-                            .remove
+                            .more
                             .iter()
                             .any(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
                         {
-                            chrome::draw(item, chrome::Face::Action("Remove"));
+                            chrome::draw(item, chrome::Face::Glyph("⋯"));
                             return Some(1);
                         }
                         for b in a.surface.tiles.iter().chain([&a.surface.add]) {
@@ -2411,8 +2483,8 @@ fn run() -> Result<(), nwg::NwgError> {
                         }
                         return;
                     }
-                    if let Some(i) = a.panel.remove.iter().position(|b| b.handle == handle) {
-                        a.remove_extension(i);
+                    if let Some(i) = a.panel.more.iter().position(|b| b.handle == handle) {
+                        a.extension_menu(i);
                         return;
                     }
                     if let Some(i) = a.panel.switches.iter().position(|b| b.handle == handle) {

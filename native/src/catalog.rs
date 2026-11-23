@@ -134,6 +134,29 @@ fn json(agent: &ureq::Agent, url: Url, addons: &Addons) -> Result<Value, String>
         .map_err(|e| e.to_string())?;
     serde_json::from_slice(&bytes).map_err(|_| "Invalid response from Mozilla Add-ons.".into())
 }
+pub fn listing_for_id(id: &str, addons: &Addons) -> Result<Url, String> {
+    let mut api = Url::parse(&format!("{SITE}/api/v5/addons/addon/")).unwrap();
+    api.path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .push(id)
+        .push("");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
+        .into();
+    let v = json(&agent, api, addons)?;
+    if v["guid"] != id {
+        return Err("No matching Firefox Add-ons listing was found.".into());
+    }
+    v["slug"]
+        .as_str()
+        .filter(|s| slug(s))
+        .map(listing)
+        .ok_or_else(|| "No Firefox Add-ons listing is available.".into())
+}
 fn row(page: &mut Page, text: impl Into<String>, style: Style) {
     page.blocks.push(Block {
         text: text.into(),

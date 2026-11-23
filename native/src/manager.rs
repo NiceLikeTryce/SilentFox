@@ -16,7 +16,7 @@ pub struct Panel {
     pub next: nwg::Button,
 
     pub switches: Vec<nwg::Button>,
-    pub remove: Vec<nwg::Button>,
+    pub more: Vec<nwg::Button>,
     pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
     amount: Cell<usize>,
@@ -38,10 +38,10 @@ impl Panel {
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
         let mut switches = Vec::new();
-        let mut remove = Vec::new();
+        let mut more = Vec::new();
         for _ in 0..6 {
             switches.push(chrome::button(w, "Toggle extension")?);
-            remove.push(chrome::button(w, "Remove")?);
+            more.push(chrome::button(w, "More options")?);
         }
         Ok(Self {
             search,
@@ -52,7 +52,7 @@ impl Panel {
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             switches,
-            remove,
+            more,
             first: Cell::new(0),
             status: Default::default(),
             amount: Cell::new(1),
@@ -109,14 +109,14 @@ impl Panel {
             let e = entries.get(first + i);
             let visible = open && i < per && e.is_some();
             switch.set_visible(visible);
-            let remove = &self.remove[i];
-            remove.set_visible(visible);
+            let more = &self.more[i];
+            more.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                remove.set_position(right - 87, HEADER + 194 + i as i32 * ROW);
-                remove.set_size(78, 32);
-                remove.set_text(&format!("Remove {} ({})", row.name, row.status));
-                switch.set_position(right - 148, HEADER + 194 + i as i32 * ROW);
+                more.set_position(right - 48, HEADER + 194 + i as i32 * ROW);
+                more.set_size(40, 32);
+                more.set_text(&format!("More options for {} ({})", row.name, row.status));
+                switch.set_position(right - 109, HEADER + 194 + i as i32 * ROW);
                 switch.set_size(54, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
@@ -265,7 +265,7 @@ impl Panel {
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 219,
+                right - 180,
                 y + 31,
                 16,
                 600,
@@ -282,9 +282,9 @@ impl Panel {
             };
             text(
                 state,
-                right - 217,
+                right - 178,
                 y + 3,
-                right - 151,
+                right - 112,
                 y + 31,
                 13,
                 500,
