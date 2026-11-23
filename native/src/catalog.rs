@@ -68,6 +68,16 @@ pub fn search_url(query: &str, page: u32) -> Url {
 pub fn home() -> Url {
     Url::parse(&format!("{SITE}/en-US/firefox/")).unwrap()
 }
+pub fn is_listing(url: &Url) -> bool {
+    if !trusted(url) {
+        return false;
+    }
+    let segments: Vec<_> = url.path().trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["firefox", "addon", s] | [_, "firefox", "addon", s] => slug(s),
+        _ => false,
+    }
+}
 fn listing(s: &str) -> Url {
     Url::parse(&format!("{SITE}/en-US/firefox/addon/{s}/")).unwrap()
 }

@@ -416,10 +416,7 @@ impl Browser {
         self.redraw();
     }
     fn navigate(&self, url: Url, target: Option<usize>, assets: bool) {
-        if assets
-            || target.is_some()
-            || (self.view.borrow().page.catalog && url.host_str() == Some("addons.mozilla.org"))
-        {
+        if assets || target.is_some() {
             self.native_navigate(url, target, assets);
             return;
         }
@@ -693,7 +690,7 @@ impl Browser {
         if self.is_manager() {
             self.add_tab();
         }
-        self.native_navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
+        self.navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
     }
     fn install_offer(&self, offer: Arc<cove_native::catalog::Offer>) {
         if self.installing.get() {
@@ -984,6 +981,13 @@ impl Browser {
         if self.current_web().is_some_and(|w| w.full_ubo) {
             items.push((5, "uBlock Origin settings".into(), ready));
         }
+        let listing = self
+            .current_web()
+            .and_then(|w| Url::parse(&w.state().0).ok())
+            .filter(cove_native::catalog::is_listing);
+        if listing.is_some() {
+            items.push((6, "Install this add-on in Cove…".into(), ready));
+        }
         if self.tabs.borrow().len() > 1 {
             items.push((0, String::new(), false));
             for (i, t) in self.tabs.borrow().iter().enumerate() {
@@ -1005,6 +1009,12 @@ impl Browser {
             1 => self.add_tab(),
             2 => self.close_active_tab(),
             3 => self.open_extensions(),
+            6 => {
+                if let Some(url) = listing {
+                    self.add_tab();
+                    self.native_navigate(url, None, false);
+                }
+            }
             5 => {
                 self.add_tab();
                 self.busy.set(true);
@@ -1439,7 +1449,7 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.panel.browse => {
                 if !a.busy.get() {
                     a.add_tab();
-                    a.native_navigate(cove_native::catalog::home(), None, false);
+                    a.navigate(cove_native::catalog::home(), None, false);
                 }
             }
             OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {
