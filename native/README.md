@@ -6,9 +6,9 @@ The start page, bookmarks and extension catalog use the native UI. The browser m
 
 ## Add-ons
 
-Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons`. Search or browse to open Mozilla’s catalog in a Cove tab. **Add to Cove** checks the download against Mozilla’s published SHA-256 and size, shows a Cove permission dialog, and installs compatible extensions into the WebView2 profile used by normal Cove web tabs. Firefox-only packages are reported as unsupported. **Firefox Add-ons Manager** is a separate action for managing the bundled Firefox Edition’s own profile.
+Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons`. Search or browse Mozilla’s catalog and click **Add to Cove**. Cove prefers a publisher’s verified Chromium ZIP for the current version. For GitHub project homepages, it matches Mozilla’s XPI checksum to the Firefox artifact in the same stable release, then selects its corresponding Chromium, Chrome, or Edge ZIP. The full uBlock Origin 1.77.0 Chromium build also has a pinned publisher checksum. If no suitable verified native archive is available, Cove checks the Mozilla package against WebView2’s supported manifest features. The permission dialog identifies the selected build. When neither works, Cove reports the incompatibility.
 
-Cove shows switches for user-installed extensions in its Firefox Edition profile and for existing native-reader and WebView2 extensions. Firefox Edition changes made with these switches are queued if its profile is in use, and apply on its next startup. WebView2 and reader switches take effect immediately. Extensions installed through Firefox Edition run in that separate profile. Existing WebView2 and reader copies remain separately scoped.
+Installs, switches and removals apply to the Cove Native profile. The manager also lists existing reader packages. It does not read the old Firefox Edition profile or launch Gecko.
 
 ## Lightweight reader
 

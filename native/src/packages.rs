@@ -97,7 +97,7 @@ fn manifest_metadata(f: File) -> Result<(String, String, String), String> {
             .collect(),
     ))
 }
-pub fn edition_entries(root: &Path) -> Vec<Entry> {
+pub fn bundled_entries(root: &Path) -> Vec<Entry> {
     let mut rows = Vec::new();
     if let Some(v) = fs::read(root.join("full-extensions/uBlock0.chromium/manifest.json"))
         .ok()
@@ -112,39 +112,6 @@ pub fn edition_entries(root: &Path) -> Vec<Entry> {
             status: "Cove web tabs".into(),
             enabled: !crate::private_window() && crate::webpackages::bundled_enabled(),
         });
-    }
-    let queue = crate::gecko_switch::pending(&root.join("profile")).unwrap_or_default();
-    if let Some(v) = fs::read(root.join("profile/extensions.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    {
-        for a in v["addons"].as_array().into_iter().flatten().filter(|a| {
-            a["type"] == "extension" && a["location"] == "app-profile" && a["hidden"] != true
-        }) {
-            let Some(id) = a["id"].as_str() else { continue };
-            rows.push(Entry {
-                key: format!("gecko:{id}"),
-                id: id.into(),
-                name: a
-                    .pointer("/defaultLocale/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .into(),
-                version: a["version"].as_str().unwrap_or("").into(),
-                status: if let Some(on) = queue.get(id) {
-                    format!(
-                        "Cove Firefox Edition · {} at next start",
-                        if *on { "Enable" } else { "Disable" }
-                    )
-                } else {
-                    "Cove Firefox Edition".into()
-                },
-                enabled: queue
-                    .get(id)
-                    .copied()
-                    .unwrap_or_else(|| a["active"].as_bool().unwrap_or(false)),
-            });
-        }
     }
     rows
 }
@@ -258,7 +225,6 @@ impl Packages {
     pub fn set_enabled(&mut self, key: &str, enabled: bool) -> Result<Addons, String> {
         self.edit_entry(key, false, Some(enabled))
     }
-    #[cfg(test)]
     pub fn change(&mut self, key: &str, remove: bool) -> Result<Addons, String> {
         self.edit_entry(key, remove, None)
     }

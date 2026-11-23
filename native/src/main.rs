@@ -8,12 +8,10 @@ use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
 mod engine;
-mod gecko_packages;
-#[path = "../../src/gecko_switch.rs"]
-mod gecko_switch;
 mod icons;
 mod manager;
 mod packages;
+mod variant;
 mod view;
 mod webpackages;
 use cove_native::{
@@ -63,9 +61,7 @@ enum Destination {
 }
 struct InstallPreview {
     offer: Arc<cove_native::catalog::Offer>,
-    package: tempfile::NamedTempFile,
-    manifest: serde_json::Value,
-    permissions: Vec<String>,
+    selection: variant::Selection,
 }
 type InstallReply = (u64, Url, Result<InstallPreview, String>);
 struct Tab {
@@ -118,7 +114,7 @@ struct Browser {
     installing: Cell<bool>,
     preview_tx: mpsc::Sender<InstallReply>,
     preview_rx: mpsc::Receiver<InstallReply>,
-    switch_job: RefCell<Option<(String, bool)>>,
+    switch_job: RefCell<Option<(String, Option<bool>)>>,
     switch_web: RefCell<Option<Rc<engine::Tab>>>,
     extension_rows: RefCell<Vec<packages::Entry>>,
     addons: Rc<RefCell<Addons>>,
@@ -439,10 +435,10 @@ impl Browser {
             &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
-        self.panel.find.set_enabled(!self.installing.get());
         for (i, button) in self.panel.switches.iter().enumerate() {
             let rows = self.extension_rows.borrow();
             if let Some(row) = rows.get(self.panel.first.get() + i) {
+                self.panel.remove[i].set_enabled(!self.installing.get() && !private_window());
                 button.set_enabled(
                     !self.installing.get()
                         && !row.status.ends_with(" queued")
@@ -650,7 +646,7 @@ impl Browser {
                 if let Some((id, on)) = job {
                     let outcome = result.and_then(|w| {
                         self.switch_web.replace(Some(w.clone()));
-                        w.set_extension_enabled(id, on, self.web_events.clone())
+                        w.change_package(id, on, self.web_events.clone())
                     });
                     if let Err(e) = outcome {
                         self.switch_web.borrow_mut().take();
@@ -794,6 +790,10 @@ impl Browser {
         if self.installing.replace(true) {
             return;
         }
+        let runtime = self
+            .current_web()
+            .map(|web| web.runtime_version())
+            .unwrap_or_default();
         let tx = self.preview_tx.clone();
         let notice = self.notice.sender();
         let addons = self.addons.borrow().clone();
@@ -809,20 +809,18 @@ impl Browser {
                         offer.name
                     ));
                 }
-                let package = cove_native::catalog::download(&offer, &addons)?;
-                let manifest = webpackages::web_manifest(package.path()).ok_or_else(|| {
-                    format!(
-                        "{} requires extension features that Cove web tabs do not support.",
-                        offer.name
-                    )
-                })?;
-                let permissions = webpackages::access(package.path(), &offer.permissions);
-                Ok(InstallPreview {
-                    offer,
-                    package,
-                    manifest,
-                    permissions,
-                })
+                if offer.guid == "uBlock0@raymondhill.net"
+                    && std::env::current_exe().is_ok_and(|p| {
+                        p.with_file_name("full-extensions")
+                            .join("uBlock0.chromium/manifest.json")
+                            .is_file()
+                    })
+                    && !webpackages::bundled_removed()
+                {
+                    return Err("uBlock Origin is already installed in Cove web tabs.".into());
+                }
+                let selection = variant::select(&offer, &addons, &runtime)?;
+                Ok(InstallPreview { offer, selection })
             })();
             if tx.send((id, listing, result)).is_ok() {
                 notice.notice()
@@ -849,7 +847,8 @@ impl Browser {
         match dialogs::install(
             &self.window,
             &preview.offer.name,
-            &preview.permissions,
+            preview.selection.build,
+            &preview.selection.permissions,
             appearance,
         ) {
             Ok(false) => {}
@@ -864,8 +863,8 @@ impl Browser {
                     enabled: false,
                     folder: String::new(),
                 };
-                let result = webpackages::prepare(preview.package.path(), &preview.manifest)
-                    .and_then(|dir| web.install_package(dir, record, self.web_events.clone()));
+                let result =
+                    web.install_package(preview.selection.folder, record, self.web_events.clone());
                 if let Err(e) = result {
                     self.installing.set(false);
                     self.extension_status(&e)
@@ -972,18 +971,6 @@ impl Browser {
         }
         self.add_tab();
         self.navigate(url, None, false);
-    }
-    fn firefox_addons(&self) {
-        let Some(launcher) = self.firefox_edition() else {
-            nwg::modal_info_message(&self.window, "Firefox Add-ons Manager", "Cove Firefox Edition is missing. Check that its launcher and runtime are beside Cove Native.");
-            return;
-        };
-        let mut command = std::process::Command::new(&launcher);
-        command.current_dir(launcher.parent().unwrap());
-        command.arg("--addons");
-        if let Err(err) = command.spawn() {
-            nwg::modal_info_message(&self.window, "Firefox Add-ons Manager", &err.to_string());
-        }
     }
     fn extension_status(&self, msg: &str) {
         self.panel.status.replace(msg.to_owned());
@@ -1584,17 +1571,6 @@ impl Browser {
         }
         self.resize();
     }
-    fn firefox_edition(&self) -> Option<std::path::PathBuf> {
-        let launcher = std::env::current_exe()
-            .ok()?
-            .with_file_name("Cove Browser.exe");
-        (launcher.is_file()
-            && launcher
-                .with_file_name("runtime")
-                .join("firefox.exe")
-                .is_file())
-        .then_some(launcher)
-    }
     fn open_menu(&self) {
         let ready = !self.busy.get();
         let mut items = vec![
@@ -1621,7 +1597,9 @@ impl Browser {
             (3, "Manage extensions".into(), ready),
             (4, "Open address in lightweight reader".into(), ready),
         ];
-        if webpackages::bundled_enabled() && self.current_web().is_some_and(|w| w.full_ubo) {
+        if (webpackages::bundled_enabled() || webpackages::active_ubo().is_some())
+            && self.current_web().is_some_and(|w| w.full_ubo)
+        {
             items.push((5, "uBlock Origin settings".into(), ready));
         }
         items.extend([
@@ -1729,14 +1707,6 @@ impl Browser {
         self.tabs.borrow()[self.active.get()].manager
     }
     fn refresh_extensions(&self) -> Result<(), String> {
-        if let Ok(p) = std::env::current_exe() {
-            if let Err(e) = gecko_packages::reconcile(p.parent().unwrap()) {
-                self.panel.status.replace(e.to_string());
-            }
-            if let Err(e) = gecko_switch::apply_pending(&p.with_file_name("profile")) {
-                self.panel.status.replace(e.to_string());
-            }
-        }
         let engine = self.packages.borrow_mut().refresh()?;
         self.addons.replace(engine);
         self.refresh_rows();
@@ -1751,8 +1721,7 @@ impl Browser {
         }
         if let Ok(path) = std::env::current_exe() {
             if let Some(root) = path.parent() {
-                rows.extend(packages::edition_entries(root));
-                gecko_packages::show_pending(root, &mut rows);
+                rows.extend(packages::bundled_entries(root));
                 rows.extend(webpackages::entries());
             }
         }
@@ -1781,14 +1750,14 @@ impl Browser {
         self.redraw();
         self.panel.search.set_focus();
     }
-    fn web_switch(&self, id: String, on: bool) {
+    fn web_switch(&self, id: String, on: Option<bool>) {
         if private_window() || self.installing.replace(true) {
             return;
         }
         self.resize();
         let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
         let result = if let Some(web) = web {
-            web.set_extension_enabled(id, on, self.web_events.clone())
+            web.change_package(id, on, self.web_events.clone())
         } else {
             std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
                 self.switch_job.replace(Some((id, on)));
@@ -1814,23 +1783,44 @@ impl Browser {
             .get(self.panel.first.get() + index)
             .cloned();
         let Some(row) = row else { return };
-        if row.key.starts_with("gecko:") {
-            let result = std::env::current_exe().and_then(|p| {
-                gecko_switch::request(&p.with_file_name("profile"), &row.id, !row.enabled)
-            });
-            self.panel
-                .status
-                .replace(result.err().map(|e| e.to_string()).unwrap_or_default());
-            self.refresh_rows();
-            self.resize();
-            self.redraw();
-        } else if row.key == "web:ubo" || row.key.starts_with("engine:") {
-            self.web_switch(row.key.trim_start_matches("engine:").into(), !row.enabled);
+        if row.key == "web:ubo" || row.key.starts_with("engine:") {
+            self.web_switch(
+                row.key.trim_start_matches("engine:").into(),
+                Some(!row.enabled),
+            );
         } else {
             let result = self
                 .packages
                 .borrow_mut()
                 .set_enabled(&row.key, !row.enabled);
+            self.package_result(result);
+        }
+    }
+    fn remove_extension(&self, index: usize) {
+        let entry = self
+            .extension_rows
+            .borrow()
+            .get(self.panel.first.get() + index)
+            .cloned();
+        let Some(row) = entry else { return };
+        if private_window() || self.installing.get() {
+            return;
+        }
+        let yes = unsafe {
+            MessageBoxW(
+                self.window.handle.hwnd().unwrap() as _,
+                chrome::wide(&format!("Remove {} from {}?", row.name, row.status)).as_ptr(),
+                chrome::wide("Remove add-on").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        } == IDYES;
+        if !yes {
+            return;
+        }
+        if row.key == "web:ubo" || row.key.starts_with("engine:") {
+            self.web_switch(row.key.trim_start_matches("engine:").into(), None)
+        } else {
+            let result = self.packages.borrow_mut().change(&row.key, true);
             self.package_result(result);
         }
     }
@@ -2008,6 +1998,14 @@ fn run() -> Result<(), nwg::NwgError> {
                         if chrome::draw_menu(item) {
                             return Some(1);
                         }
+                        if a.panel
+                            .remove
+                            .iter()
+                            .any(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
+                        {
+                            chrome::draw(item, chrome::Face::Action("Remove"));
+                            return Some(1);
+                        }
                         for b in a.surface.tiles.iter().chain([&a.surface.add]) {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 chrome::draw(item, chrome::Face::Tile(&b.text()));
@@ -2042,10 +2040,6 @@ fn run() -> Result<(), nwg::NwgError> {
                         let add_label = a.panel.add.text();
                         for (b, face) in [
                             (&a.panel.add, chrome::Face::Action(&add_label)),
-                            (
-                                &a.panel.find,
-                                chrome::Face::Category("Firefox Add-ons Manager", false),
-                            ),
                             (&a.panel.submit, chrome::Face::Action("Search")),
                             (
                                 &a.panel.installed,
@@ -2270,7 +2264,6 @@ fn run() -> Result<(), nwg::NwgError> {
                 OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
-                OnButtonClick if handle == a.panel.find => a.firefox_addons(),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
                 OnButtonClick if handle == a.panel.add => {
                     let offer = a.view.borrow().page.offer.clone();
@@ -2337,6 +2330,10 @@ fn run() -> Result<(), nwg::NwgError> {
                                 a.navigate(url, None, false)
                             }
                         }
+                        return;
+                    }
+                    if let Some(i) = a.panel.remove.iter().position(|b| b.handle == handle) {
+                        a.remove_extension(i);
                         return;
                     }
                     if let Some(i) = a.panel.switches.iter().position(|b| b.handle == handle) {

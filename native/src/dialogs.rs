@@ -62,6 +62,7 @@ fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, n
 pub fn install(
     owner: &nwg::Window,
     name: &str,
+    build: &str,
     permissions: &[String],
     appearance: usize,
 ) -> Result<bool, nwg::NwgError> {
@@ -93,7 +94,7 @@ pub fn install(
         .parent(&w)
         .position((18, 15))
         .size((444, 45))
-        .text(&format!("Add {name} to Cove web tabs?"))
+        .text(&format!("Add {name} to Cove web tabs?\r\n{build}"))
         .build(&mut question)?;
     let mut details = nwg::TextBox::default();
     nwg::TextBox::builder()

@@ -89,7 +89,17 @@ pub fn entries() -> Vec<Entry> {
     }
     rows
 }
-pub fn changed(id: &str, enabled: bool) -> Result<(), String> {
+pub const UBO: &str = "uBlock0@raymondhill.net";
+pub fn active_ubo() -> Option<String> {
+    entries()
+        .into_iter()
+        .find(|e| e.id == UBO && e.enabled)
+        .and_then(|e| e.key.strip_prefix("engine:").map(str::to_owned))
+}
+pub fn remove_bundled() -> Result<(), String> {
+    fs::write(store()?.with_file_name("ublock.removed"), b"removed\n").map_err(|e| e.to_string())
+}
+pub fn changed(id: &str, enabled: Option<bool>) -> Result<(), String> {
     if !id_ok(id) {
         return Err("Invalid browser extension ID.".into());
     }
@@ -97,40 +107,58 @@ pub fn changed(id: &str, enabled: bool) -> Result<(), String> {
         File::open(store()?.join(format!("{id}.json"))).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    record.enabled = enabled;
-    remember(&record)
+    if let Some(on) = enabled {
+        record.enabled = on;
+        return remember(&record);
+    }
+    let root = fs::canonicalize(store()?).map_err(|e| e.to_string())?;
+    if !record.folder.starts_with("addon-")
+        || !record
+            .folder
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("Invalid extension folder.".into());
+    }
+    let dir = root.join(&record.folder);
+    if dir.exists() {
+        if fs::canonicalize(&dir).map_err(|e| e.to_string())? != dir {
+            return Err("Invalid extension folder.".into());
+        }
+        fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::remove_file(store()?.join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
-pub fn access(path: &Path, declared: &[String]) -> Vec<String> {
-    let mut access = declared
-        .iter()
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    if let Some(m) = File::open(path)
-        .ok()
-        .and_then(|f| ZipArchive::new(f).ok())
-        .and_then(|mut z| member(&mut z, "manifest.json", 512 * 1024))
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    {
-        for key in ["permissions", "host_permissions"] {
-            for p in m[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                access.insert(p.to_owned());
-            }
+pub fn permissions(manifest: &Value) -> Vec<String> {
+    let mut access = std::collections::BTreeSet::new();
+    for key in [
+        "permissions",
+        "host_permissions",
+        "optional_permissions",
+        "optional_host_permissions",
+    ] {
+        for p in manifest[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            access.insert(if key.starts_with("optional_") {
+                format!("Optional: {p}")
+            } else {
+                p.to_owned()
+            });
         }
-        for script in m["content_scripts"].as_array().into_iter().flatten() {
-            for p in script["matches"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                access.insert(p.to_owned());
-            }
+    }
+    for script in manifest["content_scripts"].as_array().into_iter().flatten() {
+        for p in script["matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            access.insert(p.to_owned());
         }
     }
     access.into_iter().collect()
@@ -265,7 +293,7 @@ fn safe_name(name: &str) -> bool {
                     && stem.chars().nth(3).is_some_and(|c| c.is_numeric()))
         })
 }
-pub fn prepare(path: &Path, manifest: &Value) -> Result<TempDir, String> {
+pub fn prepare(path: &Path, manifest: &Value, prefix: &str) -> Result<TempDir, String> {
     let dir = store()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = tempfile::Builder::new()
@@ -284,8 +312,13 @@ pub fn prepare(path: &Path, manifest: &Value) -> Result<TempDir, String> {
         if !safe_name(name) || file.is_symlink() {
             return Err("Unexpected package path.".into());
         }
-        if file.is_dir()
-            || name.eq_ignore_ascii_case("manifest.json")
+        if file.is_dir() {
+            continue;
+        }
+        let name = name
+            .strip_prefix(prefix)
+            .ok_or("Unexpected files outside the extension directory.")?;
+        if name.eq_ignore_ascii_case("manifest.json")
             || name.to_ascii_lowercase().starts_with("meta-inf/")
         {
             continue;

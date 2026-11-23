@@ -12,11 +12,11 @@ pub struct Panel {
     pub browse: nwg::Button,
     pub installed: nwg::Button,
 
-    pub find: nwg::Button,
     pub previous: nwg::Button,
     pub next: nwg::Button,
 
     pub switches: Vec<nwg::Button>,
+    pub remove: Vec<nwg::Button>,
     pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
     amount: Cell<usize>,
@@ -38,8 +38,10 @@ impl Panel {
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
         let mut switches = Vec::new();
+        let mut remove = Vec::new();
         for _ in 0..6 {
             switches.push(chrome::button(w, "Toggle extension")?);
+            remove.push(chrome::button(w, "Remove")?);
         }
         Ok(Self {
             search,
@@ -47,10 +49,10 @@ impl Panel {
             add: chrome::button(w, "Add to Cove")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
-            find: chrome::button(w, "Firefox Add-ons Manager")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             switches,
+            remove,
             first: Cell::new(0),
             status: Default::default(),
             amount: Cell::new(1),
@@ -94,12 +96,8 @@ impl Panel {
         }
         self.installed.set_visible(open);
         self.browse.set_visible(open);
-        self.find.set_visible(open);
         if open {
-            for (i, button) in [&self.installed, &self.find, &self.browse]
-                .iter()
-                .enumerate()
-            {
+            for (i, button) in [&self.installed, &self.browse].iter().enumerate() {
                 button.set_position(8, HEADER + 61 + i as i32 * 39);
                 button.set_size(if w >= 760 { 166 } else { 128 }, 34);
             }
@@ -111,9 +109,14 @@ impl Panel {
             let e = entries.get(first + i);
             let visible = open && i < per && e.is_some();
             switch.set_visible(visible);
+            let remove = &self.remove[i];
+            remove.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                switch.set_position(right - 64, HEADER + 194 + i as i32 * ROW);
+                remove.set_position(right - 87, HEADER + 194 + i as i32 * ROW);
+                remove.set_size(78, 32);
+                remove.set_text(&format!("Remove {} ({})", row.name, row.status));
+                switch.set_position(right - 148, HEADER + 194 + i as i32 * ROW);
                 switch.set_size(54, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
@@ -262,7 +265,7 @@ impl Panel {
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 141,
+                right - 219,
                 y + 31,
                 16,
                 600,
@@ -279,9 +282,9 @@ impl Panel {
             };
             text(
                 state,
-                right - 139,
+                right - 217,
                 y + 3,
-                right - 69,
+                right - 151,
                 y + 31,
                 13,
                 500,

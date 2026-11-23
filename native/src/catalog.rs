@@ -20,6 +20,7 @@ pub struct Offer {
     pub permissions: Vec<String>,
     pub guid: String,
     pub listing: Url,
+    pub publisher_repo: Option<String>,
     file: Url,
     hash: String,
     size: u64,
@@ -48,6 +49,36 @@ fn label(v: &Value, limit: usize) -> String {
             .unwrap_or(""),
         limit,
     )
+}
+impl Offer {
+    pub fn package_hash(&self) -> &str {
+        &self.hash
+    }
+}
+fn publisher_repo(v: &Value) -> Option<String> {
+    // Only the publisher's own homepage, never search results or third-party mirrors.
+    let homepage = label(&v["homepage"]["url"], 2048);
+    let url = Url::parse(&homepage).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let repo = url.path().trim_matches('/');
+    let (owner, project) = repo.split_once('/')?;
+    if ![owner, project].iter().all(|s| {
+        !s.is_empty()
+            && *s != "."
+            && *s != ".."
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    }) {
+        return None;
+    }
+    Some(repo.to_owned())
 }
 fn slug(s: &str) -> bool {
     !s.is_empty()
@@ -149,6 +180,7 @@ fn offer(v: &Value) -> Result<Offer, String> {
         .ok_or("Invalid listing address.")?;
     Ok(Offer {
         listing: listing(addon_slug),
+        publisher_repo: publisher_repo(v),
         name: label(&v["name"], 140),
         guid: v["guid"]
             .as_str()

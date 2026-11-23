@@ -149,7 +149,12 @@ impl Opening {
             || !self.package.exists()
             || crate::webpackages::bundled_removed()
         {
-            return self.finish(tab, None);
+            let managed = if crate::private_window() {
+                None
+            } else {
+                crate::webpackages::active_ubo()
+            };
+            return self.finish(tab, managed);
         }
         if let Some(Some(id)) = loaded {
             return self.finish(tab, Some(id));
@@ -492,6 +497,9 @@ impl Tab {
         )?;
         Ok(())
     }
+    pub fn runtime_version(&self) -> String {
+        unsafe { text(|p| self.env.BrowserVersionString(p)) }
+    }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
     }
@@ -536,10 +544,10 @@ impl Tab {
             ))
         }
     }
-    pub fn set_extension_enabled(
+    pub fn change_package(
         &self,
         id: String,
-        enabled: bool,
+        enabled: Option<bool>,
         events: Events,
     ) -> Result<(), String> {
         unsafe {
@@ -573,7 +581,11 @@ impl Tab {
                                     let status = result(hr)
                                         .and_then(|_| {
                                             if bundled {
-                                                crate::webpackages::set_bundled(enabled)
+                                                if let Some(on) = enabled {
+                                                    crate::webpackages::set_bundled(on)
+                                                } else {
+                                                    crate::webpackages::remove_bundled()
+                                                }
                                             } else {
                                                 crate::webpackages::changed(&key, enabled)
                                             }
@@ -582,10 +594,18 @@ impl Tab {
                                     complete.post(Event::ExtensionResult(status));
                                     Ok(())
                                 };
-                                return result(ext.Enable(
-                                    enabled,
-                                    &BrowserExtensionEnableCompletedHandler::create(Box::new(done)),
-                                ));
+                                return result(if let Some(on) = enabled {
+                                    ext.Enable(
+                                        on,
+                                        &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                            done,
+                                        )),
+                                    )
+                                } else {
+                                    ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(
+                                        Box::new(done),
+                                    ))
+                                });
                             }
                         }
                         Err("Extension not found in this profile.".into())
