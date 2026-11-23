@@ -1245,6 +1245,9 @@ impl Browser {
         }
         tiles
     }
+    fn shortcut_url(&self, index: usize) -> Option<Url> {
+        Url::parse(&self.tiles().get(index)?.url).ok()
+    }
     fn remember(&self, u: &Url) {
         if u.scheme() != "https" {
             return;
@@ -2585,11 +2588,8 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         return;
                     }
                     if let Some(i) = a.surface.tiles.iter().position(|b| b.handle == handle) {
-                        let tiles = a.tiles();
-                        if let Some(s) = tiles.get(i) {
-                            if let Ok(url) = Url::parse(&s.url) {
-                                a.navigate(url, None, false)
-                            }
+                        if let Some(url) = a.shortcut_url(i) {
+                            a.navigate(url, None, false)
                         }
                         return;
                     }
@@ -2794,11 +2794,36 @@ fn run() -> Result<(), nwg::NwgError> {
                     });
                 if msg.message == WM_MBUTTONDOWN {
                     middle_down = msg.hwnd;
-                } else if middle_down == msg.hwnd {
-                    middle_down = 0;
+                } else if std::mem::take(&mut middle_down) == msg.hwnd {
                     if let Some(i) = idx {
                         app.close_at(i);
                         continue;
+                    }
+                    if app.surface.screen.get() == Screen::Home {
+                        let shortcut = app
+                            .surface
+                            .tiles
+                            .iter()
+                            .position(|b| b.handle.hwnd() == Some(msg.hwnd as _) && b.visible())
+                            .and_then(|index| app.shortcut_url(index));
+                        if let Some(url) = shortcut {
+                            match create_window(Some(&app)) {
+                                Ok(window) => {
+                                    window.app.navigate(url, None, false);
+                                    window.app.window.set_visible(true);
+                                    window.app.window.set_focus();
+                                    windows.push(window);
+                                }
+                                Err(error) => {
+                                    nwg::modal_error_message(
+                                        &app.window,
+                                        "Open shortcut",
+                                        &error.to_string(),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
             }
