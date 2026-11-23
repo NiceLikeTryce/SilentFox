@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod bookmarks;
 mod chrome;
 mod view;
 use cove_native::{
@@ -48,6 +49,14 @@ struct Browser {
     menu: nwg::Button,
     new_tab: nwg::Button,
     close_tab: nwg::Button,
+    minimize: nwg::Button,
+    maximize: nwg::Button,
+    quit: nwg::Button,
+    home: nwg::Button,
+    star: nwg::Button,
+    extensions: nwg::Button,
+    bookmarks_menu: nwg::Button,
+    bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     tabs: RefCell<Vec<Tab>>,
     active: Cell<usize>,
     position: Cell<usize>,
@@ -78,6 +87,7 @@ impl Browser {
             .position((72, 10))
             .size((580, 30))
             .placeholder_text(Some("HTTPS address or search keyword"))
+            .background_color(Some([32, 34, 35]))
             .build(&mut address)?;
         let button = |label: &str| chrome::button(&window, label);
         let mut canvas = Default::default();
@@ -95,6 +105,13 @@ impl Browser {
         let menu = button("Browser menu")?;
         let new_tab = button("New tab")?;
         let close_tab = button("Close tab")?;
+        let minimize = button("Minimize")?;
+        let maximize = button("Maximize or restore")?;
+        let quit = button("Close window")?;
+        let home = button("Home")?;
+        let star = button("Toggle bookmark")?;
+        let extensions = button("Open extension package")?;
+        let bookmarks_menu = button("Bookmarks")?;
         let first = Tab {
             button: button("Start page")?,
             state: TabState::default(),
@@ -110,6 +127,14 @@ impl Browser {
             menu,
             new_tab,
             close_tab,
+            minimize,
+            maximize,
+            quit,
+            home,
+            star,
+            extensions,
+            bookmarks_menu,
+            bookmarks: Default::default(),
             tabs: RefCell::new(vec![first]),
             active: Cell::new(0),
             position: Cell::new(0),
@@ -126,7 +151,19 @@ impl Browser {
             media_tx,
             media_rx,
         };
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_owned))
+        {
+            match bookmarks::read(&dir) {
+                Ok(urls) => app.show_bookmarks(urls)?,
+                Err(e) => {
+                    nwg::modal_info_message(&app.window, "Bookmarks", &e.to_string());
+                }
+            }
+        }
         app.resize();
+        app.star.set_enabled(false);
         app.back.set_enabled(false);
         app.forward.set_enabled(false);
         app.reload.set_enabled(false);
@@ -155,8 +192,10 @@ impl Browser {
     fn resize(&self) {
         let (w, h) = self.window.size();
         let tabs = self.tabs.borrow();
-        let visible = tabs.len().min((w.saturating_sub(90) / 100).max(1) as usize);
-        let width = ((w.saturating_sub(86) / visible as u32).clamp(50, 208)) as i32;
+        let visible = tabs
+            .len()
+            .min((w.saturating_sub(196) / 100).max(1) as usize);
+        let width = ((w.saturating_sub(196) / visible as u32).clamp(46, 219)) as i32;
         let first = (self.active.get() + 1).saturating_sub(visible);
         let mut x = 8;
         for (i, t) in tabs.iter().enumerate() {
@@ -169,15 +208,22 @@ impl Browser {
                     31,
                 );
                 if i == self.active.get() {
-                    self.close_tab.set_position(x + width - 26, 5);
-                    self.close_tab.set_size(24, 29);
+                    self.close_tab.set_position(x + width - 27, 4);
+                    self.close_tab.set_size(27, 31);
                 }
                 x += width + 2;
             }
         }
         self.new_tab.set_position(x, 4);
         self.new_tab.set_size(30, 31);
-        let narrow = w < 430;
+        for (i, b) in [&self.minimize, &self.maximize, &self.quit]
+            .iter()
+            .enumerate()
+        {
+            b.set_position(w as i32 - 120 + i as i32 * 40, 0);
+            b.set_size(40, 37);
+        }
+        let narrow = w < 525;
         self.forward.set_visible(!narrow);
         self.back.set_position(7, 44);
         self.back.set_size(32, 32);
@@ -186,16 +232,42 @@ impl Browser {
         let left = if narrow { 42 } else { 77 };
         self.reload.set_position(left, 44);
         self.reload.set_size(32, 32);
-        let address_x = left + 39;
-        self.address.set_position(address_x, 44);
-        self.address
-            .set_size(w.saturating_sub(address_x as u32 + 85).max(12), 32);
-        self.go.set_position(w as i32 - 78, 44);
-        self.go.set_size(32, 32);
+        self.home.set_visible(!narrow);
+        let gutter = (w.saturating_sub(900) / 5).min(210) as i32;
+        self.home.set_position(left + 36 + gutter / 2, 43);
+        self.home.set_size(30, 30);
+        let address_x = if narrow {
+            left + 42
+        } else {
+            left + 77 + gutter / 2
+        };
+        self.address.set_position(address_x, 46);
+        self.address.set_size(
+            w.saturating_sub((address_x + gutter) as u32 + 140).max(12),
+            23,
+        );
+        self.go.set_position(w as i32 - 132 - gutter, 43);
+        self.go.set_size(28, 30);
+        self.star.set_position(w as i32 - 104 - gutter, 43);
+        self.star.set_size(28, 30);
+        self.extensions.set_position(w as i32 - 71, 43);
+        self.extensions.set_size(30, 30);
         self.menu.set_position(w as i32 - 41, 44);
         self.menu.set_size(33, 32);
-        self.canvas.set_position(0, 84);
-        self.canvas.set_size(w, h.saturating_sub(84));
+        self.bookmarks_menu.set_position(7, 80);
+        self.bookmarks_menu.set_size(104, 24);
+        let mut bx = 113;
+        for (url, b) in self.bookmarks.borrow().iter() {
+            let bw = ((url.host_str().unwrap_or("").len() as i32) * 7 + 20).clamp(64, 155);
+            b.set_visible(bx + bw <= w as i32);
+            if bx + bw <= w as i32 {
+                b.set_position(bx, 80);
+                b.set_size(bw as u32, 24);
+            }
+            bx += bw + 2;
+        }
+        self.canvas.set_position(0, 107);
+        self.canvas.set_size(w, h.saturating_sub(107));
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -336,6 +408,62 @@ impl Browser {
             .set_enabled(self.position.get() > 0 || self.media.borrow().is_some());
         self.forward.set_enabled(self.position.get() + 1 < len);
         self.reload.set_enabled(len > 0);
+        self.star.set_enabled(len > 0);
+        unsafe {
+            InvalidateRect(self.star.handle.hwnd().unwrap() as isize, ptr::null(), 0);
+        }
+    }
+    fn show_bookmarks(&self, urls: Vec<Url>) -> Result<(), nwg::NwgError> {
+        let mut buttons = Vec::new();
+        for url in urls {
+            let b = chrome::button(&self.window, url.as_str())?;
+            buttons.push((url, b));
+        }
+        self.bookmarks.replace(buttons);
+        Ok(())
+    }
+    fn toggle_bookmark(&self) {
+        let Some(url) = self.history.borrow().get(self.position.get()).cloned() else {
+            return;
+        };
+        let result =
+            std::env::current_exe().and_then(|exe| bookmarks::toggle(exe.parent().unwrap(), &url));
+        match result {
+            Ok(urls) => match self.show_bookmarks(urls) {
+                Ok(()) => self.resize(),
+                Err(e) => {
+                    nwg::modal_info_message(&self.window, "Bookmarks", &e.to_string());
+                }
+            },
+            Err(e) => {
+                nwg::modal_info_message(&self.window, "Bookmarks", &e.to_string());
+            }
+        }
+    }
+    fn open_bookmarks(&self) {
+        let mut items = vec![(
+            1,
+            "Add or remove current bookmark".into(),
+            !self.history.borrow().is_empty(),
+        )];
+        for (i, (u, _)) in self.bookmarks.borrow().iter().enumerate() {
+            items.push((i + 2, u.as_str().replace('&', "&&"), !self.busy.get()));
+        }
+        let id = unsafe {
+            chrome::menu(
+                self.bookmarks_menu.handle.hwnd().unwrap() as isize,
+                self.window.handle.hwnd().unwrap() as isize,
+                &items,
+            )
+        };
+        if id == 1 {
+            self.toggle_bookmark()
+        } else if id >= 2 {
+            let url = self.bookmarks.borrow().get(id - 2).map(|(u, _)| u.clone());
+            if let Some(u) = url {
+                self.navigate(u, None, false)
+            }
+        }
     }
     fn history_step(&self, offset: isize) {
         if self.busy.get() {
@@ -496,6 +624,43 @@ fn run() -> Result<(), nwg::NwgError> {
     let app = Rc::new(Browser::new()?);
     let a = app.clone();
     let field = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(chrome::FIELD) };
+    let edit_frame =
+        nwg::bind_raw_event_handler(&app.address.handle, 0x10003, move |raw, msg, _, _| {
+            if msg != WM_NCPAINT {
+                return None;
+            }
+            use windows_sys::Win32::Graphics::Gdi::*;
+            unsafe {
+                let hwnd = raw as isize;
+                let dc = GetWindowDC(hwnd);
+                if dc != 0 {
+                    let mut outer: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut outer);
+                    let mut client: RECT = zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    MapWindowPoints(hwnd, 0, &mut client as *mut RECT as _, 2);
+                    ExcludeClipRect(
+                        dc,
+                        client.left - outer.left,
+                        client.top - outer.top,
+                        client.right - outer.left,
+                        client.bottom - outer.top,
+                    );
+                    FillRect(
+                        dc,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: outer.right - outer.left,
+                            bottom: outer.bottom - outer.top,
+                        },
+                        field,
+                    );
+                    ReleaseDC(hwnd, dc);
+                }
+            }
+            Some(0)
+        })?;
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
@@ -506,6 +671,16 @@ fn run() -> Result<(), nwg::NwgError> {
                         GetClientRect(raw as isize, &mut rect);
                         chrome::fill(w as isize, &rect, chrome::BAR);
                         let mut bounds: RECT = zeroed();
+                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
+                        MapWindowPoints(0, raw as isize, &mut bounds as *mut RECT as _, 2);
+                        chrome::fill(
+                            w as isize,
+                            &RECT {
+                                bottom: bounds.bottom + 4,
+                                ..rect
+                            },
+                            0,
+                        );
                         GetWindowRect(a.address.handle.hwnd().unwrap() as isize, &mut bounds);
                         MapWindowPoints(0, raw as isize, &mut bounds as *mut RECT as _, 2);
                         let dc = w as isize;
@@ -514,18 +689,46 @@ fn run() -> Result<(), nwg::NwgError> {
                         SelectObject(dc, GetStockObject(NULL_PEN));
                         RoundRect(
                             dc,
-                            bounds.left - 4,
-                            bounds.top - 1,
-                            bounds.right + 4,
-                            bounds.bottom + 1,
-                            10,
-                            10,
+                            bounds.left - 8,
+                            bounds.top - 4,
+                            bounds.right + 74,
+                            bounds.bottom + 4,
+                            30,
+                            30,
                         );
                         RestoreDC(dc, saved);
                         Some(1)
                     }
+                    WM_NCHITTEST => {
+                        let normal = DefWindowProcW(raw as isize, msg, w, l);
+                        if normal != HTCLIENT as isize {
+                            return Some(normal);
+                        }
+                        let mut pt = windows_sys::Win32::Foundation::POINT {
+                            x: l as i16 as i32,
+                            y: (l >> 16) as i16 as i32,
+                        };
+                        let mut tab = zeroed();
+                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut tab);
+                        if pt.y < tab.bottom + 4 {
+                            ScreenToClient(raw as isize, &mut pt);
+                            if ChildWindowFromPointEx(raw as isize, pt, CWP_SKIPINVISIBLE)
+                                == raw as isize
+                            {
+                                return Some(HTCAPTION as isize);
+                            }
+                        }
+                        Some(normal)
+                    }
+                    WM_GETMINMAXINFO => {
+                        let info = &mut *(l as *mut MINMAXINFO);
+                        DefWindowProcW(raw as isize, msg, w, l);
+                        info.ptMinTrackSize.x = 400;
+                        info.ptMinTrackSize.y = 230;
+                        Some(0)
+                    }
                     WM_CTLCOLOREDIT => {
-                        SetTextColor(w as isize, 0x00f2f1ed);
+                        SetTextColor(w as isize, chrome::CYAN);
                         SetBkColor(w as isize, chrome::FIELD);
                         Some(field)
                     }
@@ -542,14 +745,62 @@ fn run() -> Result<(), nwg::NwgError> {
                             ),
                             (&a.forward, "→"),
                             (&a.reload, "↻"),
-                            (&a.go, "↗"),
+                            (&a.home, "⌂"),
+                            (&a.extensions, "⊞"),
                             (&a.menu, "☰"),
-                            (&a.new_tab, "+"),
-                            (&a.close_tab, "×"),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 chrome::draw(item, chrome::Face::Glyph(g));
                                 return Some(1);
+                            }
+                        }
+                        for (b, face) in [
+                            (&a.new_tab, chrome::Face::Strip("+")),
+                            (&a.close_tab, chrome::Face::CloseTab),
+                            (&a.minimize, chrome::Face::Strip("−")),
+                            (
+                                &a.maximize,
+                                chrome::Face::Strip(if IsZoomed(raw as isize) != 0 {
+                                    "❐"
+                                } else {
+                                    "□"
+                                }),
+                            ),
+                            (&a.quit, chrome::Face::Strip("×")),
+                            (&a.go, chrome::Face::FieldGlyph("›")),
+                            (&a.bookmarks_menu, chrome::Face::Bookmark("▱  Bookmarks")),
+                        ] {
+                            if b.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                chrome::draw(item, face);
+                                return Some(1);
+                            }
+                        }
+                        if a.star.handle.hwnd().unwrap() as isize == item.hwndItem {
+                            let marked = a
+                                .history
+                                .try_borrow()
+                                .ok()
+                                .and_then(|h| h.get(a.position.get()).cloned())
+                                .is_some_and(|u| {
+                                    a.bookmarks
+                                        .try_borrow()
+                                        .is_ok_and(|entries| entries.iter().any(|(b, _)| *b == u))
+                                });
+                            chrome::draw(
+                                item,
+                                chrome::Face::FieldGlyph(if marked { "★" } else { "☆" }),
+                            );
+                            return Some(1);
+                        }
+                        if let Ok(entries) = a.bookmarks.try_borrow() {
+                            for (u, b) in entries.iter() {
+                                if b.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                    chrome::draw(
+                                        item,
+                                        chrome::Face::Bookmark(u.host_str().unwrap_or("Bookmark")),
+                                    );
+                                    return Some(1);
+                                }
                             }
                         }
                         if let Ok(tabs) = a.tabs.try_borrow() {
@@ -646,6 +897,33 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.close_tab => a.close_active_tab(),
             OnKeyEnter if handle == a.address => a.enter(false),
             OnButtonClick if handle == a.menu => a.open_menu(),
+            OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
+            OnButtonClick if handle == a.star => a.toggle_bookmark(),
+            OnButtonClick if handle == a.extensions => a.import(),
+            OnButtonClick if handle == a.home => {
+                if !a.address.text().is_empty() {
+                    a.add_tab()
+                } else {
+                    a.address.set_focus()
+                }
+            }
+            OnButtonClick if handle == a.minimize => unsafe {
+                ShowWindow(a.window.handle.hwnd().unwrap() as isize, SW_MINIMIZE);
+            },
+            OnButtonClick if handle == a.maximize => unsafe {
+                let h = a.window.handle.hwnd().unwrap() as isize;
+                ShowWindow(
+                    h,
+                    if IsZoomed(h) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            },
+            OnButtonClick if handle == a.quit => unsafe {
+                PostMessageW(a.window.handle.hwnd().unwrap() as isize, WM_CLOSE, 0, 0);
+            },
             OnButtonClick if handle == a.back => {
                 if a.media.borrow().is_some() {
                     a.stop_video();
@@ -654,6 +932,16 @@ fn run() -> Result<(), nwg::NwgError> {
                 a.history_step(-1);
             }
             OnButtonClick => {
+                let bookmark = a
+                    .bookmarks
+                    .borrow()
+                    .iter()
+                    .find(|(_, b)| b.handle == handle)
+                    .map(|(u, _)| u.clone());
+                if let Some(url) = bookmark {
+                    a.navigate(url, None, false);
+                    return;
+                }
                 let i = a
                     .tabs
                     .borrow()
@@ -683,6 +971,10 @@ fn run() -> Result<(), nwg::NwgError> {
                 let key = msg.wParam as u16;
                 if GetKeyState(VK_CONTROL as i32) < 0 {
                     match key {
+                        0x44 => {
+                            app.toggle_bookmark();
+                            continue;
+                        }
                         0x4c => {
                             app.address.set_focus();
                             app.address.set_selection(0..u32::MAX);
@@ -719,6 +1011,7 @@ fn run() -> Result<(), nwg::NwgError> {
     nwg::unbind_event_handler(&events);
     let _ = nwg::unbind_raw_event_handler(&paint);
     let _ = nwg::unbind_raw_event_handler(&toolbar);
+    let _ = nwg::unbind_raw_event_handler(&edit_frame);
     unsafe {
         windows_sys::Win32::Graphics::Gdi::DeleteObject(field);
     }

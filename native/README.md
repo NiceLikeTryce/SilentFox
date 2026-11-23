@@ -1,5 +1,7 @@
 # Cove Native
 
+The black tab strip doubles as the draggable window title bar. Use the star or **Ctrl+D** to save or remove the current page. Saved links appear on the bookmarks bar and persist in `cove-bookmarks.json` beside the executable. The **Bookmarks** menu includes links that do not fit on the bar.
+
 A standalone Windows browser prototype with an original Rust document renderer. Run **Cove Native.exe**, enter an HTTPS address and press **Go**. Select a blue link to follow it. **Back** returns to the preceding address. A sample page is [CERN’s World Wide Web project](https://info.cern.ch/hypertext/WWW/TheProject.html).
 
 Cove renders UTF-8 HTML and text through its Rust layout code and Windows GDI. Inline styles and embedded stylesheets support text color, background color, alignment, bold text and hidden elements. It lays out styled text as blocks. The menu command **Load address with site assets** can fetch up to four same-origin stylesheets or classic scripts for that navigation. Ordinary Go fetches only the document. Web fonts, flexbox and grid are outside this implementation.
