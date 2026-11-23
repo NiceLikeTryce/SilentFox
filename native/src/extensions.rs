@@ -1,0 +1,182 @@
+use crate::destination;
+use serde_json::Value;
+use std::{fs::File, io::Read, path::Path};
+use url::Url;
+use zip::ZipArchive;
+
+#[derive(Default, Clone)]
+pub struct Addons {
+    providers: Vec<(String, String)>,
+    domains: Vec<String>,
+}
+impl Addons {
+    pub fn blocked(&self, url: &Url) -> bool {
+        let host = url.host_str().unwrap_or("").trim_end_matches('.');
+        self.domains.iter().any(|d| {
+            host == d
+                || host
+                    .strip_suffix(d)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+    pub fn address(&self, input: &str) -> Result<Url, String> {
+        if let Some((key, terms)) = input.trim().split_once(' ') {
+            let (_, template) = self
+                .providers
+                .iter()
+                .find(|(k, _)| k == key)
+                .ok_or("Enter an HTTPS address or an installed search keyword.")?;
+            let query: String =
+                url::form_urlencoded::byte_serialize(terms.trim().as_bytes()).collect();
+            return destination(&template.replace("{searchTerms}", &query), None)
+                .map_err(str::to_owned);
+        }
+        destination(input, None).map_err(str::to_owned)
+    }
+    pub fn install(&mut self, path: &Path) -> Result<String, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+            return Err("Extension exceeds the package size limit.".into());
+        }
+        let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let manifest = json_entry(&mut zip, "manifest.json")?;
+        let obj = manifest.as_object().ok_or("Invalid manifest.")?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name"
+                    | "manifest_version"
+                    | "version"
+                    | "description"
+                    | "author"
+                    | "homepage_url"
+                    | "icons"
+                    | "browser_specific_settings"
+                    | "applications"
+                    | "permissions"
+                    | "chrome_settings_overrides"
+                    | "declarative_net_request"
+                    | "short_name"
+            ) {
+                return Err(format!("Unsupported Firefox extension feature: {key}"));
+            }
+        }
+        if !matches!(manifest["manifest_version"].as_u64(), Some(2 | 3)) {
+            return Err("Unsupported manifest version.".into());
+        }
+        let mut staged = self.clone();
+        let mut labels = Vec::new();
+        if let Some(perms) = obj.get("permissions") {
+            if perms
+                .as_array()
+                .ok_or("Invalid permissions.")?
+                .iter()
+                .any(|v| v.as_str() != Some("declarativeNetRequest"))
+            {
+                return Err("Unsupported extension permissions.".into());
+            }
+        }
+        if let Some(settings) = obj.get("chrome_settings_overrides") {
+            if settings.as_object().is_none_or(|s| s.len() != 1) {
+                return Err("Unsupported settings override.".into());
+            }
+            let s = &settings["search_provider"];
+            let keyword = s["keyword"]
+                .as_str()
+                .filter(|k| !k.is_empty() && !k.chars().any(char::is_whitespace))
+                .ok_or("Search keyword required.")?;
+            let template = s["search_url"].as_str().ok_or("Search URL required.")?;
+            if s.get("search_url_post_params").is_some()
+                || !template.contains("{searchTerms}")
+                || !template.starts_with("https://")
+            {
+                return Err("Only HTTPS GET search providers are supported.".into());
+            }
+            let probe = destination(&template.replace("{searchTerms}", "probe"), None)?;
+            if template.split('/').nth(2).unwrap_or("").contains('{') || probe.host_str().is_none()
+            {
+                return Err("Search destination must have a fixed host.".into());
+            }
+            staged.providers.retain(|(k, _)| k != keyword);
+            staged.providers.push((keyword.into(), template.into()));
+            labels.push(format!("Use {keyword} followed by a search term."));
+        }
+        if let Some(dnr) = obj.get("declarative_net_request") {
+            if !manifest["permissions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|v| v == "declarativeNetRequest"))
+            {
+                return Err("Missing declarativeNetRequest permission.".into());
+            }
+            let resources = dnr["rule_resources"]
+                .as_array()
+                .ok_or("Missing rule resources.")?;
+            if resources.len() > 16 {
+                return Err("Too many rulesets.".into());
+            }
+            for resource in resources.iter().filter(|r| r["enabled"] == true) {
+                let rules = json_entry(
+                    &mut zip,
+                    resource["path"].as_str().ok_or("Missing ruleset path.")?,
+                )?;
+                for rule in rules.as_array().ok_or("Invalid ruleset.")? {
+                    let condition = rule["condition"]
+                        .as_object()
+                        .ok_or("Invalid rule condition.")?;
+                    if rule["action"]["type"] != "block"
+                        || condition
+                            .keys()
+                            .any(|k| !matches!(k.as_str(), "requestDomains" | "resourceTypes"))
+                    {
+                        return Err("Only domain-based blocking rules are supported.".into());
+                    }
+                    if let Some(types) = condition.get("resourceTypes") {
+                        if !types
+                            .as_array()
+                            .ok_or("Invalid resource types.")?
+                            .iter()
+                            .any(|v| v == "main_frame")
+                        {
+                            continue;
+                        }
+                    }
+                    for domain in rule["condition"]["requestDomains"]
+                        .as_array()
+                        .ok_or("Missing requestDomains.")?
+                    {
+                        let d = domain.as_str().ok_or("Invalid domain.")?;
+                        let parsed = url::Host::parse(d).map_err(|_| "Invalid domain.")?;
+                        staged
+                            .domains
+                            .push(parsed.to_string().trim_end_matches('.').to_owned());
+                        if staged.domains.len() > 20000 {
+                            return Err("Too many domain rules.".into());
+                        }
+                    }
+                }
+            }
+            labels.push("Domain blocking enabled.".to_owned());
+        }
+        if labels.is_empty() {
+            return Err("No supported extension features found.".into());
+        }
+        *self = staged;
+        Ok(format!(
+            "{}  {}",
+            manifest["name"].as_str().unwrap_or("Extension"),
+            labels.join(" ")
+        ))
+    }
+}
+fn json_entry(zip: &mut ZipArchive<File>, name: &str) -> Result<Value, String> {
+    let entry = zip.by_name(name).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    entry
+        .take(524289)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 524288 {
+        return Err("Extension resource exceeds 512 KiB.".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
