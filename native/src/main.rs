@@ -36,6 +36,7 @@ use url::Url;
 use view::View;
 type MediaResult = (Arc<AtomicBool>, Result<(), String>);
 const LOADING: &str = "Loading...";
+const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
 #[derive(Default)]
 struct TabState {
     address: String,
@@ -322,7 +323,13 @@ impl Browser {
         }
         Ok(app)
     }
+    fn is_minimized(&self) -> bool {
+        unsafe { IsIconic(self.window.handle.hwnd().unwrap() as _) != 0 }
+    }
     fn resize(&self) {
+        if self.is_minimized() {
+            return;
+        }
         let (w, h) = self.window.size();
         let tabs = self.tabs.borrow();
         let visible = tabs
@@ -482,6 +489,42 @@ impl Browser {
             );
             InvalidateRect(self.canvas.handle.hwnd().unwrap() as _, ptr::null(), 0);
         }
+    }
+    unsafe fn paint_frame(&self, hwnd: isize, dc: isize, field: isize) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let mut rect = zeroed();
+        GetClientRect(hwnd, &mut rect);
+        chrome::fill(dc, &rect, chrome::BAR);
+        let mut bounds: RECT = zeroed();
+        GetWindowRect(self.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
+        MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
+        chrome::fill(
+            dc,
+            &RECT {
+                bottom: bounds.bottom + 5,
+                ..rect
+            },
+            0,
+        );
+        GetWindowRect(
+            self.address_host.handle.hwnd().unwrap() as isize,
+            &mut bounds,
+        );
+        MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
+
+        let saved = SaveDC(dc);
+        SelectObject(dc, field);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(
+            dc,
+            bounds.left - 8,
+            bounds.top - 5,
+            bounds.right + 74,
+            bounds.bottom + 5,
+            30,
+            30,
+        );
+        RestoreDC(dc, saved);
     }
     fn redraw(&self) {
         unsafe {
@@ -655,12 +698,12 @@ impl Browser {
                 web.apply_prefs(&self.prefs.borrow());
                 self.tabs.borrow_mut()[i].web = Some(web.clone());
                 web.resize(self.canvas.handle.hwnd().unwrap() as _);
-                web.visible(active);
+                web.visible(active && !self.is_minimized());
                 match target {
                     Destination::Address(u) => web.navigate(&u),
                     Destination::ExtensionOptions(page) => web.open_options(&page),
                     Destination::Popup(p) => unsafe {
-                        web.present(active);
+                        web.present(active && !self.is_minimized());
                         p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
                     },
                 }
@@ -730,7 +773,7 @@ impl Browser {
             Event::DocumentReady(_) => {
                 if let Some(i) = index {
                     if let Some(web) = self.tabs.borrow()[i].web.as_ref() {
-                        web.present(active)
+                        web.present(active && !self.is_minimized())
                     }
                 }
             }
@@ -1618,7 +1661,7 @@ impl Browser {
         }
         self.resize();
         if let Some(web) = self.current_web() {
-            web.visible(true);
+            web.visible(!self.is_minimized());
         }
         self.nav_buttons();
         self.redraw();
@@ -2010,43 +2053,26 @@ fn run() -> Result<(), nwg::NwgError> {
                 None
             }
         })?;
+    let repaint_pending = Cell::new(false);
+    let minimized = Cell::new(false);
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
             unsafe {
                 match msg {
-                    WM_ERASEBKGND => {
-                        let mut rect = zeroed();
-                        GetClientRect(raw as isize, &mut rect);
-                        chrome::fill(w as isize, &rect, chrome::BAR);
-                        let mut bounds: RECT = zeroed();
-                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
-                        MapWindowPoints(0, raw as isize, &mut bounds as *mut RECT as _, 2);
-                        chrome::fill(
-                            w as isize,
-                            &RECT {
-                                bottom: bounds.bottom + 5,
-                                ..rect
-                            },
-                            0,
-                        );
-                        GetWindowRect(a.address_host.handle.hwnd().unwrap() as isize, &mut bounds);
-                        MapWindowPoints(0, raw as isize, &mut bounds as *mut RECT as _, 2);
-                        let dc = w as isize;
-                        let saved = SaveDC(dc);
-                        SelectObject(dc, field);
-                        SelectObject(dc, GetStockObject(NULL_PEN));
-                        RoundRect(
-                            dc,
-                            bounds.left - 8,
-                            bounds.top - 5,
-                            bounds.right + 74,
-                            bounds.bottom + 5,
-                            30,
-                            30,
-                        );
-                        RestoreDC(dc, saved);
-                        Some(1)
+                    WM_ERASEBKGND => Some(1),
+                    WM_PAINT => {
+                        let mut paint = zeroed();
+                        let dc = BeginPaint(raw as _, &mut paint);
+                        if dc != 0 {
+                            a.paint_frame(raw as _, dc, field);
+                            EndPaint(raw as _, &paint);
+                        }
+                        Some(0)
+                    }
+                    WM_PRINTCLIENT => {
+                        a.paint_frame(raw as _, w as _, field);
+                        Some(0)
                     }
                     WM_NCCALCSIZE if a.fullscreen.get().is_some() => Some(0),
                     WM_NCHITTEST if a.fullscreen.get().is_some() => Some(HTCLIENT as isize),
@@ -2134,15 +2160,49 @@ fn run() -> Result<(), nwg::NwgError> {
                         SetBkColor(w as isize, chrome::FIELD);
                         Some(field)
                     }
-                    WM_ACTIVATEAPP
-                        if w != 0
-                            && a.tabs.try_borrow().is_ok_and(|tabs| {
-                                tabs.get(a.active.get()).is_some_and(|t| t.manager)
-                            }) =>
-                    {
-                        a.refresh_rows();
-                        a.resize();
+                    WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
+                        let returned = match msg {
+                            WM_ACTIVATE => (w as u16) != WA_INACTIVE as u16 && (w >> 16) == 0,
+                            WM_SIZE if w == SIZE_MINIMIZED as usize => {
+                                minimized.set(true);
+                                if let Ok(tabs) = a.tabs.try_borrow() {
+                                    if let Some(web) =
+                                        tabs.get(a.active.get()).and_then(|t| t.web.clone())
+                                    {
+                                        drop(tabs);
+                                        web.visible(false);
+                                    }
+                                }
+                                false
+                            }
+                            WM_SIZE => minimized.replace(false),
+                            _ => w != 0,
+                        };
+                        // Wait for activation and restore messages to finish before touching the controller.
+                        if returned && !repaint_pending.get() {
+                            repaint_pending
+                                .set(PostMessageW(raw as _, WM_REPAINT_RETURNED_WINDOW, 0, 0) != 0);
+                        }
                         None
+                    }
+                    WM_REPAINT_RETURNED_WINDOW => {
+                        repaint_pending.set(false);
+                        if IsWindowVisible(raw as _) != 0 && IsIconic(raw as _) == 0 {
+                            if a.is_manager() {
+                                a.refresh_rows();
+                                a.resize();
+                            }
+                            if let Some(web) = a.current_web() {
+                                web.restore_surface(a.canvas.handle.hwnd().unwrap() as _);
+                            }
+                            RedrawWindow(
+                                raw as _,
+                                ptr::null(),
+                                0,
+                                RDW_INVALIDATE | RDW_ALLCHILDREN,
+                            );
+                        }
+                        Some(0)
                     }
                     WM_MEASUREITEM if chrome::measure_menu(l) => Some(1),
                     WM_DRAWITEM if l != 0 => {

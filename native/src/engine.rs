@@ -768,6 +768,13 @@ impl Tab {
             }
         }
     }
+    pub fn restore_surface(&self, parent: isize) {
+        self.resize(parent);
+        unsafe {
+            let _ = self.controller.NotifyParentWindowPositionChanged();
+        }
+        self.visible(true);
+    }
     pub fn present(&self, show: bool) {
         self.presentable.set(true);
         // Restore WebView2's regular document backdrop for pages without an explicit CSS color.
