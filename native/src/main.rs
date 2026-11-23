@@ -629,8 +629,11 @@ impl Browser {
         self.tabs.borrow()[self.active.get()].web.clone()
     }
     fn queue_web(&self, target: Destination) {
+        self.queue_web_at(self.active.get(), target);
+    }
+    fn queue_web_at(&self, index: usize, target: Destination) {
         let mut tabs = self.tabs.borrow_mut();
-        let tab = &mut tabs[self.active.get()];
+        let tab = &mut tabs[index];
         tab.manager = false;
         tab.screen = Screen::Web;
         let id = tab.pending.as_ref().map(|(id, _)| *id).unwrap_or_else(|| {
@@ -641,7 +644,9 @@ impl Browser {
         tab.pending = Some((id, target));
         tab.button.set_text(LOADING);
         drop(tabs);
-        self.message(LOADING);
+        if index == self.active.get() {
+            self.message(LOADING);
+        }
         self.resize();
         self.start_pending();
     }
@@ -1710,29 +1715,31 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        match chrome::button(&self.window, "Start page") {
-            Ok(button) => {
-                self.tabs.borrow_mut().push(Tab {
-                    pending: None,
-                    screen,
-                    web: None,
-                    manager: false,
-                    button,
-                    state: TabState {
-                        title: "Cove Native".into(),
-                        page: Page::message(if screen == Screen::Web {
-                            LOADING
-                        } else {
-                            "Enter an HTTPS address to browse."
-                        }),
-                        ..Default::default()
-                    },
-                });
-                let index = self.tabs.borrow().len() - 1;
-                self.switch_tab(index);
-            }
+        match self.append_tab(screen) {
+            Ok(index) => self.switch_tab(index),
             Err(err) => self.message(&err.to_string()),
         }
+    }
+    fn append_tab(&self, screen: Screen) -> Result<usize, nwg::NwgError> {
+        let button = chrome::button(&self.window, "Start page")?;
+        let mut tabs = self.tabs.borrow_mut();
+        tabs.push(Tab {
+            pending: None,
+            screen,
+            web: None,
+            manager: false,
+            button,
+            state: TabState {
+                title: "Cove Native".into(),
+                page: Page::message(if screen == Screen::Web {
+                    LOADING
+                } else {
+                    "Enter an HTTPS address to browse."
+                }),
+                ..Default::default()
+            },
+        });
+        Ok(tabs.len() - 1)
     }
     fn close_active_tab(&self) {
         if self.busy.get() {
@@ -2807,12 +2814,10 @@ fn run() -> Result<(), nwg::NwgError> {
                             .position(|b| b.handle.hwnd() == Some(msg.hwnd as _) && b.visible())
                             .and_then(|index| app.shortcut_url(index));
                         if let Some(url) = shortcut {
-                            match create_window(Some(&app)) {
-                                Ok(window) => {
-                                    window.app.navigate(url, None, false);
-                                    window.app.window.set_visible(true);
-                                    window.app.window.set_focus();
-                                    windows.push(window);
+                            match app.append_tab(Screen::Web) {
+                                Ok(index) => {
+                                    app.tabs.borrow_mut()[index].state.address = url.to_string();
+                                    app.queue_web_at(index, Destination::Address(url));
                                 }
                                 Err(error) => {
                                     nwg::modal_error_message(
