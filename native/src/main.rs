@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod bookmarks;
 mod chrome;
+mod engine;
 mod icons;
 mod manager;
 mod packages;
@@ -36,6 +37,7 @@ struct TabState {
     offset: i32,
 }
 struct Tab {
+    web: Option<Rc<engine::Tab>>,
     button: nwg::Button,
     state: TabState,
     manager: bool,
@@ -76,7 +78,9 @@ struct Browser {
     download_tx: mpsc::Sender<Result<tempfile::NamedTempFile, String>>,
     download_rx: mpsc::Receiver<Result<tempfile::NamedTempFile, String>>,
     filters_active: Cell<bool>,
-    addons: RefCell<Addons>,
+    addons: Rc<RefCell<Addons>>,
+    web_events: engine::Events,
+    web_rx: mpsc::Receiver<engine::Event>,
     history: RefCell<Vec<Url>>,
     busy: Cell<bool>,
     send: mpsc::Sender<Result<(Url, Page), String>>,
@@ -133,6 +137,7 @@ impl Browser {
         let extensions = button("Manage extensions")?;
         let bookmarks_menu = button("Bookmarks")?;
         let first = Tab {
+            web: None,
             manager: false,
             button: button("Start page")?,
             state: TabState::default(),
@@ -142,7 +147,11 @@ impl Browser {
         let directory = std::env::current_exe()
             .map_err(|e| nwg::NwgError::control_create(e.to_string()))?
             .with_file_name("cove-extensions");
+        let (web_tx, web_rx) = mpsc::channel();
+        let web_events = engine::Events(web_tx, notice.sender());
         let app = Self {
+            web_events,
+            web_rx,
             panel,
             packages: RefCell::new(packages::Packages::new(directory)),
             installing: Cell::new(false),
@@ -322,6 +331,9 @@ impl Browser {
         let top = if catalog { 160 } else { 107 };
         self.canvas.set_position(0, top);
         self.canvas.set_size(w, h.saturating_sub(top as u32));
+        if let Some(web) = &tabs[self.active.get()].web {
+            web.resize(self.canvas.handle.hwnd().unwrap() as isize);
+        }
         self.panel.layout(
             w,
             h,
@@ -404,10 +416,151 @@ impl Browser {
         self.redraw();
     }
     fn navigate(&self, url: Url, target: Option<usize>, assets: bool) {
+        if assets
+            || target.is_some()
+            || (self.view.borrow().page.catalog && url.host_str() == Some("addons.mozilla.org"))
+        {
+            self.native_navigate(url, target, assets);
+            return;
+        }
+        if self.busy.replace(true) {
+            return;
+        }
+        self.stop_video();
+        let outcome = self.ensure_web().and_then(|web| web.navigate(&url));
+        self.busy.set(false);
+        if let Err(error) = outcome {
+            self.tabs.borrow_mut()[self.active.get()].web.take();
+            self.message(&error);
+        } else {
+            self.address.set_text(url.as_str());
+        }
+        self.resize();
+        self.nav_buttons();
+    }
+    fn current_web(&self) -> Option<Rc<engine::Tab>> {
+        self.tabs.borrow()[self.active.get()].web.clone()
+    }
+    fn ensure_web(&self) -> Result<Rc<engine::Tab>, String> {
+        if let Some(tab) = self.current_web() {
+            return Ok(tab);
+        }
+        let shared = self.tabs.borrow().iter().find_map(|t| {
+            t.web
+                .as_ref()
+                .map(|w| (w.env.clone(), w.extension_id.clone()))
+        });
+        let folder = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("cove-web-profile");
+        let h = self.canvas.handle.hwnd().unwrap() as isize;
+        let web = engine::Tab::create(
+            h,
+            &folder,
+            shared,
+            self.addons.clone(),
+            self.web_events.clone(),
+        )?;
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[self.active.get()];
+            tab.manager = false;
+            tab.web = Some(web.clone());
+        }
+        self.view.borrow_mut().replace(Page::default());
+        self.resize();
+        web.visible(true);
+        Ok(web)
+    }
+    fn handle_web(&self, event: engine::Event) {
+        use engine::Event;
+        let id = match &event {
+            Event::Changed(i)
+            | Event::Fullscreen(i, _)
+            | Event::Popup(i, ..)
+            | Event::Key(i, _) => *i,
+        };
+        let index = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|t| t.web.as_ref().is_some_and(|w| w.id == id));
+        let active = index == Some(self.active.get());
+        match event {
+            Event::Changed(_) => {
+                if let Some(i) = index {
+                    let web = self.tabs.borrow()[i].web.clone().unwrap();
+                    let (source, title, _, _) = web.state();
+                    if let Ok(url) = Url::parse(&source) {
+                        let label = if title.trim().is_empty() {
+                            url.host_str().unwrap_or("Page")
+                        } else {
+                            title.trim()
+                        };
+                        let label = label
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(160)
+                            .collect::<String>();
+                        let window_title = format!("{label} — Cove Native");
+                        self.tabs.borrow()[i].button.set_text(&label);
+                        if active {
+                            if self.history.borrow().last() != Some(&url) {
+                                self.history.replace(vec![url]);
+                                self.position.set(0);
+                                self.address.set_text(&source);
+                            }
+                            self.window.set_text(&window_title);
+                            self.nav_buttons();
+                        } else {
+                            let mut tabs = self.tabs.borrow_mut();
+                            let state = &mut tabs[i].state;
+                            state.address = source;
+                            state.title = window_title;
+                            state.history = vec![url];
+                            state.position = 0;
+                        }
+                    }
+                }
+            }
+            Event::Popup(_, args, deferral) => {
+                if index.is_some() && !self.busy.get() {
+                    self.add_tab();
+                    self.busy.set(true);
+                    match self.ensure_web() {
+                        Ok(w) => {
+                            let _ = unsafe { args.SetNewWindow(&w.core) };
+                        }
+                        Err(e) => self.message(&e),
+                    }
+                    self.busy.set(false);
+                }
+                let _ = unsafe { deferral.Complete() };
+            }
+            Event::Fullscreen(_, full) if active => {
+                if full != self.fullscreen.get().is_some() {
+                    self.toggle_fullscreen()
+                }
+            }
+            Event::Key(_, key) if active => match key {
+                0x7a => self.toggle_fullscreen(),
+                0x4c => {
+                    self.address.set_focus();
+                    self.address.set_selection(0..u32::MAX)
+                }
+                0x54 => self.add_tab(),
+                0x57 => self.close_active_tab(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    fn native_navigate(&self, url: Url, target: Option<usize>, assets: bool) {
         self.stop_video();
         if self.busy.replace(true) {
             return;
         }
+        self.tabs.borrow_mut()[self.active.get()].web.take();
         if self.is_manager() {
             self.tabs.borrow_mut()[self.active.get()].manager = false;
             self.resize();
@@ -430,6 +583,9 @@ impl Browser {
         });
     }
     fn arrived(&self) {
+        while let Ok(event) = self.web_rx.try_recv() {
+            self.handle_web(event);
+        }
         if let Ok(done) = self.download_rx.try_recv() {
             self.installing.set(false);
             let still_on_listing = self.view.borrow().page.offer.is_some();
@@ -537,7 +693,7 @@ impl Browser {
         if self.is_manager() {
             self.add_tab();
         }
-        self.navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
+        self.native_navigate(cove_native::catalog::search_url(q.trim(), 1), None, false);
     }
     fn install_offer(&self, offer: Arc<cove_native::catalog::Offer>) {
         if self.installing.get() {
@@ -633,6 +789,14 @@ impl Browser {
         });
     }
     fn nav_buttons(&self) {
+        if let Some(w) = self.current_web() {
+            let (_, _, b, f) = w.state();
+            self.back.set_enabled(b);
+            self.forward.set_enabled(f);
+            self.reload.set_enabled(true);
+            self.star.set_enabled(!self.history.borrow().is_empty());
+            return;
+        }
         let len = self.history.borrow().len();
         self.back
             .set_enabled(self.position.get() > 0 || self.media.borrow().is_some());
@@ -696,6 +860,10 @@ impl Browser {
         }
     }
     fn history_step(&self, offset: isize) {
+        if let Some(web) = self.current_web() {
+            web.step(offset);
+            return;
+        }
         if self.busy.get() {
             return;
         }
@@ -712,6 +880,9 @@ impl Browser {
             return;
         }
         self.stop_video();
+        if let Some(web) = self.current_web() {
+            web.visible(false);
+        }
         let next = {
             let mut tabs = self.tabs.borrow_mut();
             if index >= tabs.len() {
@@ -742,6 +913,9 @@ impl Browser {
             view.restore_offset(next.offset);
         }
         self.resize();
+        if let Some(web) = self.current_web() {
+            web.visible(true);
+        }
         self.nav_buttons();
         self.redraw();
         self.address.set_focus();
@@ -756,6 +930,7 @@ impl Browser {
         match chrome::button(&self.window, "Start page") {
             Ok(button) => {
                 self.tabs.borrow_mut().push(Tab {
+                    web: None,
                     manager: false,
                     button,
                     state: TabState {
@@ -776,6 +951,7 @@ impl Browser {
         }
         let index = self.active.get();
         if self.tabs.borrow().len() == 1 {
+            self.tabs.borrow_mut()[0].web.take();
             self.tabs.borrow_mut()[0].manager = false;
             self.resize();
             self.stop_video();
@@ -803,8 +979,11 @@ impl Browser {
             (2, "Close tab".into(), ready),
             (0, String::new(), false),
             (3, "Manage extensions".into(), ready),
-            (4, "Load address with site assets".into(), ready),
+            (4, "Open address in lightweight reader".into(), ready),
         ];
+        if self.current_web().is_some_and(|w| w.full_ubo) {
+            items.push((5, "uBlock Origin settings".into(), ready));
+        }
         if self.tabs.borrow().len() > 1 {
             items.push((0, String::new(), false));
             for (i, t) in self.tabs.borrow().iter().enumerate() {
@@ -826,7 +1005,25 @@ impl Browser {
             1 => self.add_tab(),
             2 => self.close_active_tab(),
             3 => self.open_extensions(),
-            4 => self.enter(true),
+            5 => {
+                self.add_tab();
+                self.busy.set(true);
+                let result = self.ensure_web().and_then(|w| {
+                    w.navigate(&w.dashboard().ok_or("uBlock Origin is unavailable.")?)
+                });
+                self.busy.set(false);
+                if let Err(e) = result {
+                    self.message(&e)
+                }
+            }
+            4 => {
+                let addr = self.address.text();
+                if !addr.trim().is_empty() {
+                    self.add_tab();
+                    self.address.set_text(&addr);
+                    self.enter(true);
+                }
+            }
             i if i >= 100 => self.switch_tab(i - 100),
             _ => {}
         }
@@ -1242,7 +1439,7 @@ fn run() -> Result<(), nwg::NwgError> {
             OnButtonClick if handle == a.panel.browse => {
                 if !a.busy.get() {
                     a.add_tab();
-                    a.navigate(cove_native::catalog::home(), None, false);
+                    a.native_navigate(cove_native::catalog::home(), None, false);
                 }
             }
             OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {

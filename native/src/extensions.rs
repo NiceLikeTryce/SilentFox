@@ -86,7 +86,7 @@ impl Addons {
                         .is_some_and(|prefix| prefix.ends_with('.'))
             })
     }
-    pub(crate) fn host_blocked(&self, url: &Url) -> bool {
+    pub fn host_blocked(&self, url: &Url) -> bool {
         let mut host = url.host_str().unwrap_or("").trim_end_matches('.');
         loop {
             if self.hosts.contains(host) {

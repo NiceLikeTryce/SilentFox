@@ -1,5 +1,13 @@
 # Cove Native
 
+Normal HTTPS tabs embed the installed Microsoft Edge WebView2 runtime inside the Rust window. Pages run their own HTML, CSS, JavaScript, media and sign-in flows. Each open site tab has a live web view. Tabs share one environment and a private Cove-specific profile at `cove-web-profile` beside the executable. Site cookies and logins can persist there. Hidden tabs request a lower memory budget. Closing the last web tab releases the controllers and the environment.
+
+The start page, bookmarks and extension catalog use the native UI. The browser menu also opens the current address in a lightweight reader tab. The reader uses the original Rust engine and the limitations described below.
+
+When the full Chromium distribution of uBlock Origin is installed at `full-extensions/uBlock0.chromium`, Cove enables it through the WebView2 profile extension API before the first site navigation. The browser menu can open its dashboard. Full web tabs use the real extension for filtering. The imported Firefox XPI packages and community filter snapshots described below apply to the native reader. The WebView2 runtime determines which Chromium extension manifests are supported.
+
+## Lightweight reader
+
 The square window button or **F11** toggles fullscreen on the current monitor. Press **Esc** to return to the previous window placement.
 
 The black tab strip doubles as the draggable window title bar. Use the star or **Ctrl+D** to save or remove the current page. Saved links appear on the bookmarks bar and persist in `cove-bookmarks.json` beside the executable. The **Bookmarks** menu includes links that do not fit on the bar.
