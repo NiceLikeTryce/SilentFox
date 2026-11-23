@@ -2113,25 +2113,25 @@ fn run() -> Result<(), nwg::NwgError> {
                         a.maximize_restore();
                         Some(0)
                     }
-                    WM_NCCALCSIZE if w != 0 => {
-                        let info = l as *mut NCCALCSIZE_PARAMS;
-                        let proposed = (*info).rgrc[0];
-                        let res = DefWindowProcW(raw as _, msg, w, l);
-                        if IsZoomed(raw as _) != 0 {
-                            use windows_sys::Win32::Graphics::Gdi::*;
-                            let mut mon: MONITORINFO = zeroed();
-                            mon.cbSize = size_of::<MONITORINFO>() as u32;
-                            if GetMonitorInfoW(
-                                MonitorFromWindow(raw as _, MONITOR_DEFAULTTONEAREST),
-                                &mut mon,
-                            ) != 0
-                            {
-                                (*info).rgrc[0] = mon.rcWork;
-                            }
-                        } else {
-                            (*info).rgrc[0].top = proposed.top;
+                    WM_NCCALCSIZE if l != 0 => {
+                        // WM_GETMINMAXINFO already sizes the maximized frame to the work area.
+                        // On taskbar restore the HWND can still report its previous monitor.
+                        // Use the proposed frame itself, including its screen coordinates.
+                        if IsIconic(raw as _) != 0 {
+                            return None;
                         }
-                        Some(res)
+                        if IsZoomed(raw as _) != 0 {
+                            return Some(0);
+                        }
+                        let rect = if w != 0 {
+                            &raw mut (*(l as *mut NCCALCSIZE_PARAMS)).rgrc[0]
+                        } else {
+                            l as *mut RECT
+                        };
+                        let top = (*rect).top;
+                        DefWindowProcW(raw as _, msg, w, l);
+                        (*rect).top = top;
+                        Some(0)
                     }
                     WM_GETMINMAXINFO => {
                         let info = &mut *(l as *mut MINMAXINFO);
