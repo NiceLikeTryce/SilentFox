@@ -6,6 +6,7 @@ mod personalize;
 mod surface;
 mod tab_drag;
 mod theme;
+mod theme_artwork;
 mod url_drop;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
@@ -433,6 +434,18 @@ impl Browser {
         self.bookmarks_menu.set_visible(show_bar);
         self.bookmarks_menu.set_position(7, 80);
         self.bookmarks_menu.set_size(104, 24);
+        unsafe {
+            let edge = if show_bar {
+                &self.bookmarks_menu
+            } else {
+                &self.menu
+            };
+            theme::set_toolbar_edge(
+                self.window.handle.hwnd().unwrap() as _,
+                edge.handle.hwnd().unwrap() as _,
+                if show_bar { 3 } else { 4 },
+            );
+        }
         let mut bx = 113;
         for (_, b) in self.bookmarks.borrow().iter() {
             let bw = (b.text().chars().count() as i32 * 7 + 20).clamp(64, 155);
@@ -534,14 +547,7 @@ impl Browser {
                 palette.inactive
             },
         );
-        theme::paint_header(
-            dc,
-            hwnd,
-            RECT {
-                bottom: bounds.bottom + 5,
-                ..rect
-            },
-        );
+        theme::paint_header(dc, hwnd, rect);
         GetWindowRect(
             self.address_host.handle.hwnd().unwrap() as isize,
             &mut bounds,
@@ -1360,6 +1366,9 @@ impl Browser {
         match r {
             Ok(p) => {
                 theme::apply(&p);
+                unsafe {
+                    theme::arm_animation(self.window.handle.hwnd().unwrap() as _);
+                }
                 self.prefs.replace(p);
                 self.update_completion();
                 for t in self.tabs.borrow().iter() {
@@ -1391,14 +1400,7 @@ impl Browser {
             return;
         }
         if i == personalize::BROWSE_THEMES {
-            match dialogs::text_entry(
-                &self.window,
-                "Search Firefox Themes",
-                "Search themes",
-                "",
-                "Search",
-                |text| Ok(text.chars().take(100).collect::<String>()),
-            ) {
+            match dialogs::theme_search(&self.window) {
                 Ok(Some(query)) => {
                     self.open_catalog(cove_native::catalog::theme_search_url(&query))
                 }
@@ -2543,6 +2545,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         })?;
     let a = app.clone();
     let repaint_pending = Cell::new(false);
+    let last_artwork_frame = Cell::new(None);
     let minimized = Cell::new(false);
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
@@ -2551,6 +2554,24 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 match msg {
                     WM_TIMER if w == manager::SWITCH_TIMER => {
                         a.panel.tick(raw as _);
+                        Some(0)
+                    }
+                    WM_TIMER if w == theme::ARTWORK_TIMER => {
+                        let hwnd = raw as isize;
+                        let stamp = theme::animation_stamp();
+                        if stamp.is_none() || IsIconic(hwnd) != 0 {
+                            KillTimer(hwnd, theme::ARTWORK_TIMER);
+                        } else if last_artwork_frame.replace(stamp) != stamp {
+                            let mut rect: RECT = zeroed();
+                            GetClientRect(hwnd, &mut rect);
+                            rect.bottom = rect.bottom.min(theme::toolbar_bottom(hwnd));
+                            RedrawWindow(
+                                hwnd,
+                                &rect,
+                                0,
+                                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+                            );
+                        }
                         Some(0)
                     }
                     url_drop::DROPPED_URL => {
@@ -2677,6 +2698,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         };
                         // Wait for activation and restore messages to finish before touching the controller.
                         if returned && !repaint_pending.get() {
+                            theme::arm_animation(raw as _);
                             repaint_pending
                                 .set(PostMessageW(raw as _, WM_REPAINT_RETURNED_WINDOW, 0, 0) != 0);
                         }
@@ -3112,6 +3134,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     }
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::*;
+        theme::arm_animation(app.window.handle.hwnd().unwrap() as _);
         RedrawWindow(
             app.window.handle.hwnd().unwrap() as _,
             ptr::null(),

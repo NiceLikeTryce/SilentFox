@@ -37,21 +37,28 @@ unsafe extern "system" fn hover_button(
     w: WPARAM,
     l: LPARAM,
     id: usize,
-    _: usize,
+    tracking: usize,
 ) -> LRESULT {
     match message {
-        WM_MOUSEMOVE => {
+        WM_MOUSEMOVE if tracking == 0 => {
             let mut event = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
                 dwFlags: TME_LEAVE,
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
             };
-            TrackMouseEvent(&mut event);
-            InvalidateRect(hwnd, ptr::null(), 0);
+            if TrackMouseEvent(&mut event) != 0 {
+                SetWindowSubclass(hwnd, Some(hover_button), id, 1);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            if w & 1 == 0 {
+                return 0;
+            }
         }
+        WM_MOUSEMOVE if w & 1 == 0 => return 0,
         0x02A3 => {
             // WM_MOUSELEAVE
+            SetWindowSubclass(hwnd, Some(hover_button), id, 0);
             InvalidateRect(hwnd, ptr::null(), 0);
         }
         WM_ERASEBKGND => return 1,
@@ -230,6 +237,43 @@ pub unsafe fn capsule(dc: HDC, x: i32, y: i32, width: i32, height: i32, color: u
     GdipDeleteGraphics(graphics);
 }
 pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
+    if matches!(face, Face::Tab(..) | Face::CloseTab) {
+        let rect = item.rcItem;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let buffer = CreateCompatibleDC(item.hDC);
+        let bitmap = CreateCompatibleBitmap(item.hDC, width, height);
+        if buffer != 0 && bitmap != 0 {
+            let old = SelectObject(buffer, bitmap);
+            if old != 0 {
+                let mut copy = *item;
+                copy.hDC = buffer;
+                copy.rcItem = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                draw_button(&copy, face);
+                BitBlt(
+                    item.hDC, rect.left, rect.top, width, height, buffer, 0, 0, SRCCOPY,
+                );
+                SelectObject(buffer, old);
+                DeleteObject(bitmap);
+                DeleteDC(buffer);
+                return;
+            }
+        }
+        if bitmap != 0 {
+            DeleteObject(bitmap);
+        }
+        if buffer != 0 {
+            DeleteDC(buffer);
+        }
+    }
+    draw_button(item, face);
+}
+unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let dc = item.hDC;
     let palette = crate::theme::current();
     let saved = SaveDC(dc);
@@ -260,7 +304,8 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         palette.toolbar
     };
     fill(dc, &r, base);
-    let artwork = strip && crate::theme::paint_header(dc, item.hwndItem, r);
+    let artwork = (strip || matches!(face, Face::Glyph(_) | Face::Bookmark(_)))
+        && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
         Face::Action(s) => (s, true, true),
@@ -378,7 +423,18 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         24
     };
     if !artwork || selected || hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
-        RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
+        if matches!(face, Face::Tab(..) | Face::CloseTab) {
+            let height = r.bottom - r.top - 4;
+            if selected {
+                let border = crate::theme::mix(palette.selected, palette.selected_ink, 21);
+                capsule(dc, left, r.top + 2, right - left, height, border);
+                capsule(dc, left + 1, r.top + 3, right - left - 2, height - 2, shade);
+            } else {
+                capsule(dc, left, r.top + 2, right - left, height, shade);
+            }
+        } else {
+            RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
+        }
     }
     let font = CreateFontW(
         if matches!(face, Face::AddonCategory(..)) {

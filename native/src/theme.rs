@@ -1,10 +1,12 @@
+use crate::theme_artwork::{self, Artwork};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     fs::{self, File},
-    io::{Cursor, Read, Write},
+    io::{Read, Write},
     path::Path,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -73,7 +75,13 @@ impl Default for Palette {
 }
 thread_local! {
     static PALETTE: Cell<Palette> = const { Cell::new(COVE) };
-    static ARTWORK: RefCell<Option<(String, bool, Vec<Layer>)>> = const { RefCell::new(None) };
+    static ARTWORK: RefCell<Option<ThemeArtwork>> = const { RefCell::new(None) };
+}
+struct ThemeArtwork {
+    key: String,
+    dark: bool,
+    layers: Vec<Layer>,
+    started: Instant,
 }
 pub fn apply(prefs: &crate::personalize::Prefs) {
     PALETTE.set(prefs.palette());
@@ -90,7 +98,7 @@ pub fn apply(prefs: &crate::personalize::Prefs) {
         if state
             .borrow()
             .as_ref()
-            .is_some_and(|(old_key, old_dark, _)| old_key == key && *old_dark == dark)
+            .is_some_and(|art| &art.key == key && art.dark == dark)
         {
             return;
         }
@@ -108,7 +116,12 @@ pub fn apply(prefs: &crate::personalize::Prefs) {
                 Some(load_layers(&mut archive, theme))
             })
             .unwrap_or_default();
-        state.replace(Some((key.clone(), dark, artwork)));
+        state.replace(Some(ThemeArtwork {
+            key: key.clone(),
+            dark,
+            layers: artwork,
+            started: Instant::now(),
+        }));
     });
 }
 pub fn current() -> Palette {
@@ -133,30 +146,10 @@ pub struct Imported {
 }
 
 fn color(value: &Value, base: u32) -> Option<u32> {
-    let hex;
     let channels = if let Some(text) = value.as_str() {
-        let text = text.trim();
-        if let Some(string) = text.strip_prefix('#') {
-            hex = match string.len() {
-                3 | 4 => string.chars().flat_map(|c| [c, c]).collect::<String>(),
-                6 | 8 => string.to_string(),
-                _ => return None,
-            };
-            let n = u32::from_str_radix(&hex, 16).ok()?;
-            let (n, alpha) = if hex.len() == 8 {
-                (n >> 8, n & 255)
-            } else {
-                (n, 255)
-            };
-            let bgr = n.swap_bytes() >> 8;
-            return Some(mix(base, bgr, (alpha * 100 + 127) / 255));
-        }
-        text.strip_prefix("rgb(")
-            .or_else(|| text.strip_prefix("rgba("))?
-            .strip_suffix(')')?
-            .split(',')
-            .map(|part| part.trim().parse().ok())
-            .collect::<Option<Vec<f64>>>()?
+        let [red, green, blue, alpha] = csscolorparser::parse(text).ok()?.to_rgba8();
+        let bgr = u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16);
+        return Some(mix(base, bgr, (u32::from(alpha) * 100 + 127) / 255));
     } else {
         value
             .as_array()?
@@ -264,9 +257,7 @@ pub fn install(path: &Path) -> Result<Imported, String> {
 }
 
 struct Layer {
-    bgra: Vec<u8>,
-    width: i32,
-    height: i32,
+    image: Artwork,
     alignment: String,
     tiling: String,
     size: String,
@@ -275,38 +266,34 @@ fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer>
     let images = &theme["images"];
     let properties = &theme["properties"];
     let mut layers = Vec::new();
-    let mut add = |asset: &str, alignment: &str, tiling: &str, size: &str| {
-        let Ok(entry) = archive.by_name(asset) else {
+    let mut budget = 48 << 20;
+    let mut add = |asset: &Value, alignment: &str, tiling: &str, size: &str| {
+        let decoded = if let Some(path) = asset.as_str() {
+            let Ok(entry) = archive.by_name(path.trim_start_matches('/')) else {
+                return;
+            };
+            const MAX_IMAGE: u64 = 4 << 20;
+            let mut bytes = Vec::new();
+            if entry.take(MAX_IMAGE + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > MAX_IMAGE
+            {
+                return;
+            }
+            theme_artwork::decode(path, &bytes, budget)
+        } else {
+            theme_artwork::gradient(asset)
+        };
+        let Some(image) = decoded.filter(|image| image.bytes() <= budget) else {
             return;
         };
-        const MAX_IMAGE: u64 = 4 << 20;
-        let mut bytes = Vec::new();
-        if entry.take(MAX_IMAGE + 1).read_to_end(&mut bytes).is_err()
-            || bytes.len() as u64 > MAX_IMAGE
-        {
-            return;
-        }
-        let Ok(mut reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
-        else {
-            return;
+        budget -= image.bytes();
+        let size = if asset.is_object() && size == "auto" {
+            "100% 100%"
+        } else {
+            size
         };
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(2048);
-        limits.max_alloc = Some(16 << 20);
-        reader.limits(limits);
-        let Ok(image) = reader.decode() else {
-            return;
-        };
-        let (width, height) = (image.width() as i32, image.height() as i32);
-        let mut bgra = image.into_rgba8().into_raw();
-        for pixel in bgra.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
         layers.push(Layer {
-            bgra,
-            width,
-            height,
+            image,
             alignment: alignment.into(),
             tiling: tiling.into(),
             size: size.into(),
@@ -321,20 +308,63 @@ fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer>
                 .unwrap_or(default)
         };
         for (index, layer) in backgrounds.iter().take(6).enumerate().rev() {
-            if let Some(asset) = layer.as_str() {
-                add(
-                    asset,
-                    prop("additional_backgrounds_alignment", index, "right top"),
-                    prop("additional_backgrounds_tiling", index, "no-repeat"),
-                    prop("additional_backgrounds_size", index, "auto"),
-                );
-            }
+            add(
+                layer,
+                prop("additional_backgrounds_alignment", index, "right top"),
+                prop("additional_backgrounds_tiling", index, "no-repeat"),
+                prop("additional_backgrounds_size", index, "auto"),
+            );
         }
     }
-    if let Some(frame) = images["theme_frame"].as_str() {
-        add(frame, "right top", "no-repeat", "auto");
+    if !images["theme_frame"].is_null() {
+        add(&images["theme_frame"], "right top", "no-repeat", "auto");
     }
     layers
+}
+
+pub const ARTWORK_TIMER: usize = 0xC072;
+const TOOLBAR_BOTTOM: windows_sys::core::PCWSTR = windows_sys::w!("CoveThemeToolbarBottom");
+
+pub unsafe fn set_toolbar_edge(hwnd: isize, control: isize, padding: i32) {
+    use windows_sys::Win32::{
+        Foundation::RECT, Graphics::Gdi::MapWindowPoints, UI::WindowsAndMessaging::*,
+    };
+    let mut edge: RECT = std::mem::zeroed();
+    if GetWindowRect(control, &mut edge) != 0 {
+        MapWindowPoints(0, hwnd, (&mut edge as *mut RECT).cast(), 2);
+        SetPropW(hwnd, TOOLBAR_BOTTOM, (edge.bottom + padding) as isize);
+    }
+}
+pub unsafe fn toolbar_bottom(hwnd: isize) -> i32 {
+    let height = windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, TOOLBAR_BOTTOM) as i32;
+    if height > 0 {
+        height
+    } else {
+        107
+    }
+}
+pub fn animation_stamp() -> Option<u64> {
+    ARTWORK.with(|state| {
+        let state = state.borrow();
+        let art = state.as_ref()?;
+        let elapsed = art.started.elapsed();
+        let mut frames = art
+            .layers
+            .iter()
+            .filter(|layer| layer.image.animating(elapsed));
+        let first = frames.next()?.image.frame(elapsed).0 as u64;
+        Some(frames.fold(first, |stamp, layer| {
+            stamp * 193 + layer.image.frame(elapsed).0 as u64
+        }))
+    })
+}
+pub unsafe fn arm_animation(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if animation_stamp().is_some() && IsIconic(hwnd) == 0 {
+        SetTimer(hwnd, ARTWORK_TIMER, 33, None);
+    } else {
+        KillTimer(hwnd, ARTWORK_TIMER);
+    }
 }
 
 pub unsafe fn paint_header(
@@ -349,10 +379,10 @@ pub unsafe fn paint_header(
     };
     ARTWORK.with(|state| {
         let art = state.borrow();
-        let Some((_, _, layers)) = art.as_ref() else {
+        let Some(art) = art.as_ref() else {
             return false;
         };
-        if layers.is_empty() {
+        if art.layers.is_empty() {
             return false;
         }
         let root = GetAncestor(hwnd, GA_ROOT);
@@ -360,6 +390,11 @@ pub unsafe fn paint_header(
         let mut origin: POINT = std::mem::zeroed();
         GetClientRect(root, &mut available);
         MapWindowPoints(hwnd, root, &mut origin, 1);
+        let height = toolbar_bottom(root).min(available.bottom);
+        let bottom = rect.bottom.min(height - origin.y);
+        if available.right <= 0 || bottom <= rect.top {
+            return false;
+        }
         let mut graphics = std::ptr::null_mut();
         if GdipCreateFromHDC(dc, &mut graphics) != 0 {
             return false;
@@ -369,20 +404,22 @@ pub unsafe fn paint_header(
             rect.left,
             rect.top,
             rect.right - rect.left,
-            rect.bottom - rect.top,
+            bottom - rect.top,
             CombineModeIntersect,
         );
         let width = available.right;
-        let height = 41;
-        for layer in layers {
+        let elapsed = art.started.elapsed();
+        for layer in &art.layers {
+            let image = &layer.image;
+            let (_, pixels) = image.frame(elapsed);
             let mut bitmap = std::ptr::null_mut();
             const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
             if GdipCreateBitmapFromScan0(
-                layer.width,
-                layer.height,
-                layer.width * 4,
+                image.width,
+                image.height,
+                image.width * 4,
                 PIXEL_FORMAT_32BPP_ARGB,
-                layer.bgra.as_ptr(),
+                pixels.as_ptr(),
                 &mut bitmap,
             ) != 0
             {
@@ -390,10 +427,10 @@ pub unsafe fn paint_header(
             }
             let scale = match layer.size.as_str() {
                 "cover" => {
-                    (width as f32 / layer.width as f32).max(height as f32 / layer.height as f32)
+                    (width as f32 / image.width as f32).max(height as f32 / image.height as f32)
                 }
                 "contain" => {
-                    (width as f32 / layer.width as f32).min(height as f32 / layer.height as f32)
+                    (width as f32 / image.width as f32).min(height as f32 / image.height as f32)
                 }
                 _ => 1.0,
             };
@@ -414,8 +451,8 @@ pub unsafe fn paint_header(
                     .round()
                     .clamp(1.0, 16384.0) as i32
             };
-            let image_width = dimension(dimensions.next(), width, layer.width);
-            let image_height = dimension(dimensions.next(), height, layer.height);
+            let image_width = dimension(dimensions.next(), width, image.width);
+            let image_height = dimension(dimensions.next(), height, image.height);
             let has = |keyword| {
                 layer
                     .alignment

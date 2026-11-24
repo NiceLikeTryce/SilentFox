@@ -209,7 +209,7 @@ pub const LABELS: [&str; 23] = [
     "Import Firefox theme…",
     "Homepage",
     "Inline address autocomplete",
-    "Search Firefox themes…",
+    "Search Firefox themes",
     "Remove active imported theme…",
 ];
 pub const GROUP: [usize; 23] = [
