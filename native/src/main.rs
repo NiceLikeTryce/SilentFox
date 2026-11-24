@@ -637,6 +637,9 @@ impl Browser {
         );
         self.panel.add.set_enabled(!self.installing.get());
         self.update_extension_switches();
+        if self.surface.screen.get() == Screen::Home {
+            self.surface.reveal_home();
+        }
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -707,8 +710,13 @@ impl Browser {
         }
     }
     fn redraw(&self) {
+        let target = if self.surface.screen.get() == Screen::Home {
+            self.surface.home.handle
+        } else {
+            self.canvas.handle
+        };
         unsafe {
-            InvalidateRect(self.canvas.handle.hwnd().unwrap() as isize, ptr::null(), 0);
+            InvalidateRect(target.hwnd().unwrap() as isize, ptr::null(), 0);
         }
     }
     fn toggle_fullscreen(&self) {
@@ -2991,6 +2999,7 @@ struct BrowserWindow {
     app: Rc<Browser>,
     events: nwg::EventHandler,
     paint: nwg::RawEventHandler,
+    home_paint: nwg::RawEventHandler,
     toolbar: nwg::RawEventHandler,
     edit_frame: nwg::RawEventHandler,
     addon_search_frame: nwg::RawEventHandler,
@@ -3003,6 +3012,7 @@ impl Drop for BrowserWindow {
         nwg::unbind_event_handler(&self.events);
         for handler in [
             &self.paint,
+            &self.home_paint,
             &self.toolbar,
             &self.edit_frame,
             &self.addon_search_frame,
@@ -3312,12 +3322,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             return Some(1);
                         }
                         let home_background = |dc, rect| {
-                            a.surface.paint_home_behind(
-                                a.canvas.handle.hwnd().unwrap() as isize,
-                                item.hwndItem,
-                                dc,
-                                rect,
-                            );
+                            a.surface.paint_home_behind(item.hwndItem, dc, rect);
                         };
                         if a.panel
                             .more
@@ -3539,11 +3544,32 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             }
         })?;
     let a = app.clone();
+    let home_paint =
+        nwg::bind_raw_event_handler(&app.surface.home.handle, 0x10006, move |raw, msg, w, l| {
+            match msg {
+                WM_PAINT => {
+                    unsafe { a.surface.paint(raw as isize, a.window.size().0) };
+                    Some(0)
+                }
+                WM_ERASEBKGND => Some(1),
+                WM_COMMAND | WM_DRAWITEM => Some(unsafe {
+                    SendMessageW(a.window.handle.hwnd().unwrap() as isize, msg, w, l)
+                }),
+                _ => None,
+            }
+        })?;
+    let a = app.clone();
     let loading_since = Cell::new(None);
     let paint = nwg::bind_raw_event_handler(&app.canvas.handle, 0x10001, move |raw, msg, w, l| {
         let hwnd = raw as isize;
         match msg {
             WM_PAINT => {
+                if a.surface.screen.get() == Screen::Home {
+                    unsafe {
+                        windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
+                    }
+                    return Some(0);
+                }
                 if a.surface.screen.get() != Screen::Web {
                     unsafe { a.surface.paint(hwnd, a.window.size().0) };
                     return Some(0);
@@ -3882,6 +3908,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         app,
         events,
         paint,
+        home_paint,
         toolbar,
         edit_frame,
         addon_search_frame,

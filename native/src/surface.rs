@@ -18,6 +18,7 @@ pub enum Screen {
 }
 pub struct Surface {
     pub screen: Cell<Screen>,
+    pub home: nwg::ExternCanvas,
     pub category: Cell<usize>,
     pub filter: nwg::TextInput,
     search_clip: chrome::SearchClip,
@@ -85,6 +86,12 @@ fn saved_engine_matches_the_address_hint_and_search_destination() {
 }
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
+        let mut home = nwg::ExternCanvas::default();
+        nwg::ExternCanvas::builder()
+            .parent(Some(w))
+            .flags(nwg::ExternCanvasFlags::NONE)
+            .ex_flags(WS_EX_COMPOSITED | WS_EX_CONTROLPARENT)
+            .build(&mut home)?;
         let search_clip = chrome::SearchClip::new(w, false)?;
         let mut filter = Default::default();
         nwg::TextInput::builder()
@@ -105,10 +112,13 @@ impl Surface {
             search_clip,
             settings_offset: Cell::new(0),
             max_offset: Cell::new(0),
-            tiles: buttons(&["Shortcut"; 24])?,
-            add: chrome::button(w, "Add shortcut")?,
-            customize: chrome::button(w, "Customize")?,
-            weather: chrome::button(w, "Set weather location")?,
+            tiles: (0..24)
+                .map(|_| chrome::button(home.handle, "Shortcut"))
+                .collect::<Result<Vec<_>, _>>()?,
+            add: chrome::button(home.handle, "Add shortcut")?,
+            customize: chrome::button(home.handle, "Customize")?,
+            weather: chrome::button(home.handle, "Set weather location")?,
+            home,
             background: Default::default(),
             logo: Bitmap::cove_logo(),
             brand_y: Cell::new(0),
@@ -119,15 +129,25 @@ impl Surface {
         })
     }
     pub fn layout(&self, screen: Screen, w: i32, h: i32, top: i32, p: &Prefs, tiles: &[Shortcut]) {
-        self.screen.set(screen);
+        let previous = self.screen.replace(screen);
         let home = screen == Screen::Home;
         let settings = screen == Screen::Settings;
+        if !home && previous == Screen::Home {
+            self.home.set_visible(false);
+        }
         self.customize.set_visible(home);
         self.weather.set_visible(home && p.show_weather);
         if home {
-            self.customize.set_position(w - 56, (h - 56).max(top + 2));
+            let size = (w.max(0) as u32, (h - top).max(0) as u32);
+            if self.home.position() != (0, top) {
+                self.home.set_position(0, top);
+            }
+            if self.home.size() != size {
+                self.home.set_size(size.0, size.1);
+            }
+            self.customize.set_position(w - 56, (h - top - 56).max(2));
             self.customize.set_size(40, 40);
-            self.weather.set_position(w - 212, top + 12);
+            self.weather.set_position(w - 212, 12);
             self.weather.set_size(196, 66);
             let mut background = self.background.borrow_mut();
             if background.0 != p.home_background {
@@ -141,7 +161,7 @@ impl Surface {
         let columns = ((w - 32) / 104).clamp(1, 8) as usize;
         let brand_y = ((h - top) * 16 / 100).clamp(46, 151);
         self.brand_y.set(brand_y);
-        let y = top + brand_y + 132;
+        let y = brand_y + 132;
         self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
         let cap = (columns * p.shortcut_rows).min(self.tiles.len());
@@ -158,14 +178,16 @@ impl Surface {
         };
         for (i, b) in self.tiles.iter().enumerate() {
             let on = home && i < n;
-            b.set_visible(on);
             if on {
                 let s = &tiles[i];
-                b.set_text(&s.name);
+                if b.text() != s.name {
+                    b.set_text(&s.name);
+                }
                 let (x, y) = tile_position(i);
                 b.set_position(x, y);
                 b.set_size(chrome::SHORTCUT_WIDTH, chrome::SHORTCUT_HEIGHT);
             }
+            b.set_visible(on);
         }
         self.add.set_visible(home && n < cap);
         if home && n < cap {
@@ -235,6 +257,32 @@ impl Surface {
             self.import.set_size(192, 34);
         }
     }
+    pub fn reveal_home(&self) {
+        let hwnd = self.home.handle.hwnd().unwrap() as isize;
+        unsafe {
+            let revealing = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0;
+            if revealing {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
+                );
+            }
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                0,
+                RDW_INVALIDATE
+                    | RDW_NOERASE
+                    | RDW_ALLCHILDREN
+                    | if revealing { RDW_UPDATENOW } else { 0 },
+            );
+        }
+    }
     fn place_search(
         &self,
         edit: &nwg::TextInput,
@@ -297,7 +345,8 @@ impl Surface {
         }
         EndPaint(h, &ps);
     }
-    pub unsafe fn paint_home_behind(&self, canvas: isize, control: isize, dc: isize, rect: RECT) {
+    pub unsafe fn paint_home_behind(&self, control: isize, dc: isize, rect: RECT) {
+        let canvas = self.home.handle.hwnd().unwrap() as isize;
         let mut backdrop: RECT = std::mem::zeroed();
         GetClientRect(canvas, &mut backdrop);
         MapWindowPoints(canvas, control, (&mut backdrop as *mut RECT).cast(), 2);

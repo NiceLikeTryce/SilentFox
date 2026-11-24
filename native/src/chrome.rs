@@ -51,24 +51,27 @@ pub unsafe fn blur_text_on_click(window: HWND, msg: &MSG) {
         SetFocus(window);
     }
 }
-pub fn button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
+pub fn button(
+    parent: impl Into<nwg::ControlHandle>,
+    name: &str,
+) -> Result<nwg::Button, nwg::NwgError> {
     build_button(
-        window,
+        parent.into(),
         name,
         nwg::ButtonFlags::VISIBLE | nwg::ButtonFlags::TAB_STOP,
     )
 }
 pub fn hidden_button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
-    build_button(window, name, nwg::ButtonFlags::TAB_STOP)
+    build_button(window.handle, name, nwg::ButtonFlags::TAB_STOP)
 }
 fn build_button(
-    window: &nwg::Window,
+    parent: nwg::ControlHandle,
     name: &str,
     flags: nwg::ButtonFlags,
 ) -> Result<nwg::Button, nwg::NwgError> {
     let mut b = nwg::Button::default();
     nwg::Button::builder()
-        .parent(window)
+        .parent(parent)
         .text(name)
         .flags(flags)
         .build(&mut b)?;
