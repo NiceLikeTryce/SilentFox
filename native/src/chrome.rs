@@ -171,6 +171,7 @@ fn style_edit_as(edit: &nwg::TextInput, margin: usize, style: EditStyle) {
 pub fn edit_background() -> u32 {
     white_text_background(crate::theme::current().field)
 }
+pub const EDIT_VIEWPORT_HEIGHT: u32 = 24;
 pub struct SearchClip {
     clip: nwg::ExternCanvas,
     frame: Option<(nwg::ExternCanvas, nwg::RawEventHandler)>,
@@ -264,10 +265,11 @@ impl SearchClip {
             (rect.left, rect.top)
         };
         let clip_width = (width - 24).max(1) as u32;
-        self.clip.set_position(x + 12, y + (height - 18) / 2 - 1);
-        self.clip.set_size(clip_width, 18);
-        // Keep the native EDIT's focus edges beyond its parent's visible area.
-        edit.set_position(-5, -6);
+        self.clip
+            .set_position(x + 12, y + (height - EDIT_VIEWPORT_HEIGHT as i32) / 2);
+        self.clip.set_size(clip_width, EDIT_VIEWPORT_HEIGHT);
+        // Clip the native EDIT's left and right focus edges.
+        edit.set_position(-5, -3);
         edit.set_size(clip_width + 10, 30);
     }
     pub fn set_visible(&self, visible: bool) {
@@ -518,6 +520,28 @@ unsafe extern "system" fn flat_edit(
                 ShowCaret(hwnd);
             }
             0
+        }
+        WM_PRINTCLIENT if blended && w != 0 => {
+            if draw_edit_text(hwnd, message, w, style) {
+                return 0;
+            }
+            let result = DefSubclassProc(hwnd, message, w, l);
+            let mut rect: RECT = zeroed();
+            GetClientRect(hwnd, &mut rect);
+            // The system paints a focus line in the first and last client rows.
+            // Restore the address-pill background there without clipping the text.
+            for y in [rect.top, rect.bottom - 1] {
+                fill_edit(
+                    hwnd,
+                    w as isize,
+                    &RECT {
+                        top: y,
+                        bottom: y + 1,
+                        ..rect
+                    },
+                );
+            }
+            result
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
         WM_SETTEXT if blended => {

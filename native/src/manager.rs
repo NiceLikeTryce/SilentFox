@@ -131,10 +131,11 @@ impl Panel {
             let width = (end - start - 85).max(58) as u32;
             self.search_host.set_position(start, HEADER + 12);
             self.search_host.set_size(width, 30);
-            self.search_clip.set_position(13, 5);
-            self.search_clip.set_size(width - 26, 20);
-            self.search.set_position(-5, -4);
-            self.search.set_size(width - 16, 28);
+            self.search_clip.set_position(13, 3);
+            self.search_clip
+                .set_size(width - 26, chrome::EDIT_VIEWPORT_HEIGHT);
+            self.search.set_position(-5, -3);
+            self.search.set_size(width - 16, 30);
             self.submit.set_position(end - 78, HEADER + 12);
             self.submit.set_size(78, 30);
         }

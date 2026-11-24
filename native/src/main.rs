@@ -441,10 +441,11 @@ impl Browser {
             left + 77 + gutter / 2
         };
         let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
-        self.address_host.set_position(address_x, 53);
-        self.address_host.set_size(width, 18);
+        self.address_host.set_position(address_x, 50);
+        self.address_host
+            .set_size(width, chrome::EDIT_VIEWPORT_HEIGHT);
         // Center the taller EDIT inside the clip to keep its system edge out of the pill.
-        self.address.set_position(-5, -6);
+        self.address.set_position(-5, -3);
         self.address.set_size(width + 10, 30);
         self.go.set_position(address_x + width as i32 + 9, 50);
         self.go.set_size(24, 24);
@@ -603,9 +604,9 @@ impl Browser {
         MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
         RECT {
             left: bounds.left - 8,
-            top: bounds.top - 7,
+            top: bounds.top - 4,
             right: bounds.right + 68,
-            bottom: bounds.bottom + 7,
+            bottom: bounds.bottom + 4,
         }
     }
     fn repaint_chrome(&self) {

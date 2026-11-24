@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
 };
 use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+const PROMPT_TEXT: windows_sys::core::PCWSTR = windows_sys::w!("CovePromptText");
 
 pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -232,6 +233,18 @@ fn themed_popup(win: &nwg::Window, primary: isize) -> Result<nwg::RawEventHandle
                 Some(if message == WM_ERASEBKGND { 1 } else { 0 })
             }
             WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
+            WM_MOUSEWHEEL => {
+                let child = WindowFromPoint(POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                });
+                if GetParent(child) == hwnd && GetPropW(child, PROMPT_TEXT) != 0 {
+                    SendMessageW(child, message, w, l);
+                    Some(0)
+                } else {
+                    None
+                }
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_CTLCOLORDLG => {
                 let dc = w as isize;
                 SetTextColor(dc, palette.panel_ink);
@@ -341,6 +354,28 @@ fn style_rich_text(input: &nwg::TextBox) {
         font: [0; 32],
     };
     unsafe {
+        SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            GetWindowLongW(hwnd, GWL_STYLE) & !(WS_BORDER | WS_VSCROLL | WS_HSCROLL) as i32,
+        );
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            GetWindowLongW(hwnd, GWL_EXSTYLE)
+                & !(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32,
+        );
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        SetPropW(hwnd, PROMPT_TEXT, 1);
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(prompt_wheel), 0x31, 0);
         SendMessageW(hwnd, WM_USER + 67, 0, palette.panel as isize); // EM_SETBKGNDCOLOR
         SendMessageW(
             hwnd,
@@ -348,6 +383,106 @@ fn style_rich_text(input: &nwg::TextBox) {
             4,
             (&format as *const CharFormat) as isize,
         ); // EM_SETCHARFORMAT, SCF_ALL
+    }
+}
+unsafe extern "system" fn prompt_wheel(
+    hwnd: isize,
+    message: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    remainder: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    if message == WM_MOUSEWHEEL {
+        let delta = (w >> 16) as i16 as isize + remainder as isize;
+        let lines = -(delta / 120) * 3;
+        if lines != 0 {
+            SendMessageW(hwnd, 0x00b6, 0, lines); // EM_LINESCROLL
+        }
+        SetWindowSubclass(hwnd, Some(prompt_wheel), id, (delta % 120) as usize);
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        RemovePropW(hwnd, PROMPT_TEXT);
+        RemoveWindowSubclass(hwnd, Some(prompt_wheel), id);
+    }
+    DefSubclassProc(hwnd, message, w, l)
+}
+fn prompt_area(owner: isize) -> RECT {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) != 0
+        {
+            monitor.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            }
+        }
+    }
+}
+fn size_prompt(owner: isize, window: &nwg::Window, width: u32, height: u32) {
+    window.set_size(width, height);
+    let area = prompt_area(owner);
+    unsafe {
+        let hwnd = window.handle.hwnd().unwrap() as isize;
+        let mut bounds: RECT = std::mem::zeroed();
+        let mut parent = area;
+        GetWindowRect(hwnd, &mut bounds);
+        GetWindowRect(owner, &mut parent);
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let x = ((parent.left + parent.right - width) / 2)
+            .clamp(area.left, (area.right - width).max(area.left));
+        let y = ((parent.top + parent.bottom - height) / 2)
+            .clamp(area.top, (area.bottom - height).max(area.top));
+        SetWindowPos(
+            hwnd,
+            0,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+fn prompt_text_height(
+    owner: &nwg::Window,
+    control: &nwg::TextBox,
+    width: i32,
+    reserved: i32,
+) -> i32 {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let area = prompt_area(owner.handle.hwnd().unwrap() as isize);
+    let hwnd = control.handle.hwnd().unwrap() as isize;
+    unsafe {
+        let mut bounds: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut bounds);
+        let pixels = (bounds.right - bounds.left).max(1);
+        let dc = GetDC(hwnd);
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        let previous = if font != 0 { SelectObject(dc, font) } else { 0 };
+        let mut metrics: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut metrics);
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        let line_height = (metrics.tmHeight + metrics.tmExternalLeading).max(16);
+        let lines = SendMessageW(hwnd, 0x00ba, 0, 0).max(1) as i32; // EM_GETLINECOUNT
+        let height = lines.saturating_mul(line_height).saturating_mul(width) / pixels + 12;
+        let maximum = (area.bottom - area.top) * width / pixels - reserved;
+        height.clamp(42, maximum.max(42))
     }
 }
 pub fn info(owner: &nwg::Window, title: &str, text: &str) {
@@ -364,24 +499,29 @@ fn message(
     text: &str,
     confirm: bool,
 ) -> Result<bool, nwg::NwgError> {
-    let lines = text
-        .lines()
-        .map(|line| line.chars().count().max(1).div_ceil(66))
-        .sum::<usize>();
-    let body_height = (24 * lines.clamp(2, 9)) as i32;
-    let w = window(owner, title, (495, body_height + 118))?;
+    let w = window(owner, title, (495, 160))?;
     let mut body = nwg::TextBox::default();
     nwg::TextBox::builder()
         .parent(&w)
         .position((16, 14))
-        .size((447, body_height))
+        .size((447, 42))
         .readonly(true)
         .flags(
-            nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::TAB_STOP,
+            nwg::TextBoxFlags::VISIBLE
+                | nwg::TextBoxFlags::AUTOVSCROLL
+                | nwg::TextBoxFlags::TAB_STOP,
         )
         .text(text)
         .build(&mut body)?;
     style_rich_text(&body);
+    let body_height = prompt_text_height(owner, &body, 447, 118);
+    body.set_size(447, body_height as u32);
+    size_prompt(
+        owner.handle.hwnd().unwrap() as isize,
+        &w,
+        495,
+        (body_height + 118) as u32,
+    );
     let yes = button(
         &w,
         if confirm { "Yes" } else { "OK" },
@@ -424,7 +564,6 @@ pub fn install(
 ) -> Result<bool, nwg::NwgError> {
     const WIDTH: u32 = 480;
     const COLLAPSED_HEIGHT: u32 = 146;
-    const DETAILS_HEIGHT: u32 = 105;
     const FOOTER_SPACE: i32 = 30 + 14;
     let w = window(
         owner,
@@ -445,7 +584,9 @@ pub fn install(
     nwg::TextBox::builder()
         .readonly(true)
         .flags(
-            nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::TAB_STOP,
+            nwg::TextBoxFlags::VISIBLE
+                | nwg::TextBoxFlags::AUTOVSCROLL
+                | nwg::TextBoxFlags::TAB_STOP,
         )
         .parent(&w)
         .position((18, 61))
@@ -464,6 +605,8 @@ pub fn install(
     let done = Cell::new(false);
     let primary_hwnd = primary.handle.hwnd().unwrap() as isize;
     style_rich_text(&details);
+    let details_height = prompt_text_height(owner, &details, 444, 180).max(58) as u32;
+    let owner_handle = owner.handle.hwnd().unwrap() as isize;
     let result = Rc::new(result);
     let done = Rc::new(done);
     let outcome = result.clone();
@@ -479,12 +622,15 @@ pub fn install(
         } else if ev == nwg::Event::OnButtonClick && id == more {
             let open = !height.get();
             height.set(open);
-            dialog.set_size(
+            size_prompt(
+                owner_handle,
+                &dialog,
                 WIDTH,
-                COLLAPSED_HEIGHT + if open { DETAILS_HEIGHT } else { 0 },
+                COLLAPSED_HEIGHT + if open { details_height + 28 } else { 0 },
             );
             let footer_y = dialog.size().1 as i32 - FOOTER_SPACE;
             details.set_position(18, 99);
+            details.set_size(444, (footer_y - 107).max(1) as u32);
             details.set_visible(open);
             for b in [&primary, &cancel] {
                 let (x, _) = b.position();
@@ -500,6 +646,68 @@ pub fn install(
     modal(owner, &w, &done, primary_hwnd);
     nwg::unbind_event_handler(&events);
     Ok(result.get())
+}
+
+#[cfg(test)]
+#[test]
+fn confirmation_and_install_details_are_borderless_and_can_scroll() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    thread_local! {
+        static PROBE: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn inspect(_: isize, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let dialog = GetActiveWindow();
+        let mut child = GetWindow(dialog, GW_CHILD);
+        let mut text = 0;
+        while child != 0 {
+            if GetPropW(child, PROMPT_TEXT) != 0 {
+                text = child;
+            }
+            let mut caption = [0u16; 24];
+            let count = GetWindowTextW(child, caption.as_mut_ptr(), caption.len() as i32);
+            if String::from_utf16_lossy(&caption[..count as usize]) == "Permissions" {
+                SendMessageW(child, BM_CLICK, 0, 0);
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        let before = SendMessageW(text, 0x00ce, 0, 0); // EM_GETFIRSTVISIBLELINE
+        SendMessageW(text, WM_MOUSEWHEEL, usize::from((-120i16) as u16) << 16, 0);
+        let after = SendMessageW(text, 0x00ce, 0, 0);
+        PROBE.set(
+            text != 0
+                && IsWindowVisible(text) != 0
+                && GetWindowLongW(text, GWL_STYLE) & (WS_BORDER | WS_HSCROLL | WS_VSCROLL) as i32
+                    == 0
+                && GetWindowLongW(text, GWL_EXSTYLE)
+                    & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32
+                    == 0
+                && SendMessageW(text, 0x00ba, 0, 0) >= 240
+                && after > before,
+        );
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+    }
+    nwg::init().unwrap();
+    nwg::Font::set_global_family("Segoe UI").unwrap();
+    let mut owner = nwg::Window::default();
+    nwg::Window::builder()
+        .title("Cove prompt test")
+        .size((540, 320))
+        .build(&mut owner)
+        .unwrap();
+    let permissions = (0..240)
+        .map(|line| format!("Read permission line {line}"))
+        .collect::<Vec<_>>();
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
+    assert!(!confirm(
+        &owner,
+        "Long confirmation",
+        &permissions.join("\r\n")
+    ));
+    assert!(PROBE.replace(false));
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
+    assert!(!install(&owner, "Preview extension", "Local test", &permissions).unwrap());
+    assert!(PROBE.get());
 }
 pub fn shortcut(
     owner: &nwg::Window,
