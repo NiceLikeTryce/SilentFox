@@ -8,6 +8,7 @@ mod tab_drag;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
+mod cookies;
 mod engine;
 mod icons;
 mod manager;
@@ -2897,6 +2898,15 @@ fn run() -> Result<(), nwg::NwgError> {
             if IsDialogMessageW(root, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+    }
+    if !private_window() {
+        drop(windows);
+        if let Ok(exe) = std::env::current_exe() {
+            let profile = exe.with_file_name("cove-web-profile");
+            if let Err(error) = cookies::clear_tracking(&profile) {
+                eprintln!("Could not clear Cove tracking cookies: {error}");
             }
         }
     }
