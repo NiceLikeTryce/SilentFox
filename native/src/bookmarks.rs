@@ -83,6 +83,20 @@ impl Bookmark {
             folders: Vec::new(),
         }
     }
+    pub fn with_page_title(mut self, title: &str) -> Self {
+        let title: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
+        if !title.is_empty() && title != self.url {
+            self.title = title;
+        }
+        self
+    }
     pub fn on_toolbar(&self) -> bool {
         self.folders.is_empty()
             || matches!(self.folders.as_slice(), [folder] if toolbar_root(folder))
@@ -168,16 +182,35 @@ pub fn change(
         }
     })
 }
-pub fn insert(folder: &Path, url: &Url, before: Option<&Url>) -> io::Result<Vec<Bookmark>> {
+pub fn update_default_title(
+    folder: &Path,
+    pending: &Bookmark,
+    title: &str,
+) -> io::Result<Vec<Bookmark>> {
     modify(folder, |items| {
-        if before == Some(url) {
+        if let Some(item) = items.iter_mut().find(|item| {
+            item.url == pending.url
+                && item.folders == pending.folders
+                && item.title == pending.title
+        }) {
+            *item = pending.clone().with_page_title(title);
+        }
+    })
+}
+pub fn insert(
+    folder: &Path,
+    bookmark: Bookmark,
+    before: Option<&Url>,
+) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        if before.is_some_and(|url| url.as_str() == bookmark.url) {
             return;
         }
         let bookmark = items
             .iter()
-            .position(|item| item.url == url.as_str() && item.on_toolbar())
+            .position(|item| item.url == bookmark.url && item.on_toolbar())
             .map(|index| items.remove(index))
-            .unwrap_or_else(|| Bookmark::from_url(url));
+            .unwrap_or(bookmark);
         let bookmark = Bookmark {
             folders: vec![],
             ..bookmark

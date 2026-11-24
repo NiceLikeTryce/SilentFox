@@ -30,6 +30,23 @@ pub fn button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgE
     }
     Result::Ok(b)
 }
+const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("CoveHoverPeer");
+const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabHighlighted");
+pub fn pair_hover(tab: &nwg::Button, close: &nwg::Button) {
+    let tab = tab.handle.hwnd().unwrap() as HWND;
+    let close = close.handle.hwnd().unwrap() as HWND;
+    unsafe {
+        SetPropW(tab, HOVER_PEER, close);
+        SetPropW(close, HOVER_PEER, tab);
+    }
+}
+unsafe fn repaint_hover(hwnd: HWND) {
+    InvalidateRect(hwnd, ptr::null(), 0);
+    let peer = GetPropW(hwnd, HOVER_PEER);
+    if peer != 0 {
+        InvalidateRect(peer, ptr::null(), 0);
+    }
+}
 unsafe extern "system" fn hover_button(
     hwnd: HWND,
     message: u32,
@@ -48,20 +65,35 @@ unsafe extern "system" fn hover_button(
             };
             if TrackMouseEvent(&mut event) != 0 {
                 SetWindowSubclass(hwnd, Some(hover_button), id, 1);
-                InvalidateRect(hwnd, ptr::null(), 0);
             }
+            repaint_hover(hwnd);
             if w & 1 == 0 {
                 return 0;
             }
         }
-        WM_MOUSEMOVE if w & 1 == 0 => return 0,
+        WM_MOUSEMOVE if w & 1 == 0 => {
+            // Moving a tab can leave a pending mouse tracker. Repaint the pair
+            // if its last rendered frame did not include the hover highlight.
+            let peer = GetPropW(hwnd, HOVER_PEER);
+            if peer != 0
+                && (GetPropW(hwnd, TAB_HIGHLIGHTED) == 0 || GetPropW(peer, TAB_HIGHLIGHTED) == 0)
+            {
+                repaint_hover(hwnd);
+            }
+            return 0;
+        }
         0x02A3 => {
             // WM_MOUSELEAVE
             SetWindowSubclass(hwnd, Some(hover_button), id, 0);
-            InvalidateRect(hwnd, ptr::null(), 0);
+            repaint_hover(hwnd);
         }
         WM_ERASEBKGND => return 1,
         WM_NCDESTROY => {
+            RemovePropW(hwnd, TAB_HIGHLIGHTED);
+            let peer = RemovePropW(hwnd, HOVER_PEER);
+            if peer != 0 {
+                RemovePropW(peer, HOVER_PEER);
+            }
             RemoveWindowSubclass(hwnd, Some(hover_button), id);
         }
         _ => {}
@@ -355,11 +387,13 @@ unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
     SendMessageW(hwnd, WM_PRINTCLIENT, dc as usize, flags);
     RestoreDC(dc, saved);
 }
-unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM, centered_hint: bool) -> bool {
-    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> bool {
+    let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
+    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
+        && (length != 0 || style != EditStyle::Blended as usize)
+    {
         return false;
     }
-    let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
     let mut text = vec![
         0u16;
         if length == 0 {
@@ -399,14 +433,21 @@ unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM, centered_hint
     if font != 0 {
         SelectObject(dc, font);
     }
-    SetTextColor(dc, 0x00ffffff);
+    SetTextColor(
+        dc,
+        if length == 0 && style == EditStyle::Blended as usize {
+            0x00c1bfbc
+        } else {
+            0x00ffffff
+        },
+    );
     SetBkMode(dc, TRANSPARENT as i32);
     DrawTextW(
         dc,
         text.as_ptr(),
         -1,
         &mut rect,
-        (if centered_hint && length == 0 {
+        (if style == EditStyle::CenteredHint as usize && length == 0 {
             DT_CENTER
         } else {
             DT_LEFT
@@ -475,11 +516,7 @@ unsafe extern "system" fn flat_edit(
             }
             0
         }
-        WM_PAINT | WM_PRINTCLIENT
-            if draw_unfocused_edit(hwnd, message, w, style == EditStyle::CenteredHint as usize) =>
-        {
-            0
-        }
+        WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
         WM_SETTEXT if blended => {
             let result = DefSubclassProc(hwnd, message, w, l);
             InvalidateRect(hwnd, ptr::null(), 0);
@@ -518,16 +555,18 @@ pub enum Face<'a> {
     AddonCategory(&'a str, bool),
     Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
-    Tab(&'a str, bool),
+    Tab(&'a str, bool, HWND),
     Glyph(&'a str),
     NewTab,
-    CloseTab,
+    CloseTab(bool, HWND),
     Bookmark(&'a str, Option<&'a crate::home_page::Bitmap>),
     BookmarkFolder(&'a str),
     FieldGlyph(&'a str),
     Caption(&'a str, bool),
     More,
     CenteredAction(&'a str),
+    Weather(&'a str),
+    Customize,
 }
 pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let b = CreateSolidBrush(color);
@@ -743,7 +782,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     if matches!(
         face,
         Face::Tab(..)
-            | Face::CloseTab
+            | Face::CloseTab(..)
             | Face::NewTab
             | Face::FieldGlyph(_)
             | Face::Bookmark(..)
@@ -769,16 +808,21 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let r = item.rcItem;
     let strip = matches!(
         face,
-        Face::Tab(..) | Face::NewTab | Face::CloseTab | Face::Caption(..)
+        Face::Tab(..) | Face::NewTab | Face::CloseTab(..) | Face::Caption(..)
     );
-    let closing = matches!(face, Face::CloseTab);
+    let closing = matches!(face, Face::CloseTab(..));
     let base = if matches!(face, Face::More) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
     } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
         crate::theme::mix(palette.panel, palette.panel_ink, 5)
     } else if matches!(
         face,
-        Face::Action(_) | Face::Tile(..) | Face::Preference(_) | Face::CenteredAction(_)
+        Face::Action(_)
+            | Face::Tile(..)
+            | Face::Preference(_)
+            | Face::CenteredAction(_)
+            | Face::Weather(_)
+            | Face::Customize
     ) {
         palette.panel
     } else if strip {
@@ -805,14 +849,16 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
-        Face::Tab(s, a) => (s, true, a),
+        Face::Tab(s, a, _) => (s, true, a),
         Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
+        Face::Weather(s) => (s, true, true),
+        Face::Customize => ("", false, true),
         Face::Preference(s) => (s, true, false),
         Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
         Face::Tile(s, _) => (s, true, false),
         Face::Glyph(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::NewTab => ("+", false, false),
-        Face::CloseTab => ("×", false, true),
+        Face::CloseTab(active, _) => ("×", false, active),
         Face::Bookmark(s, _) | Face::BookmarkFolder(s) => (s, true, false),
         Face::Caption(s, _) => (s, false, false),
         Face::More => ("", false, false),
@@ -826,6 +872,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.x < r.right
         && point.y >= r.top
         && point.y < r.bottom;
+    let tab = match face {
+        Face::Tab(_, _, peer) | Face::CloseTab(_, peer) => {
+            let mut other: RECT = zeroed();
+            GetWindowRect(peer, &mut other);
+            MapWindowPoints(0, item.hwndItem, (&mut other as *mut RECT).cast(), 2);
+            Some(RECT {
+                left: r.left.min(other.left),
+                right: r.right.max(other.right),
+                ..r
+            })
+        }
+        _ => None,
+    };
     if matches!(face, Face::More) {
         let x = (r.left + r.right) / 2 - 1;
         let y = (r.top + r.bottom) / 2 - 1;
@@ -915,13 +974,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     SelectObject(dc, brush);
     let outline = CreatePen(PS_SOLID, 1, if selected { 0x004e3e31 } else { shade });
     SelectObject(dc, outline);
-    // The selected tab and its independently clickable close button share a capsule.
-    let left = if closing { r.left - 26 } else { r.left + 1 };
-    let right = if selected && !closing && strip {
-        r.right + 26
-    } else {
-        r.right - 1
-    };
     let interacted = hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
     if over_home {
         if !matches!(face, Face::Tile(..)) {
@@ -931,7 +983,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 r.top + 1,
                 r.right - r.left - 2,
                 r.bottom - r.top - 2,
-                shade,
+                if interacted {
+                    crate::theme::mix(shade, palette.ink, 18)
+                } else {
+                    shade
+                },
                 128,
                 true,
             );
@@ -948,23 +1004,63 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 shade,
             );
         }
-    } else if artwork && matches!(face, Face::Tab(..) | Face::CloseTab) {
-        let width = r.right - r.left;
-        if selected && !closing && width > 28 {
-            let indicator = width.min(38);
-            let x = (r.left + r.right - indicator) / 2;
-            capsule(dc, x, r.bottom - 4, indicator, 2, palette.tab_ink);
+    } else if let Some(tab) = tab {
+        let width = tab.right - tab.left;
+        let height = tab.bottom - tab.top - 4;
+        let tab_hover = PtInRect(&tab, point) != 0;
+        if tab_hover {
+            SetPropW(item.hwndItem, TAB_HIGHLIGHTED, 1);
+        } else {
+            RemovePropW(item.hwndItem, TAB_HIGHLIGHTED);
         }
-        if interacted && !closing {
-            capsule_alpha(
+        if artwork {
+            if tab_hover {
+                capsule_alpha(
+                    dc,
+                    tab.left + 1,
+                    tab.top + 2,
+                    width - 2,
+                    height,
+                    palette.tab_ink,
+                    34,
+                    true,
+                );
+            }
+            if selected {
+                let indicator = width.min(38);
+                capsule(
+                    dc,
+                    (tab.left + tab.right - indicator) / 2,
+                    tab.bottom - 4,
+                    indicator,
+                    2,
+                    palette.tab_ink,
+                );
+            }
+        } else if selected {
+            let border = crate::theme::mix(palette.selected, palette.selected_ink, 21);
+            let surface = if tab_hover {
+                crate::theme::mix(palette.selected, palette.selected_ink, 12)
+            } else {
+                palette.selected
+            };
+            capsule(dc, tab.left + 1, tab.top + 2, width - 2, height, border);
+            capsule(
                 dc,
-                r.left + 1,
-                r.top + 2,
+                tab.left + 2,
+                tab.top + 3,
+                width - 4,
+                height - 2,
+                surface,
+            );
+        } else if tab_hover {
+            capsule(
+                dc,
+                tab.left + 1,
+                tab.top + 2,
                 width - 2,
-                r.bottom - r.top - 4,
-                palette.tab_ink,
-                30,
-                true,
+                height,
+                crate::theme::mix(base, palette.tab_ink, 17),
             );
         }
     } else if artwork || field_glyph {
@@ -981,17 +1077,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             );
         }
     } else {
-        if matches!(face, Face::Tab(..) | Face::CloseTab) {
-            let height = r.bottom - r.top - 4;
-            if selected {
-                let border = crate::theme::mix(palette.selected, palette.selected_ink, 21);
-                capsule(dc, left, r.top + 2, right - left, height, border);
-                capsule(dc, left + 1, r.top + 3, right - left - 2, height - 2, shade);
-            } else {
-                capsule(dc, left, r.top + 2, right - left, height, shade);
+        RoundRect(dc, r.left + 1, r.top + 1, r.right - 1, r.bottom - 1, 24, 24);
+    }
+    if let Face::Weather(label) = face {
+        if let Some((temperature, rest)) = label.split_once("  ·  ") {
+            if let Some((conditions, location)) = rest.split_once("  ·  ") {
+                let city = location.split(',').next().unwrap_or(location);
+                let details = format!("{temperature}  ·  {conditions}");
+                draw_weather_text(dc, r, city, &details, palette.panel_ink);
+                RestoreDC(dc, saved);
+                DeleteObject(brush);
+                DeleteObject(outline);
+                return;
             }
-        } else {
-            RoundRect(dc, left, r.top + 1, right, r.bottom - 1, 24, 24);
         }
     }
     let font = CreateFontW(
@@ -1047,8 +1145,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     };
     if closing && (hover || item.itemState & ODS_SELECTED != 0) {
         let side = (r.right - r.left - 7).clamp(12, 22);
-        let x = (r.left + r.right - side) / 2 - 3;
-        let y = (r.top + r.bottom - side) / 2 + 1;
+        let x = (r.left + r.right - side) / 2;
+        let y = (r.top + r.bottom - side) / 2;
         let highlight = crate::theme::mix(palette.selected, palette.selected_ink, 35);
         capsule(dc, x, y, side, side, white_text_background(highlight));
         ink = 0x00ffffff;
@@ -1065,7 +1163,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Glyph("⊞") => Some(Icon::Extensions),
         Face::FieldGlyph("★") => Some(Icon::Saved),
         Face::FieldGlyph("☆") => Some(Icon::Star),
-        Face::CloseTab => Some(Icon::Close),
+        Face::CloseTab(..) => Some(Icon::Close),
+        Face::NewTab => Some(Icon::Plus),
+        Face::Customize => Some(Icon::Pencil),
         Face::Bookmark(..) => Some(Icon::Globe),
         Face::BookmarkFolder(_) => Some(Icon::Folder),
         _ => None,
@@ -1089,8 +1189,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let drawn = favicon
         || icon.is_some_and(|shape| {
             let mut bounds = r;
-            if shape == Icon::Close {
-                OffsetRect(&mut bounds, -3, 1);
+            if matches!(face, Face::NewTab) {
+                InflateRect(&mut bounds, -3, -6);
+            } else if matches!(face, Face::Customize) {
+                InflateRect(&mut bounds, -3, -5);
             }
             shape.paint(dc, bounds, ink)
         });
@@ -1144,7 +1246,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     }
     let text = if drawn && !label { "" } else { text };
     if let Face::Tile(name, icon) = face {
-        let side = ((r.bottom - r.top) * 3 / 5).min(r.right - r.left - 6);
+        let side = ((r.bottom - r.top) * 2 / 3).min(r.right - r.left - 6);
         let mid = (r.left + r.right) / 2;
         let mut badge = RECT {
             left: mid - side / 2,
@@ -1170,7 +1272,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         );
         let prev_font = SelectObject(dc, glyph);
         let mut picture = badge;
-        InflateRect(&mut picture, -6, -6);
+        InflateRect(&mut picture, -3, -3);
+        if hover {
+            capsule_alpha(
+                dc,
+                badge.left,
+                badge.top,
+                side,
+                side,
+                crate::theme::mix(palette.panel, palette.panel_ink, 22),
+                180,
+                true,
+            );
+        }
         let pictured = if name == "Add shortcut" {
             Icon::Plus.paint(dc, badge, ink)
         } else {
@@ -1214,7 +1328,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         content.top = badge.bottom + 2;
         SetTextColor(dc, palette.panel_ink);
     }
-    let left_aligned = label && !matches!(face, Face::Tile(..) | Face::CenteredAction(_));
+    let left_aligned = label
+        && !matches!(
+            face,
+            Face::Tile(..) | Face::CenteredAction(_) | Face::Weather(_)
+        );
     if left_aligned {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
@@ -1231,6 +1349,46 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     DeleteObject(font);
     DeleteObject(brush);
     DeleteObject(outline);
+}
+unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, details: &str, ink: u32) {
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, ink);
+    let mut top = r.top + (r.bottom - r.top) / 10;
+    for (text, size, weight, part) in [(city, 13, 400, 3), (details, 17, 600, 4)] {
+        let height = (r.bottom - r.top) * part / 10;
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let previous = SelectObject(dc, font);
+        DrawTextW(
+            dc,
+            wide(text).as_ptr(),
+            -1,
+            &mut RECT {
+                left: r.left + 18,
+                top,
+                right: r.right - 14,
+                bottom: top + height,
+            },
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, previous);
+        DeleteObject(font);
+        top += height;
+    }
 }
 const MENU_TAG: usize = 0x436f7665;
 pub unsafe fn measure_menu(l: isize) -> bool {

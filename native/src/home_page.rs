@@ -54,6 +54,11 @@ pub struct Bitmap {
     pixels: Vec<u8>,
 }
 impl Bitmap {
+    pub fn cove_logo() -> Option<Self> {
+        image::load_from_memory_with_format(include_bytes!("../../cove.ico"), ImageFormat::Ico)
+            .ok()
+            .map(|logo| Self::new(logo.into_rgba8()))
+    }
     fn new(image: RgbaImage) -> Self {
         let (width, height) = image.dimensions();
         let mut pixels = image.into_raw();
@@ -324,6 +329,7 @@ fn get_forecast(location: &Location) -> Result<Reading, String> {
 
 pub enum Event {
     Icons(Vec<(String, Option<Bitmap>)>),
+    BookmarkTitle(crate::bookmarks::Bookmark, String),
     Places(Result<Vec<Location>, String>),
     Forecast(Location, Result<Reading, String>),
 }
@@ -349,6 +355,31 @@ impl Default for PageData {
     }
 }
 impl PageData {
+    pub fn load_bookmark_title(
+        &self,
+        mark: crate::bookmarks::Bookmark,
+        addons: &Addons,
+        notice: nwg::NoticeSender,
+    ) {
+        let tx = self.tx.clone();
+        let addons = addons.clone();
+        std::thread::spawn(move || {
+            let Some(url) = crate::url_drop::parse(&mark.url) else {
+                return;
+            };
+            let Some(bytes) = icon_url(&client(4), &url, &url, &addons, 768 << 10) else {
+                return;
+            };
+            let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));
+            let selector = scraper::Selector::parse("head title").unwrap();
+            if let Some(title) = html.select(&selector).next() {
+                let title: String = title.text().collect();
+                if !title.trim().is_empty() && tx.send(Event::BookmarkTitle(mark, title)).is_ok() {
+                    notice.notice();
+                }
+            }
+        });
+    }
     pub fn load_icons<'a>(
         &self,
         sites: impl IntoIterator<Item = &'a str>,

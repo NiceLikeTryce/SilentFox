@@ -505,6 +505,7 @@ pub fn shortcut(
     owner: &nwg::Window,
     title: &str,
     old: Option<&Shortcut>,
+    use_host_default: bool,
 ) -> Result<Option<Shortcut>, nwg::NwgError> {
     let w = window(owner, title, (420, 214))?;
     let mut name = nwg::TextInput::default();
@@ -555,7 +556,7 @@ pub fn shortcut(
             Ok(u) => {
                 let n = name.text();
                 *r.borrow_mut() = Some(Shortcut {
-                    name: if n.trim().is_empty() {
+                    name: if use_host_default && n.trim().is_empty() {
                         u.host_str().unwrap_or("").to_owned()
                     } else {
                         n.trim().chars().take(100).collect()

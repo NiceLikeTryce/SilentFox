@@ -22,7 +22,6 @@ pub struct Prefs {
     pub autofill: bool,
     pub passwords: bool,
     pub recent_tiles: bool,
-    pub home_search: bool,
     pub home_background: crate::home_page::Background,
     pub show_weather: bool,
     pub weather_location: Option<crate::home_page::Location>,
@@ -62,7 +61,6 @@ impl Default for Prefs {
             autofill: false,
             passwords: false,
             recent_tiles: true,
-            home_search: true,
             home_background: Default::default(),
             show_weather: true,
             weather_location: None,
@@ -134,7 +132,7 @@ impl Prefs {
         Ok(p)
     }
     pub fn search_hint(&self) -> String {
-        format!("Search {}", ENGINES[self.search].0)
+        format!("Search with {} or enter address", ENGINES[self.search].0)
     }
     pub fn palette(&self) -> crate::theme::Palette {
         use crate::theme::*;
@@ -210,7 +208,7 @@ pub const LABELS: [&str; 23] = [
     "Tracking prevention",
     "Form autofill",
     "Offer to save passwords",
-    "Web search on new tabs",
+    "", // Keep the legacy settings indices stable.
     "Pinch to zoom",
     "Swipe to navigate",
     "Location requests",
@@ -279,7 +277,6 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         7 => p.tracking,
         8 => p.autofill as usize,
         9 => p.passwords as usize,
-        10 => p.home_search as usize,
         11 => p.pinch_zoom as usize,
         12 => p.swipe_navigation as usize,
         20 => p.inline_completion as usize,
@@ -298,7 +295,6 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         7 => p.tracking = v,
         8 => p.autofill = v != 0,
         9 => p.passwords = v != 0,
-        10 => p.home_search = v != 0,
         11 => p.pinch_zoom = v != 0,
         12 => p.swipe_navigation = v != 0,
         20 => p.inline_completion = v != 0,

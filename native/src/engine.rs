@@ -622,12 +622,15 @@ impl Tab {
                     a.VirtualKey(&mut key)?;
                     let ctrl =
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0;
+                    let shift =
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
                     if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                        && (key == 0x7a || ctrl && matches!(key, 0x4c | 0x54 | 0x57))
+                        && (key == 0x7a
+                            || ctrl
+                                && (matches!(key, 0x09 | 0x21 | 0x22 | 0x4c | 0x54 | 0x57)
+                                    || shift && matches!(key, 0x42 | 0x4f)))
                     {
                         a.SetHandled(true)?;
-                        let shift =
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
                         events.borrow().post(Event::Key(id, key, shift));
                     }
                 }
@@ -997,6 +1000,17 @@ impl Tab {
                     })
                 }
             }
+        }
+    }
+    pub fn muted(&self) -> Option<bool> {
+        let core = self.core.cast::<ICoreWebView2_8>().ok()?;
+        let mut muted = BOOL::default();
+        unsafe { core.IsMuted(&mut muted).ok()? };
+        Some(muted.as_bool())
+    }
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(core) = self.core.cast::<ICoreWebView2_8>() {
+            let _ = unsafe { core.SetIsMuted(muted) };
         }
     }
     pub fn step(&self, d: isize) {

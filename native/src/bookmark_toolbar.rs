@@ -1,4 +1,4 @@
-use crate::{bookmarks, chrome, dialogs, private_window, Browser, Screen, Shortcut};
+use crate::{bookmarks, chrome, dialogs, private_window, Browser, Shortcut};
 use native_windows_gui as nwg;
 use std::mem::zeroed;
 use url::Url;
@@ -80,6 +80,7 @@ impl Browser {
                 (10, "Open".into(), !self.busy.get()),
                 (11, "Open in New Tab".into(), !self.busy.get()),
                 (12, "Open in New Window".into(), true),
+                (16, "Open in New Private Window".into(), true),
                 (13, "Copy Link".into(), true),
                 (14, "Edit Bookmark…".into(), true),
                 (15, "Delete Bookmark".into(), true),
@@ -129,15 +130,16 @@ impl Browser {
             10 | 11 if !self.busy.get() => {
                 if let Ok(url) = Url::parse(&mark.url) {
                     if choice == 11 {
-                        self.new_tab(Screen::Web);
+                        self.open_link_tab(url, true);
+                    } else {
+                        self.navigate(url, None, false);
                     }
-                    self.navigate(url, None, false);
                 }
             }
-            12 => {
+            12 | 16 => {
                 let result = std::env::current_exe().and_then(|exe| {
                     let mut command = std::process::Command::new(exe);
-                    if private_window() {
+                    if choice == 16 || private_window() {
                         command.arg("--private-window");
                     }
                     command.arg(&mark.url).spawn()
@@ -212,11 +214,22 @@ impl Browser {
         } else {
             "Add Bookmark"
         };
-        let initial = old.as_ref().map(|mark| Shortcut {
-            name: mark.title.clone(),
-            url: mark.url.clone(),
-        });
-        match dialogs::shortcut(&self.window, title, initial.as_ref()) {
+        let initial = old
+            .as_ref()
+            .map(|mark| Shortcut {
+                name: mark.title.clone(),
+                url: mark.url.clone(),
+            })
+            .or_else(|| {
+                self.history
+                    .borrow()
+                    .get(self.position.get())
+                    .map(|url| Shortcut {
+                        name: String::new(),
+                        url: url.to_string(),
+                    })
+            });
+        match dialogs::shortcut(&self.window, title, initial.as_ref(), false) {
             Ok(Some(edited)) => {
                 let folders = old
                     .as_ref()
@@ -226,34 +239,69 @@ impl Browser {
                             vec!["Bookmarks Toolbar".into(), name.into()]
                         })
                     });
-                self.save_toolbar_bookmark(
-                    old.as_ref(),
-                    Some(bookmarks::Bookmark {
-                        url: edited.url,
-                        title: edited.name,
-                        folders,
-                    }),
-                );
+                let default_name = edited.name.is_empty();
+                let mark = if let Ok(url) = Url::parse(&edited.url) {
+                    if default_name {
+                        self.bookmark_draft(&url)
+                    } else {
+                        bookmarks::Bookmark {
+                            url: edited.url,
+                            title: edited.name,
+                            folders: Vec::new(),
+                        }
+                    }
+                } else {
+                    return;
+                };
+                let mark = bookmarks::Bookmark { folders, ..mark };
+                if self.save_toolbar_bookmark(old.as_ref(), Some(mark.clone())) && default_name {
+                    self.resolve_bookmark_title(mark);
+                }
             }
             Err(error) => dialogs::info(&self.window, title, &error.to_string()),
             Ok(None) => {}
         }
     }
 
-    fn save_toolbar_bookmark(
+    pub(super) fn bookmark_draft(&self, url: &Url) -> bookmarks::Bookmark {
+        let bookmark = bookmarks::Bookmark::from_url(url);
+        let current = self.current_web().map(|web| web.state());
+        match current {
+            Some((source, title, ..)) if source == url.as_str() => bookmark.with_page_title(&title),
+            _ => bookmark,
+        }
+    }
+    pub(super) fn resolve_bookmark_title(&self, mark: bookmarks::Bookmark) {
+        if private_window() {
+            return;
+        }
+        if Url::parse(&mark.url)
+            .is_ok_and(|url| bookmarks::Bookmark::from_url(&url).title == mark.title)
+        {
+            self.home_data
+                .load_bookmark_title(mark, &self.addons.borrow(), self.notice.sender());
+        }
+    }
+    pub(super) fn save_toolbar_bookmark(
         &self,
         old: Option<&bookmarks::Bookmark>,
         new: Option<bookmarks::Bookmark>,
-    ) {
+    ) -> bool {
         match std::env::current_exe()
             .and_then(|exe| bookmarks::change(exe.parent().unwrap(), old, new))
         {
-            Ok(saved) => self.refresh_toolbar_bookmarks(saved),
-            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+            Ok(saved) => {
+                self.refresh_toolbar_bookmarks(saved);
+                true
+            }
+            Err(error) => {
+                dialogs::info(&self.window, "Bookmarks", &error.to_string());
+                false
+            }
         }
     }
 
-    fn refresh_toolbar_bookmarks(&self, saved: Vec<bookmarks::Bookmark>) {
+    pub(super) fn refresh_toolbar_bookmarks(&self, saved: Vec<bookmarks::Bookmark>) {
         match self.show_bookmarks(saved) {
             Ok(()) => self.resize(),
             Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),

@@ -277,11 +277,6 @@ unsafe fn detach(
             .surface
             .settings_offset
             .set(source.surface.settings_offset.get());
-    } else if screen == Screen::Home {
-        destination
-            .surface
-            .search
-            .set_text(&source.surface.search.text());
     }
     if source.tabs.borrow()[index].manager {
         destination

@@ -6,6 +6,7 @@ mod dialogs;
 mod personalize;
 mod surface;
 mod tab_drag;
+mod tab_menu;
 mod theme;
 mod theme_artwork;
 mod theme_svg;
@@ -85,6 +86,7 @@ struct Tab {
     screen: Screen,
     web: Option<Rc<engine::Tab>>,
     button: nwg::Button,
+    close: nwg::Button,
     state: TabState,
     manager: bool,
 }
@@ -131,7 +133,6 @@ struct Browser {
     reload: nwg::Button,
     menu: nwg::Button,
     new_tab: nwg::Button,
-    close_tab: nwg::Button,
     minimize: nwg::Button,
     maximize: nwg::Button,
     quit: nwg::Button,
@@ -198,7 +199,6 @@ impl Browser {
             .parent(&address_host)
             .position((72, 10))
             .size((580, 30))
-            .placeholder_text(Some("HTTPS address or search keyword"))
             .build(&mut address)?;
         let button = |label: &str| chrome::button(&window, label);
         let mut canvas = Default::default();
@@ -217,7 +217,6 @@ impl Browser {
         let reload = button("Reload")?;
         let menu = button("Browser menu")?;
         let new_tab = button("New tab")?;
-        let close_tab = button("Close tab")?;
         let minimize = button("Minimize")?;
         let maximize = button("Maximize or restore")?;
         let quit = button("Close window")?;
@@ -230,8 +229,10 @@ impl Browser {
             web: None,
             manager: false,
             button: button("Start page")?,
+            close: button("Close tab")?,
             state: TabState::default(),
         };
+        chrome::pair_hover(&first.button, &first.close);
         chrome::style_window(&window, &address);
         let panel = manager::Panel::new(&window)?;
         let directory = std::env::current_exe()
@@ -249,6 +250,7 @@ impl Browser {
             dialogs::info(&window, "Settings", &e.to_string());
             Prefs::default()
         });
+        address.set_placeholder_text(Some(&prefs.search_hint()));
         theme::apply(&prefs);
         let surface = surface::Surface::new(&window)?;
         let completion =
@@ -291,7 +293,6 @@ impl Browser {
             reload,
             menu,
             new_tab,
-            close_tab,
             minimize,
             maximize,
             quit,
@@ -402,21 +403,17 @@ impl Browser {
         for (i, t) in tabs.iter().enumerate() {
             let shown = (first..first + visible).contains(&i);
             t.button.set_visible(shown);
+            t.close.set_visible(shown);
             if shown {
                 t.button.set_position(x, 0);
-                t.button.set_size(
-                    (width - if i == self.active.get() { 27 } else { 0 }) as u32,
-                    35,
-                );
-                if i == self.active.get() {
-                    self.close_tab.set_position(x + width - 27, 0);
-                    self.close_tab.set_size(27, 35);
-                }
+                t.button.set_size((width - 27) as u32, 36);
+                t.close.set_position(x + width - 27, 0);
+                t.close.set_size(27, 36);
                 x += width + 2;
             }
         }
         self.new_tab.set_position(x, 0);
-        self.new_tab.set_size(30, 35);
+        self.new_tab.set_size(30, 36);
         for (i, b) in [&self.minimize, &self.maximize, &self.quit]
             .iter()
             .enumerate()
@@ -613,7 +610,6 @@ impl Browser {
     fn repaint_chrome(&self) {
         use windows_sys::Win32::Graphics::Gdi::*;
         self.address_brush.borrow_mut().take();
-        self.surface.invalidate_search_backdrop();
         unsafe {
             RedrawWindow(
                 self.window.handle.hwnd().unwrap() as _,
@@ -946,6 +942,7 @@ impl Browser {
                 }
             }
             Event::Key(_, key, shift) if active => match key {
+                key if self.tab_bookmark_key(key as u16, shift) => {}
                 0x7a => self.toggle_fullscreen(),
                 0x4c => {
                     self.address.set_focus();
@@ -1121,6 +1118,13 @@ impl Browser {
                         unsafe {
                             InvalidateRect(button.handle.hwnd().unwrap() as _, ptr::null(), 0);
                         }
+                    }
+                }
+                home_page::Event::BookmarkTitle(mark, title) => {
+                    if let Ok(saved) = std::env::current_exe().and_then(|exe| {
+                        bookmarks::update_default_title(exe.parent().unwrap(), &mark, &title)
+                    }) {
+                        self.refresh_toolbar_bookmarks(saved);
                     }
                 }
                 home_page::Event::Places(Ok(locations)) if !locations.is_empty() => {
@@ -1601,6 +1605,9 @@ impl Browser {
         let r = std::env::current_exe().and_then(|p| Prefs::update(p.parent().unwrap(), change));
         match r {
             Ok(p) => {
+                if self.prefs.borrow().search != p.search {
+                    self.address.set_placeholder_text(Some(&p.search_hint()));
+                }
                 let theme_changed = {
                     let old = self.prefs.borrow();
                     old.toolbar_theme != p.toolbar_theme
@@ -1801,7 +1808,7 @@ impl Browser {
         });
     }
     fn edit_shortcut(&self, old: Option<Shortcut>) {
-        match dialogs::shortcut(&self.window, "Edit shortcut", old.as_ref()) {
+        match dialogs::shortcut(&self.window, "Edit shortcut", old.as_ref(), true) {
             Ok(Some(new)) => self.edit_pref(|p| {
                 if let Some(i) = old
                     .as_ref()
@@ -1997,15 +2004,28 @@ impl Browser {
                 }
             }
             url_drop::Destination::Bookmarks(before) => {
+                let new = !self
+                    .saved
+                    .borrow()
+                    .iter()
+                    .any(|mark| mark.on_toolbar() && mark.url == url.as_str());
+                let draft = self.bookmark_draft(&url);
                 let items = std::env::current_exe()
-                    .and_then(|exe| bookmarks::insert(exe.parent().unwrap(), &url, before.as_ref()))
+                    .and_then(|exe| {
+                        bookmarks::insert(exe.parent().unwrap(), draft.clone(), before.as_ref())
+                    })
                     .map_err(|error| error.to_string())
                     .and_then(|items| {
                         self.show_bookmarks(items)
                             .map_err(|error| error.to_string())
                     });
                 match items {
-                    Ok(()) => self.resize(),
+                    Ok(()) => {
+                        self.resize();
+                        if new {
+                            self.resolve_bookmark_title(draft);
+                        }
+                    }
                     Err(error) => {
                         dialogs::info(&self.window, "Add bookmark", &error);
                     }
@@ -2033,22 +2053,7 @@ impl Browser {
             }
         }
         drop(saved);
-        let mut bookmark = old
-            .clone()
-            .unwrap_or_else(|| bookmarks::Bookmark::from_url(&url));
-        if old.is_none() {
-            if let Some(title) = self
-                .current_web()
-                .map(|web| web.state().1)
-                .filter(|title| !title.trim().is_empty())
-            {
-                bookmark.title = title
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(256)
-                    .collect();
-            }
-        }
+        let mut bookmark = old.clone().unwrap_or_else(|| self.bookmark_draft(&url));
         let items = locations
             .iter()
             .enumerate()
@@ -2121,17 +2126,9 @@ impl Browser {
             bookmark.folders = folders.clone();
             Some(bookmark)
         };
-        let result = std::env::current_exe()
-            .and_then(|exe| bookmarks::change(exe.parent().unwrap(), old.as_ref(), new));
-        match result {
-            Ok(urls) => match self.show_bookmarks(urls) {
-                Ok(()) => self.resize(),
-                Err(e) => {
-                    dialogs::info(&self.window, "Bookmarks", &e.to_string());
-                }
-            },
-            Err(e) => {
-                dialogs::info(&self.window, "Bookmarks", &e.to_string());
+        if self.save_toolbar_bookmark(old.as_ref(), new.clone()) && old.is_none() {
+            if let Some(mark) = new {
+                self.resolve_bookmark_title(mark);
             }
         }
     }
@@ -2232,6 +2229,21 @@ impl Browser {
     fn add_tab(&self) {
         self.new_tab(Screen::Home)
     }
+    fn open_link_tab(&self, url: Url, activate: bool) {
+        if self.busy.get() {
+            return;
+        }
+        self.update_tab_strip(|| match self.append_tab(Screen::Web) {
+            Ok(index) => {
+                self.tabs.borrow_mut()[index].state.address = url.to_string();
+                if activate {
+                    self.select_tab(index);
+                }
+                self.queue_web_at(index, Destination::Address(url));
+            }
+            Err(error) => self.message(&error.to_string()),
+        });
+    }
     fn new_tab(&self, screen: Screen) {
         if self.busy.get() {
             return;
@@ -2243,6 +2255,8 @@ impl Browser {
     }
     fn append_tab(&self, screen: Screen) -> Result<usize, nwg::NwgError> {
         let button = chrome::button(&self.window, "Start page")?;
+        let close = chrome::button(&self.window, "Close tab")?;
+        chrome::pair_hover(&button, &close);
         let mut tabs = self.tabs.borrow_mut();
         tabs.push(Tab {
             pending: None,
@@ -2250,6 +2264,7 @@ impl Browser {
             web: None,
             manager: false,
             button,
+            close,
             state: TabState {
                 title: "Cove Native".into(),
                 page: Page::message(if screen == Screen::Web {
@@ -2892,7 +2907,12 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         info.ptMinTrackSize.y = 230;
                         Some(0)
                     }
-                    WM_CONTEXTMENU if a.bookmark_toolbar_context(w as isize, l) => Some(0),
+                    WM_CONTEXTMENU
+                        if a.tab_context(w as isize, l)
+                            || a.bookmark_toolbar_context(w as isize, l) =>
+                    {
+                        Some(0)
+                    }
                     WM_LBUTTONDOWN => {
                         let point = windows_sys::Win32::Foundation::POINT {
                             x: l as i16 as i32,
@@ -2903,16 +2923,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             return Some(0);
                         }
                         None
-                    }
-                    WM_CTLCOLOREDIT
-                        if a.surface.screen.get() == Screen::Home
-                            && a.surface.search.handle.hwnd().unwrap() as isize == l =>
-                    {
-                        Some(a.surface.paint_search_backdrop(
-                            a.canvas.handle.hwnd().unwrap() as isize,
-                            l,
-                            w as isize,
-                        ))
                     }
                     WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
@@ -3016,17 +3026,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         if a.surface.weather.handle.hwnd().unwrap() as isize == item.hwndItem {
                             chrome::draw_home(
                                 item,
-                                chrome::Face::Action(&a.surface.weather.text()),
+                                chrome::Face::Weather(&a.surface.weather.text()),
                                 home_background,
                             );
                             return Some(1);
                         }
                         if a.surface.customize.handle.hwnd().unwrap() as isize == item.hwndItem {
-                            chrome::draw_home(
-                                item,
-                                chrome::Face::CenteredAction("Customize"),
-                                home_background,
-                            );
+                            chrome::draw_home(item, chrome::Face::Customize, home_background);
                             return Some(1);
                         }
                         for (i, b) in a.surface.categories.iter().enumerate() {
@@ -3113,7 +3119,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         for (b, face) in [
                             (&a.new_tab, chrome::Face::NewTab),
-                            (&a.close_tab, chrome::Face::CloseTab),
                             (&a.minimize, chrome::Face::Caption("−", false)),
                             (
                                 &a.maximize,
@@ -3171,10 +3176,25 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         if let Ok(tabs) = a.tabs.try_borrow() {
                             for (i, t) in tabs.iter().enumerate() {
+                                let active = i == a.active.get();
+                                if t.close.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                    chrome::draw(
+                                        item,
+                                        chrome::Face::CloseTab(
+                                            active,
+                                            t.button.handle.hwnd().unwrap() as isize,
+                                        ),
+                                    );
+                                    return Some(1);
+                                }
                                 if t.button.handle.hwnd().unwrap() as isize == item.hwndItem {
                                     chrome::draw(
                                         item,
-                                        chrome::Face::Tab(&t.button.text(), i == a.active.get()),
+                                        chrome::Face::Tab(
+                                            &t.button.text(),
+                                            active,
+                                            t.close.handle.hwnd().unwrap() as isize,
+                                        ),
                                     );
                                     return Some(1);
                                 }
@@ -3253,7 +3273,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 a.redraw();
                 Some(0)
             }
-            WM_LBUTTONDOWN if a.surface.screen.get() != Screen::Web => {
+            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Settings => {
                 let point = windows_sys::Win32::Foundation::POINT {
                     x: l as i16 as i32,
                     y: (l >> 16) as i16 as i32,
@@ -3300,7 +3320,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.forward => a.history_step(1),
                 OnButtonClick if handle == a.reload => a.history_step(0),
                 OnButtonClick if handle == a.new_tab => a.add_tab(),
-                OnButtonClick if handle == a.close_tab => a.close_active_tab(),
                 OnKeyEnter if handle == a.address => a.enter(false),
                 OnButtonClick if handle == a.menu => a.open_menu(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
@@ -3369,6 +3388,15 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.surface.customize => a.customize_home(),
                 OnButtonClick if handle == a.surface.weather => a.open_weather(),
                 OnButtonClick => {
+                    let close = a
+                        .tabs
+                        .borrow()
+                        .iter()
+                        .position(|tab| tab.close.handle == handle);
+                    if let Some(index) = close {
+                        a.close_at(index);
+                        return;
+                    }
                     if let Some(i) = a.surface.categories.iter().position(|b| b.handle == handle) {
                         let previous = a.surface.category.replace(i);
                         a.surface.settings_offset.set(0);
@@ -3413,7 +3441,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         .find(|(_, b)| b.handle == handle)
                         .map(|(u, _)| u.clone());
                     if let Some(url) = bookmark {
-                        a.navigate(url, None, false);
+                        if unsafe {
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11)
+                        } < 0
+                        {
+                            a.open_link_tab(url, false);
+                        } else {
+                            a.navigate(url, None, false);
+                        }
                         return;
                     }
                     let folder = a
@@ -3614,25 +3649,23 @@ fn run() -> Result<(), nwg::NwgError> {
             if root == app.window.handle.hwnd().unwrap() as isize
                 && matches!(msg.message, WM_MBUTTONDOWN | WM_MBUTTONUP)
             {
-                let idx = app
-                    .tabs
-                    .borrow()
-                    .iter()
-                    .position(|t| {
-                        t.button
-                            .handle
-                            .hwnd()
-                            .is_some_and(|h| h as isize == msg.hwnd)
-                    })
-                    .or_else(|| {
-                        (app.close_tab.handle.hwnd().unwrap() as isize == msg.hwnd)
-                            .then_some(app.active.get())
-                    });
+                let idx = app.tabs.borrow().iter().position(|t| {
+                    [t.button.handle, t.close.handle]
+                        .iter()
+                        .any(|handle| handle.hwnd() == Some(msg.hwnd as _))
+                });
                 if msg.message == WM_MBUTTONDOWN {
                     middle_down = msg.hwnd;
                 } else if std::mem::take(&mut middle_down) == msg.hwnd {
                     if let Some(i) = idx {
                         app.close_at(i);
+                        continue;
+                    }
+                    let bookmark = app.bookmarks.borrow().iter().find_map(|(url, button)| {
+                        (button.handle.hwnd() == Some(msg.hwnd as _)).then(|| url.clone())
+                    });
+                    if let Some(url) = bookmark {
+                        app.open_link_tab(url, false);
                         continue;
                     }
                     if app.surface.screen.get() == Screen::Home {
@@ -3643,19 +3676,7 @@ fn run() -> Result<(), nwg::NwgError> {
                             .position(|b| b.handle.hwnd() == Some(msg.hwnd as _) && b.visible())
                             .and_then(|index| app.shortcut_url(index));
                         if let Some(url) = shortcut {
-                            app.update_tab_strip(|| match app.append_tab(Screen::Web) {
-                                Ok(index) => {
-                                    app.tabs.borrow_mut()[index].state.address = url.to_string();
-                                    app.queue_web_at(index, Destination::Address(url));
-                                }
-                                Err(error) => {
-                                    nwg::modal_error_message(
-                                        &app.window,
-                                        "Open shortcut",
-                                        &error.to_string(),
-                                    );
-                                }
-                            });
+                            app.open_link_tab(url, false);
                             continue;
                         }
                     }
@@ -3665,12 +3686,6 @@ fn run() -> Result<(), nwg::NwgError> {
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
                 let key = msg.wParam as u16;
-                if key == 13 && msg.hwnd == app.surface.search.handle.hwnd().unwrap() as isize {
-                    if let Ok(url) = app.resolve(&app.surface.search.text()) {
-                        app.navigate(url, None, false)
-                    }
-                    continue;
-                }
                 if key == 13 && msg.hwnd == app.panel.search.handle.hwnd().unwrap() as isize {
                     app.search_catalog();
                     continue;
@@ -3690,6 +3705,9 @@ fn run() -> Result<(), nwg::NwgError> {
                     continue;
                 }
                 if GetKeyState(VK_CONTROL as i32) < 0 {
+                    if app.tab_bookmark_key(key, GetKeyState(0x10) < 0) {
+                        continue;
+                    }
                     if key == 0x41 && GetKeyState(0x10) < 0 {
                         app.open_extensions();
                         continue;

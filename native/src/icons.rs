@@ -49,6 +49,7 @@ pub enum Icon {
     Close,
     CloseWindow,
     Plus,
+    Pencil,
 }
 impl Icon {
     fn segments(self) -> &'static [Segment] {
@@ -151,6 +152,18 @@ impl Icon {
             ],
             Self::Close | Self::CloseWindow => &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)],
             Self::Plus => &[M(5., 12.), L(19., 12.), M(12., 5.), L(12., 19.)],
+            Self::Pencil => &[
+                M(3., 21.),
+                L(4.5, 15.5),
+                L(16.5, 3.5),
+                C(17.5, 2.5, 19., 2.5, 20., 3.5),
+                L(20.5, 4.),
+                C(21.5, 5., 21.5, 6.5, 20.5, 7.5),
+                L(8.5, 19.5),
+                Z,
+                M(14.7, 5.3),
+                L(18.7, 9.3),
+            ],
         }
     }
     pub unsafe fn paint(self, dc: HDC, r: RECT, color: u32) -> bool {
@@ -177,9 +190,7 @@ impl Icon {
         } else {
             (r.left + r.right) as f32 / 2. - 12. * scale
         };
-        let y = (r.top + r.bottom) as f32 / 2.
-            - 12. * scale
-            - if self == Self::Close { scale } else { 0. };
+        let y = (r.top + r.bottom) as f32 / 2. - 12. * scale;
         let ok = GdipCreatePath(FillModeAlternate, &mut path) == 0
             && GdipCreatePen1(argb, 1.8 * scale, UnitPixel, &mut pen) == 0;
         if ok {

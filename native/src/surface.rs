@@ -19,7 +19,6 @@ pub enum Screen {
 pub struct Surface {
     pub screen: Cell<Screen>,
     pub category: Cell<usize>,
-    pub search: nwg::TextInput,
     pub filter: nwg::TextInput,
     search_clip: chrome::SearchClip,
     pub settings_offset: Cell<usize>,
@@ -29,7 +28,8 @@ pub struct Surface {
     pub customize: nwg::Button,
     pub weather: nwg::Button,
     background: RefCell<(Background, Option<Bitmap>)>,
-    search_backdrop: RefCell<Option<chrome::EditBackdrop>>,
+    logo: Option<Bitmap>,
+    brand_y: Cell<i32>,
     search_bounds: Cell<Option<RECT>>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
@@ -52,18 +52,11 @@ fn settings_sidebar(width: i32) -> i32 {
 
 #[cfg(test)]
 #[test]
-fn saved_engine_matches_the_start_page_hint_and_search_destination() {
-    nwg::init().unwrap();
-    let mut window = nwg::Window::default();
-    nwg::Window::builder()
-        .flags(nwg::WindowFlags::MAIN_WINDOW)
-        .build(&mut window)
-        .unwrap();
-    let surface = Surface::new(&window).unwrap();
+fn saved_engine_matches_the_address_hint_and_search_destination() {
     let profile = tempfile::tempdir().unwrap();
     assert_eq!(
         Prefs::load(profile.path()).unwrap().search_hint(),
-        "Search DuckDuckGo"
+        "Search with DuckDuckGo or enter address"
     );
     for (i, (name, host, parameter)) in [
         ("DuckDuckGo", "duckduckgo.com", "q"),
@@ -78,20 +71,9 @@ fn saved_engine_matches_the_start_page_hint_and_search_destination() {
         assert_eq!(choices(5)[i], name);
         Prefs::update(profile.path(), |p| set(p, 5, i)).unwrap();
         let prefs = Prefs::load(profile.path()).unwrap();
-        surface.layout(Screen::Home, 920, 650, 107, &prefs, &[]);
-        let mut cue = [0u16; 64];
-        unsafe {
-            SendMessageW(
-                surface.search.handle.hwnd().unwrap() as _,
-                windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
-                cue.as_mut_ptr() as _,
-                cue.len() as _,
-            );
-        }
-        let end = cue.iter().position(|c| *c == 0).unwrap();
         assert_eq!(
-            String::from_utf16_lossy(&cue[..end]),
-            format!("Search {name}")
+            prefs.search_hint(),
+            format!("Search with {name} or enter address")
         );
         let url = prefs.query("C++ & Rust");
         assert_eq!(url.host_str(), Some(host));
@@ -104,16 +86,11 @@ fn saved_engine_matches_the_start_page_hint_and_search_destination() {
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
         let search_clip = chrome::SearchClip::new(w, false)?;
-        let mut search = Default::default();
-        nwg::TextInput::builder()
-            .parent(search_clip.handle())
-            .build(&mut search)?;
         let mut filter = Default::default();
         nwg::TextInput::builder()
             .parent(search_clip.handle())
             .placeholder_text(Some("Find in Settings"))
             .build(&mut filter)?;
-        chrome::style_blended_edit(&search, 9);
         chrome::style_centered_edit(&filter, 9);
         let buttons = |names: &[&str]| {
             names
@@ -124,7 +101,6 @@ impl Surface {
         Ok(Self {
             screen: Cell::new(Screen::Web),
             category: Cell::new(0),
-            search,
             filter,
             search_clip,
             settings_offset: Cell::new(0),
@@ -134,7 +110,8 @@ impl Surface {
             customize: chrome::button(w, "Customize")?,
             weather: chrome::button(w, "Set weather location")?,
             background: Default::default(),
-            search_backdrop: Default::default(),
+            logo: Bitmap::cove_logo(),
+            brand_y: Cell::new(0),
             search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
@@ -148,10 +125,10 @@ impl Surface {
         self.customize.set_visible(home);
         self.weather.set_visible(home && p.show_weather);
         if home {
-            self.customize.set_position(w - 136, (h - 48).max(top + 2));
-            self.customize.set_size(117, 32);
-            self.weather.set_position(16, top + 13);
-            self.weather.set_size((w - 32).clamp(210, 352) as _, 36);
+            self.customize.set_position(w - 56, (h - 56).max(top + 2));
+            self.customize.set_size(40, 40);
+            self.weather.set_position(w - 212, top + 12);
+            self.weather.set_size(196, 66);
             let mut background = self.background.borrow_mut();
             if background.0 != p.home_background {
                 let image = match &p.home_background {
@@ -159,43 +136,42 @@ impl Surface {
                     _ => None,
                 };
                 *background = (p.home_background.clone(), image);
-                self.invalidate_search_backdrop();
             }
         }
-        let columns = ((w - 40) / 110).clamp(2, 6);
-        let width = (w - 32).min(columns * 110);
-        let left = (w - width) / 2;
-        let y = top + ((h - top) / 5).clamp(if p.show_weather { 58 } else { 25 }, 128);
-        self.search.set_visible(home && p.home_search);
-        self.search_clip
-            .set_visible(home && p.home_search || settings);
+        let columns = ((w - 32) / 104).clamp(1, 8) as usize;
+        let brand_y = ((h - top) * 16 / 100).clamp(46, 151);
+        self.brand_y.set(brand_y);
+        let y = top + brand_y + 132;
+        self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
-        if home && p.home_search {
-            self.search.set_placeholder_text(Some(&p.search_hint()));
-            self.place_search(&self.search, left, y, width, 36, top);
-        }
-        let cap = (columns as usize * p.shortcut_rows).min(self.tiles.len());
+        let cap = (columns * p.shortcut_rows).min(self.tiles.len());
         let n = tiles.len().min(cap);
+        let total = n + usize::from(n < cap);
+        let tile_position = |i: usize| {
+            let row = i / columns;
+            let count = (total - row * columns).min(columns) as i32;
+            let column = (i % columns) as i32;
+            (
+                (w - count * 104) / 2 + column * 104 + 2,
+                y + row as i32 * 92,
+            )
+        };
         for (i, b) in self.tiles.iter().enumerate() {
             let on = home && i < n;
             b.set_visible(on);
             if on {
                 let s = &tiles[i];
                 b.set_text(&s.name);
-                b.set_position(
-                    left + (i as i32 % columns) * width / columns,
-                    y + 57 + (i as i32 / columns) * 70,
-                );
-                b.set_size((width / columns - 6) as _, 61);
+                let (x, y) = tile_position(i);
+                b.set_position(x, y);
+                b.set_size(100, 84);
             }
         }
         self.add.set_visible(home && n < cap);
         if home && n < cap {
-            self.add.set_position(
-                left + (n as i32 % columns) * width / columns,
-                y + 57 + (n as i32 / columns) * 70,
-            );
-            self.add.set_size((width / columns - 6) as _, 61);
+            let (x, y) = tile_position(n);
+            self.add.set_position(x, y);
+            self.add.set_size(100, 84);
         }
         let nav = settings_sidebar(w);
         let (left, right) = settings_column(w, nav);
@@ -213,6 +189,9 @@ impl Surface {
         }
         let term = self.filter.text().trim().to_lowercase();
         let matches = |i: usize| {
+            if LABELS[i].is_empty() {
+                return false;
+            }
             if term.is_empty() {
                 GROUP[i] == self.category.get()
             } else {
@@ -297,12 +276,7 @@ impl Surface {
             .search_rect(|v| (v as f32 * scale).round() as i32)
             .is_some_and(|rect| PtInRect(&rect, point) != 0)
         {
-            let edit = if self.screen.get() == Screen::Settings {
-                &self.filter
-            } else {
-                &self.search
-            };
-            SetFocus(edit.handle.hwnd().unwrap() as _);
+            SetFocus(self.filter.handle.hwnd().unwrap() as _);
             return true;
         }
         false
@@ -321,21 +295,6 @@ impl Surface {
             self.paint_contents(dc, r, w);
         }
         EndPaint(h, &ps);
-    }
-    pub fn invalidate_search_backdrop(&self) {
-        self.search_backdrop.borrow_mut().take();
-    }
-    pub unsafe fn paint_search_backdrop(&self, canvas: isize, edit: isize, dc: isize) -> isize {
-        chrome::EditBackdrop::paint(
-            &mut self.search_backdrop.borrow_mut(),
-            edit,
-            canvas,
-            dc,
-            |buffer, rect| {
-                self.paint_home_behind(canvas, edit, buffer, rect);
-                chrome::translucent_field(buffer, rect, false);
-            },
-        )
     }
     pub unsafe fn paint_home_behind(&self, canvas: isize, control: isize, dc: isize, rect: RECT) {
         let mut backdrop: RECT = std::mem::zeroed();
@@ -368,18 +327,17 @@ impl Surface {
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         if let Some(search) = self.search_rect(px) {
-            if home {
-                chrome::translucent_field(dc, search, true);
-            } else {
-                chrome::capsule(
-                    dc,
-                    search.left,
-                    search.top,
-                    search.right - search.left,
-                    search.bottom - search.top,
-                    chrome::edit_background(),
-                );
-            }
+            chrome::capsule(
+                dc,
+                search.left,
+                search.top,
+                search.right - search.left,
+                search.bottom - search.top,
+                chrome::edit_background(),
+            );
+        }
+        if home {
+            self.paint_brand(dc, r.right, px(self.brand_y.get()), px(68), px(15), px(38));
         }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {
@@ -439,5 +397,60 @@ impl Surface {
             );
         }
         RestoreDC(dc, saved);
+    }
+
+    unsafe fn paint_brand(&self, dc: HDC, width: i32, y: i32, side: i32, gap: i32, font_size: i32) {
+        let text = chrome::wide("Cove Native");
+        let font = CreateFontW(
+            -font_size,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            chrome::wide("Segoe UI").as_ptr(),
+        );
+        let saved = SaveDC(dc);
+        SelectObject(dc, font);
+        let mut size: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+        let logo_width = if self.logo.is_some() { side + gap } else { 0 };
+        let x = (width - logo_width - size.cx) / 2;
+        if let Some(logo) = &self.logo {
+            logo.paint(
+                dc,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + side,
+                    bottom: y + side,
+                },
+                false,
+            );
+        }
+        let mut label = RECT {
+            left: x + logo_width,
+            top: y,
+            right: width,
+            bottom: y + side,
+        };
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, crate::theme::current().panel_ink);
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut label,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        RestoreDC(dc, saved);
+        DeleteObject(font);
     }
 }
