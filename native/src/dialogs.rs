@@ -601,6 +601,12 @@ pub fn choose(
             "Search"
         }))
         .build(&mut search)?;
+    crate::chrome::style_edit(&search, 9);
+    let search_handle = search.handle.hwnd().unwrap() as isize;
+    let paint_search = nwg::bind_raw_event_handler(&w.handle, 0x10011, move |_, msg, w, l| {
+        (msg == WM_CTLCOLOREDIT && l == search_handle)
+            .then(|| unsafe { crate::paint_edit(w as isize) })
+    })?;
     let mut list = nwg::ListBox::<String>::default();
     nwg::ListBox::builder()
         .parent(&w)
@@ -641,6 +647,7 @@ pub fn choose(
     });
     modal(owner, &w, &done);
     nwg::unbind_event_handler(&h);
+    let _ = nwg::unbind_raw_event_handler(&paint_search);
     let value = result.borrow_mut().take();
     Ok(value)
 }

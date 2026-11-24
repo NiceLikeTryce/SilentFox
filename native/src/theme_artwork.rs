@@ -70,55 +70,42 @@ fn limits() -> image::Limits {
 
 pub fn decode(path: &str, bytes: &[u8], budget: usize) -> Option<Artwork> {
     if path.to_ascii_lowercase().ends_with(".svg") {
-        return svg(bytes, budget).map(Artwork::still);
+        return svg(bytes, budget);
     }
     let format = image::guess_format(bytes).ok()?;
-    if format == image::ImageFormat::Png {
-        let mut png =
-            image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits()).ok()?;
-        if png.is_apng().ok()? {
-            png.set_limits(limits()).ok()?;
-            let animation = png.apng().ok()?;
-            let repeat = match animation.loop_count() {
-                image::metadata::LoopCount::Infinite => None,
-                image::metadata::LoopCount::Finite(count) => Some(count.get()),
-            };
-            let mut frames: Vec<(Vec<u8>, Duration)> = Vec::new();
-            let mut total = Duration::ZERO;
-            let mut allocated = 0;
-            let mut dimensions = (0, 0);
-            for frame in animation.into_frames().take(MAX_FRAMES + 1) {
-                let frame = frame.ok()?;
-                allocated += frame.buffer().as_raw().len();
-                if allocated > budget || frames.len() == MAX_FRAMES {
-                    // Keep the first frame of very large animations.
-                    frames.truncate(1);
-                    return (!frames.is_empty()).then_some(Artwork {
-                        total: Duration::ZERO,
-                        frames,
-                        repeat: Some(1),
-                        width: dimensions.0 as i32,
-                        height: dimensions.1 as i32,
-                    });
+    let supported_size = |(width, height): (u32, u32)| {
+        u64::from(width) * u64::from(height) <= (budget / 4).min(MAX_PIXELS) as u64
+    };
+    match format {
+        image::ImageFormat::Png => {
+            let png =
+                image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits()).ok()?;
+            if png.is_apng().ok()? {
+                if !supported_size(png.dimensions()) {
+                    return None;
                 }
-                dimensions = frame.buffer().dimensions();
-                let (numerator, denominator) = frame.delay().numer_denom_ms();
-                let ms = (numerator as f64 / denominator.max(1) as f64).round() as u64;
-                total += Duration::from_millis(ms.clamp(20, 60_000));
-                frames.push((bgra(frame.into_buffer()), total));
+                return decode_frames(png.apng().ok()?, budget);
             }
-            return (!frames.is_empty()).then_some(Artwork {
-                total: if frames.len() > 1 {
-                    total
-                } else {
-                    Duration::ZERO
-                },
-                frames,
-                repeat,
-                width: dimensions.0 as i32,
-                height: dimensions.1 as i32,
-            });
         }
+        image::ImageFormat::Gif => {
+            let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            gif.set_limits(limits()).ok()?;
+            if !supported_size(gif.dimensions()) {
+                return None;
+            }
+            return decode_frames(gif, budget);
+        }
+        image::ImageFormat::WebP => {
+            let mut webp = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            webp.set_limits(limits()).ok()?;
+            if webp.has_animation() {
+                if !supported_size(webp.dimensions()) {
+                    return None;
+                }
+                return decode_frames(webp, budget);
+            }
+        }
+        _ => {}
     }
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits());
@@ -126,7 +113,43 @@ pub fn decode(path: &str, bytes: &[u8], budget: usize) -> Option<Artwork> {
     (image.as_raw().len() <= budget).then(|| Artwork::still(image))
 }
 
-fn svg(input: &[u8], budget: usize) -> Option<RgbaImage> {
+fn decode_frames<'a>(decoder: impl AnimationDecoder<'a>, budget: usize) -> Option<Artwork> {
+    let repeat = match decoder.loop_count() {
+        image::metadata::LoopCount::Infinite => None,
+        image::metadata::LoopCount::Finite(count) => Some(count.get()),
+    };
+    let mut frames = Vec::new();
+    let mut total = Duration::ZERO;
+    let mut allocated = 0;
+    let mut dimensions = (0, 0);
+    for frame in decoder.into_frames().take(MAX_FRAMES + 1) {
+        let frame = frame.ok()?;
+        allocated += frame.buffer().as_raw().len();
+        if allocated > budget || frames.len() == MAX_FRAMES {
+            frames.truncate(1);
+            total = Duration::ZERO;
+            break;
+        }
+        dimensions = frame.buffer().dimensions();
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let ms = (numerator as f64 / denominator.max(1) as f64).round() as u64;
+        total += Duration::from_millis(ms.clamp(20, 60_000));
+        frames.push((bgra(frame.into_buffer()), total));
+    }
+    (!frames.is_empty()).then_some(Artwork {
+        total: if frames.len() > 1 {
+            total
+        } else {
+            Duration::ZERO
+        },
+        frames,
+        repeat,
+        width: dimensions.0 as i32,
+        height: dimensions.1 as i32,
+    })
+}
+
+fn svg(input: &[u8], budget: usize) -> Option<Artwork> {
     if input.len() > 512 << 10 {
         return None;
     }
@@ -147,12 +170,56 @@ fn svg(input: &[u8], budget: usize) -> Option<RgbaImage> {
         .min(1.0);
     let width = (size.width() * scale).ceil() as u32;
     let height = (size.height() * scale).ceil() as u32;
-    if width as usize * height as usize > (budget / 4).min(MAX_PIXELS) {
+    let pixels = width as usize * height as usize;
+    if pixels == 0 || pixels > (budget / 4).min(MAX_PIXELS) {
         return None;
     }
+    if let Some(timeline) = crate::theme_svg::Timeline::read(text) {
+        // Bound the amount of XML we reparse when a theme first loads.
+        let work_limit = (8 << 20) / input.len().max(1);
+        let count = ((timeline.duration * 24.0).ceil() as usize)
+            .max(2)
+            .min(96)
+            .min(work_limit)
+            .min(budget / (pixels * 4));
+        if count >= 2 {
+            let mut frames = Vec::with_capacity(count);
+            let step = timeline.duration / count as f32;
+            for index in 0..count {
+                let time = if index + 1 == count && !timeline.looping {
+                    timeline.duration + 0.000001
+                } else {
+                    index as f32 * step
+                };
+                let xml = timeline.render_at(time);
+                let Some(frame) = resvg::usvg::Tree::from_str(&xml, &options)
+                    .ok()
+                    .and_then(|tree| render_svg(&tree, width, height, scale))
+                else {
+                    break;
+                };
+                frames.push((
+                    bgra(frame),
+                    Duration::from_secs_f32((index + 1) as f32 * step),
+                ));
+            }
+            if frames.len() == count {
+                return Some(Artwork {
+                    frames,
+                    width: width as i32,
+                    height: height as i32,
+                    total: Duration::from_secs_f32(timeline.duration),
+                    repeat: (!timeline.looping).then_some(1),
+                });
+            }
+        }
+    }
+    render_svg(&tree, width, height, scale).map(Artwork::still)
+}
+fn render_svg(tree: &resvg::usvg::Tree, width: u32, height: u32, scale: f32) -> Option<RgbaImage> {
     let mut buffer = resvg::tiny_skia::Pixmap::new(width, height)?;
     resvg::render(
-        &tree,
+        tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut buffer.as_mut(),
     );
@@ -362,6 +429,44 @@ fn parse_stop(value: &str, conic: bool) -> Option<(Option<f32>, [u8; 4])> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn decodes_animated_svg_and_gif() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+          <rect x="0" width="2" height="8" fill="#ff0000">
+            <animate attributeName="x" values="0;6" dur="1s" repeatCount="indefinite" />
+          </rect>
+        </svg>"##;
+        let art = decode("animated.svg", svg, 4096).unwrap();
+        let start = art.frame(Duration::ZERO).1;
+        let later = art.frame(Duration::from_millis(700)).1;
+        assert_eq!(&start[..4], &[0, 0, 255, 255]);
+        assert_eq!(&later[..4], &[0, 0, 0, 0]);
+        assert!(art.animating(Duration::from_secs(5)));
+
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
+        for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    RgbaImage::from_pixel(4, 4, image::Rgba(rgba)),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(150, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+        let art = decode("animated.gif", &gif, 1024).unwrap();
+        assert_eq!(&art.frame(Duration::ZERO).1[..4], &[0, 0, 255, 255]);
+        assert_eq!(
+            &art.frame(Duration::from_millis(150)).1[..4],
+            &[255, 0, 0, 255]
+        );
+    }
 
     #[test]
     fn svg_renders_without_resolving_linked_images() {

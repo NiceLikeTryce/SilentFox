@@ -7,6 +7,7 @@ mod surface;
 mod tab_drag;
 mod theme;
 mod theme_artwork;
+mod theme_svg;
 mod url_drop;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
@@ -415,13 +416,12 @@ impl Browser {
         } else {
             left + 77 + gutter / 2
         };
-        // The native EDIT may be re-themed by Windows. Its non-client edge lies
-        // outside this clipping parent so it cannot draw a rectangle on the pill.
         let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
         self.address_host.set_position(address_x, 51);
         self.address_host.set_size(width, 22);
+        // Center the taller EDIT inside the clip to keep its system edge out of the pill.
         self.address.set_position(-5, -4);
-        self.address.set_size(width + 10, 31);
+        self.address.set_size(width + 10, 30);
         self.go.set_position(address_x + width as i32 + 9, 50);
         self.go.set_size(24, 24);
         self.star.set_position(address_x + width as i32 + 37, 50);
@@ -560,7 +560,7 @@ impl Browser {
             bounds.top - 5,
             bounds.right - bounds.left + 76,
             bounds.bottom - bounds.top + 10,
-            palette.field,
+            chrome::edit_background(),
         );
     }
     fn redraw(&self) {
@@ -2489,7 +2489,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 WM_ERASEBKGND => {
                     let mut rect: RECT = zeroed();
                     GetClientRect(raw as _, &mut rect);
-                    chrome::fill(w as isize, &rect, theme::current().field);
+                    chrome::fill(w as isize, &rect, chrome::edit_background());
                     Some(1)
                 }
                 WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
@@ -2517,7 +2517,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     GetClientRect(hwnd, &mut rect);
                     let palette = theme::current();
                     chrome::fill(dc, &rect, palette.panel);
-                    chrome::capsule(dc, 0, 0, rect.right, rect.bottom, palette.field);
+                    chrome::capsule(dc, 0, 0, rect.right, rect.bottom, chrome::edit_background());
                     if msg == WM_PAINT {
                         EndPaint(hwnd, &paint);
                     }
@@ -2534,7 +2534,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 let mut r: RECT = unsafe { zeroed() };
                 unsafe {
                     GetClientRect(a.address_host.handle.hwnd().unwrap() as _, &mut r);
-                    chrome::fill(w as isize, &r, theme::current().field);
+                    chrome::fill(w as isize, &r, chrome::edit_background());
                 }
                 Some(1)
             } else if msg == WM_CTLCOLOREDIT {
@@ -3159,10 +3159,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
 }
 unsafe fn paint_edit(dc: isize) -> isize {
     use windows_sys::Win32::Graphics::Gdi::*;
-    let palette = theme::current();
-    SetTextColor(dc, palette.field_ink);
-    SetBkColor(dc, palette.field);
-    SetDCBrushColor(dc, palette.field);
+    let background = chrome::edit_background();
+    SetTextColor(dc, 0x00ffffff);
+    SetBkColor(dc, background);
+    SetDCBrushColor(dc, background);
     GetStockObject(DC_BRUSH)
 }
 fn run() -> Result<(), nwg::NwgError> {

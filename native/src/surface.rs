@@ -86,6 +86,8 @@ impl Surface {
             .placeholder_text(Some("Find in Settings"))
             .background_color(Some([32, 34, 35]))
             .build(&mut filter)?;
+        chrome::style_edit(&search, 9);
+        chrome::style_edit(&filter, 9);
         let buttons = |names: &[&str]| {
             names
                 .iter()

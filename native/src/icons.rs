@@ -150,7 +150,7 @@ impl Icon {
             } else if self == Self::Extensions {
                 31.
             } else if self == Self::Close {
-                40.
+                46.
             } else {
                 36.
             };

@@ -176,6 +176,7 @@ dependencies = [
  "image",
  "native-windows-gui",
  "resvg",
+ "roxmltree",
  "rusqlite",
  "scraper",
  "serde",

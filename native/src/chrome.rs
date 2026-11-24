@@ -109,6 +109,7 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
             GWL_STYLE,
             GetWindowLongW(addr, GWL_STYLE) & !(WS_BORDER as i32),
         );
+        SetWindowSubclass(addr, Some(flat_edit), 2, 0);
         SetWindowPos(
             addr,
             0,
@@ -119,8 +120,126 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         SendMessageW(addr, 0x00d3, 3, (margin | (margin << 16)) as _); // EM_SETMARGINS
-        SetWindowSubclass(addr, Some(flat_edit), 2, 0);
     }
+}
+pub fn edit_background() -> u32 {
+    let color = crate::theme::current().field;
+    let channel = |shift: u32| {
+        let srgb = ((color >> shift) & 255) as f32 / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = channel(0) * 0.2126 + channel(8) * 0.7152 + channel(16) * 0.0722;
+    if luminance <= 0.179 {
+        return color;
+    }
+    // Keep the theme's hue while reserving enough contrast for white text.
+    let darken = (100.0 * (1.0 - (0.179 / luminance).powf(1.0 / 2.4)) + 2.0).ceil() as u32;
+    crate::theme::mix(color, 0, darken)
+}
+unsafe fn centered_edit_client(hwnd: HWND, area: &mut RECT) {
+    let dc = GetDC(hwnd);
+    if dc == 0 {
+        return;
+    }
+    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    let old = if font != 0 { SelectObject(dc, font) } else { 0 };
+    let mut metrics: TEXTMETRICW = zeroed();
+    if GetTextMetricsW(dc, &mut metrics) != 0 {
+        let extra = (area.bottom - area.top - metrics.tmHeight).max(0);
+        let top = (extra + 1) / 2;
+        area.top += top;
+        area.bottom -= extra - top;
+    }
+    if old != 0 {
+        SelectObject(dc, old);
+    }
+    ReleaseDC(hwnd, dc);
+}
+unsafe fn edit_margins(hwnd: HWND) {
+    let dc = GetWindowDC(hwnd);
+    if dc == 0 {
+        return;
+    }
+    let mut outer: RECT = zeroed();
+    let mut inner: RECT = zeroed();
+    GetWindowRect(hwnd, &mut outer);
+    GetClientRect(hwnd, &mut inner);
+    MapWindowPoints(hwnd, 0, (&mut inner as *mut RECT).cast(), 2);
+    ExcludeClipRect(
+        dc,
+        inner.left - outer.left,
+        inner.top - outer.top,
+        inner.right - outer.left,
+        inner.bottom - outer.top,
+    );
+    fill(
+        dc,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: outer.right - outer.left,
+            bottom: outer.bottom - outer.top,
+        },
+        edit_background(),
+    );
+    ReleaseDC(hwnd, dc);
+}
+unsafe fn draw_cue(hwnd: HWND, message: u32, w: WPARAM) -> bool {
+    if GetWindowTextLengthW(hwnd) != 0
+        || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
+    {
+        return false;
+    }
+    let mut cue = [0u16; 256];
+    if SendMessageW(
+        hwnd,
+        windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
+        cue.as_mut_ptr() as _,
+        cue.len() as _,
+    ) == 0
+        || cue[0] == 0
+    {
+        return false;
+    }
+    let mut paint = zeroed();
+    let dc = if message == WM_PAINT {
+        BeginPaint(hwnd, &mut paint)
+    } else {
+        w as isize
+    };
+    if dc == 0 {
+        return false;
+    }
+    let mut rect: RECT = zeroed();
+    GetClientRect(hwnd, &mut rect);
+    fill(dc, &rect, edit_background());
+    let mut formatting = rect;
+    SendMessageW(hwnd, 0x00b2, 0, (&mut formatting as *mut RECT) as _); // EM_GETRECT
+    rect.left = formatting.left;
+    rect.right = formatting.right;
+    let saved = SaveDC(dc);
+    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    if font != 0 {
+        SelectObject(dc, font);
+    }
+    SetTextColor(dc, 0x00ffffff);
+    SetBkMode(dc, TRANSPARENT as i32);
+    DrawTextW(
+        dc,
+        cue.as_ptr(),
+        -1,
+        &mut rect,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    RestoreDC(dc, saved);
+    if message == WM_PAINT {
+        EndPaint(hwnd, &paint);
+    }
+    true
 }
 unsafe extern "system" fn flat_edit(
     hwnd: HWND,
@@ -135,11 +254,34 @@ unsafe extern "system" fn flat_edit(
             SendMessageW(hwnd, 0x00b1, 0, -1); // EM_SETSEL
             0
         }
-        WM_NCCALCSIZE | WM_NCPAINT => 0,
+        WM_NCCALCSIZE if l != 0 => {
+            // Both forms of WM_NCCALCSIZE start with the proposed client RECT.
+            centered_edit_client(hwnd, &mut *(l as *mut RECT));
+            0
+        }
+        WM_NCPAINT => {
+            edit_margins(hwnd);
+            0
+        }
+        WM_NCHITTEST => HTCLIENT as isize,
+        WM_PAINT | WM_PRINTCLIENT if draw_cue(hwnd, message, w) => 0,
+        WM_SETFONT => {
+            let result = DefSubclassProc(hwnd, message, w, l);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            result
+        }
         WM_ERASEBKGND => {
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
-            fill(w as isize, &area, crate::theme::current().field);
+            fill(w as isize, &area, edit_background());
             1
         }
         WM_NCDESTROY => {
@@ -299,7 +441,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             palette.inactive
         }
     } else if matches!(face, Face::FieldGlyph(_)) {
-        palette.field
+        edit_background()
     } else {
         palette.toolbar
     };
@@ -467,7 +609,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else if strip {
         palette.tab_ink
     } else if matches!(face, Face::FieldGlyph(_)) {
-        palette.field_ink
+        if edit_background() == palette.field {
+            palette.field_ink
+        } else {
+            0x00ffffff
+        }
     } else if matches!(
         face,
         Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(_)
@@ -497,7 +643,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
         _ => None,
     };
-    let drawn = icon.is_some_and(|shape| shape.paint(dc, r, ink));
+    let drawn = icon.is_some_and(|shape| {
+        let mut bounds = r;
+        if shape == Icon::Close {
+            OffsetRect(&mut bounds, -3, 1);
+        }
+        shape.paint(dc, bounds, ink)
+    });
     let mut text = text;
     if let Face::Preference(s) = face {
         if let Some((label, value)) = s.split_once("   ·   ") {
