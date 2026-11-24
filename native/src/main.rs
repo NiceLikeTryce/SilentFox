@@ -3619,9 +3619,12 @@ fn run() -> Result<(), nwg::NwgError> {
                         if let Some(i) = tile_down {
                             let mut r = zeroed();
                             GetClientRect(msg.hwnd, &mut r);
+                            let menu = chrome::shortcut_menu_bounds(r);
                             let x = msg.lParam as i16 as i32;
                             let y = (msg.lParam >> 16) as i16 as i32;
-                            if x >= r.right - 22 && y < 21 {
+                            if (menu.left..menu.right).contains(&x)
+                                && (menu.top..menu.bottom).contains(&y)
+                            {
                                 tile_down = None;
                                 app.shortcut_menu(i);
                                 continue;

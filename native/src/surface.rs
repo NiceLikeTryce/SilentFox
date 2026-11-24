@@ -153,7 +153,7 @@ impl Surface {
             let column = (i % columns) as i32;
             (
                 (w - count * 104) / 2 + column * 104 + 2,
-                y + row as i32 * 92,
+                y + row as i32 * (chrome::SHORTCUT_HEIGHT as i32 + 4),
             )
         };
         for (i, b) in self.tiles.iter().enumerate() {
@@ -164,14 +164,15 @@ impl Surface {
                 b.set_text(&s.name);
                 let (x, y) = tile_position(i);
                 b.set_position(x, y);
-                b.set_size(100, 84);
+                b.set_size(chrome::SHORTCUT_WIDTH, chrome::SHORTCUT_HEIGHT);
             }
         }
         self.add.set_visible(home && n < cap);
         if home && n < cap {
             let (x, y) = tile_position(n);
             self.add.set_position(x, y);
-            self.add.set_size(100, 84);
+            self.add
+                .set_size(chrome::SHORTCUT_WIDTH, chrome::SHORTCUT_HEIGHT);
         }
         let nav = settings_sidebar(w);
         let (left, right) = settings_column(w, nav);
