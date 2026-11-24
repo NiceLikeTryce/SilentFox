@@ -5,8 +5,8 @@ use windows_sys::Win32::{
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*, GdiPlus::*},
     UI::{
         Controls::{
-            SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS,
-            ODS_SELECTED, ODT_MENU,
+            SetWindowTheme, DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, MEASUREITEMSTRUCT,
+            ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_MENU,
         },
         Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -436,7 +436,7 @@ unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
 }
 unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> bool {
     let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
-    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+    if length != 0 && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
         return false;
     }
     let mut text = vec![
@@ -515,6 +515,7 @@ unsafe fn address_caret_rect(hwnd: HWND) -> Option<RECT> {
     let mut state: GUITHREADINFO = zeroed();
     state.cbSize = size_of::<GUITHREADINFO>() as u32;
     if GetGUIThreadInfo(0, &mut state) != 0 && state.hwndFocus == hwnd && state.hwndCaret == hwnd {
+        OffsetRect(&mut state.rcCaret, 0, 2);
         Some(state.rcCaret)
     } else {
         None
@@ -620,12 +621,15 @@ unsafe extern "system" fn flat_edit(
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
         WM_CHAR | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_PASTE
-        | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_COMPOSITION | WM_SETTEXT | 0x00b1
-            if blended =>
-        {
+        | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_COMPOSITION | WM_SETTEXT | EM_SETSEL
+        | EM_REPLACESEL => {
+            let was_empty = GetWindowTextLengthW(hwnd) == 0;
             let result = DefSubclassProc(hwnd, message, w, l);
-            restart_address_caret(hwnd);
-            if message == WM_SETTEXT {
+            if blended {
+                restart_address_caret(hwnd);
+            }
+            // Native input can paint directly over the hint. Restore it when the field is empty.
+            if message == WM_SETTEXT || was_empty || GetWindowTextLengthW(hwnd) == 0 {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             result
