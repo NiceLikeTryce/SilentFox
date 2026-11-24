@@ -123,7 +123,7 @@ struct Browser {
     window: nwg::Window,
     fullscreen: Cell<Option<(i32, WINDOWPLACEMENT)>>,
     address_host: nwg::ExternCanvas,
-    address_brush: RefCell<Option<chrome::AddressBrush>>,
+    address_brush: RefCell<Option<chrome::EditBackdrop>>,
     address: nwg::TextInput,
     back: nwg::Button,
     go: nwg::Button,
@@ -138,7 +138,6 @@ struct Browser {
     home: nwg::Button,
     star: nwg::Button,
     extensions: nwg::Button,
-    bookmarks_menu: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     bookmark_folders: RefCell<Vec<(String, nwg::Button)>>,
     tabs: RefCell<Vec<Tab>>,
@@ -225,7 +224,6 @@ impl Browser {
         let home = button("Home")?;
         let star = button("Toggle bookmark")?;
         let extensions = button("Manage extensions")?;
-        let bookmarks_menu = button("Bookmarks")?;
         let first = Tab {
             pending: None,
             screen: Screen::Home,
@@ -300,7 +298,6 @@ impl Browser {
             home,
             star,
             extensions,
-            bookmarks_menu,
             bookmarks: Default::default(),
             bookmark_folders: Default::default(),
             tabs: RefCell::new(vec![first]),
@@ -371,6 +368,11 @@ impl Browser {
     fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.window.handle.hwnd().unwrap() as _) != 0 }
     }
+    fn client_y(&self, logical: i32) -> i32 {
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.window.handle.hwnd().unwrap() as _, &mut rect) };
+        (logical as f32 * rect.right as f32 / self.window.size().0.max(1) as f32).round() as i32
+    }
     fn save_window_state(&self) {
         if private_window() {
             return;
@@ -390,7 +392,6 @@ impl Browser {
             return;
         }
         let (w, h) = self.window.size();
-        self.address_brush.borrow_mut().take();
         let tabs = self.tabs.borrow();
         let visible = tabs
             .len()
@@ -456,34 +457,28 @@ impl Browser {
         self.menu.set_position(w as i32 - 41, 44);
         self.menu.set_size(33, 32);
         let show_bar = self.prefs.borrow().bookmarks_bar;
-        self.bookmarks_menu.set_visible(show_bar);
-        self.bookmarks_menu.set_position(7, 80);
-        self.bookmarks_menu.set_size(104, 24);
         unsafe {
-            let edge = if show_bar {
-                &self.bookmarks_menu
-            } else {
-                &self.menu
-            };
             theme::set_toolbar_edge(
                 self.window.handle.hwnd().unwrap() as _,
-                edge.handle.hwnd().unwrap() as _,
-                if show_bar { 3 } else { 4 },
+                self.client_y(if show_bar { 107 } else { 80 }),
             );
         }
-        let mut bx = 113;
+        let mut bx = 7;
         let folders = self.bookmark_folders.borrow();
         let bookmarks = self.bookmarks.borrow();
-        for (b, inset) in folders
+        let mut visible_sites = Vec::new();
+        for (b, site) in folders
             .iter()
-            .map(|(_, b)| (b, 38))
-            .chain(bookmarks.iter().map(|(_, b)| (b, 20)))
+            .map(|(_, b)| (b, None))
+            .chain(bookmarks.iter().map(|(url, b)| (b, Some(url.as_str()))))
         {
-            let bw = (b.text().chars().count() as i32 * 7 + inset).clamp(64, 155);
-            b.set_visible(show_bar && bx + bw <= w as i32);
-            if bx + bw <= w as i32 {
-                b.set_position(bx, 80);
-                b.set_size(bw as u32, 24);
+            let bw = (b.text().chars().count() as i32 * 7 + 38).clamp(64, 155);
+            let visible = show_bar && bx + bw <= w as i32;
+            b.set_visible(visible);
+            if visible {
+                b.set_position(bx, bookmark_toolbar::TOP);
+                b.set_size(bw as u32, bookmark_toolbar::HEIGHT);
+                visible_sites.extend(site);
             }
             bx += bw + 2;
         }
@@ -507,25 +502,7 @@ impl Browser {
         } else {
             80
         };
-        let tiles = if tabs[self.active.get()].screen == Screen::Home {
-            self.tiles()
-        } else {
-            Vec::new()
-        };
-        self.surface.layout(
-            tabs[self.active.get()].screen,
-            w as i32,
-            h as i32,
-            top,
-            &self.prefs.borrow(),
-            &tiles,
-        );
-        if tabs[self.active.get()].screen == Screen::Home {
-            self.home_data
-                .load_icons(&tiles, &self.addons.borrow(), self.notice.sender());
-            self.update_weather();
-        }
-        // Visible controls share the canvas rectangle and must receive pointer input first.
+        // Move the canvas first so the Start page controls sample the final wallpaper position.
         unsafe {
             SetWindowPos(
                 self.canvas.handle.hwnd().unwrap() as _,
@@ -539,6 +516,30 @@ impl Browser {
         }
         self.canvas.set_position(0, top);
         self.canvas.set_size(w, h.saturating_sub(top as u32));
+        let tiles = if tabs[self.active.get()].screen == Screen::Home {
+            self.tiles()
+        } else {
+            Vec::new()
+        };
+        self.surface.layout(
+            tabs[self.active.get()].screen,
+            w as i32,
+            h as i32,
+            top,
+            &self.prefs.borrow(),
+            &tiles,
+        );
+        self.home_data.load_icons(
+            tiles
+                .iter()
+                .map(|tile| tile.url.as_str())
+                .chain(visible_sites),
+            &self.addons.borrow(),
+            self.notice.sender(),
+        );
+        if tabs[self.active.get()].screen == Screen::Home {
+            self.update_weather();
+        }
         if let Some(web) = &tabs[self.active.get()].web {
             web.resize(self.canvas.handle.hwnd().unwrap() as isize);
         }
@@ -565,27 +566,35 @@ impl Browser {
     }
     unsafe fn paint_frame(&self, hwnd: isize, dc: isize) {
         use windows_sys::Win32::Graphics::Gdi::*;
-        let mut rect = zeroed();
+        let mut rect: RECT = zeroed();
         GetClientRect(hwnd, &mut rect);
+        let mut page: RECT = zeroed();
+        GetWindowRect(self.canvas.handle.hwnd().unwrap() as isize, &mut page);
+        MapWindowPoints(0, hwnd, (&mut page as *mut RECT).cast(), 2);
+        if page.top > 0 {
+            rect.bottom = rect.bottom.min(page.top);
+        }
         let palette = theme::current();
-        chrome::fill(dc, &rect, palette.toolbar);
         let mut bounds: RECT = zeroed();
         GetWindowRect(self.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
         MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
-        chrome::fill(
-            dc,
-            &RECT {
-                bottom: bounds.bottom + 5,
-                ..rect
-            },
-            if GetForegroundWindow() == hwnd {
-                palette.frame
-            } else {
-                palette.inactive
-            },
-        );
-        theme::paint_header(dc, hwnd, rect);
-        chrome::address_pill(dc, self.address_pill_bounds(hwnd));
+        chrome::buffered(dc, rect, |buffer| {
+            chrome::fill(buffer, &rect, palette.toolbar);
+            chrome::fill(
+                buffer,
+                &RECT {
+                    bottom: bounds.bottom + 5,
+                    ..rect
+                },
+                if GetForegroundWindow() == hwnd {
+                    palette.frame
+                } else {
+                    palette.inactive
+                },
+            );
+            theme::paint_header(buffer, hwnd, rect);
+            chrome::translucent_field(buffer, self.address_pill_bounds(hwnd), true);
+        });
     }
     unsafe fn address_pill_bounds(&self, hwnd: isize) -> RECT {
         let mut bounds: RECT = zeroed();
@@ -604,6 +613,7 @@ impl Browser {
     fn repaint_chrome(&self) {
         use windows_sys::Win32::Graphics::Gdi::*;
         self.address_brush.borrow_mut().take();
+        self.surface.invalidate_search_backdrop();
         unsafe {
             RedrawWindow(
                 self.window.handle.hwnd().unwrap() as _,
@@ -1101,9 +1111,15 @@ impl Browser {
             match event {
                 home_page::Event::Icons(icons) => {
                     self.home_data.store_icons(icons);
-                    for tile in &self.surface.tiles {
+                    let bookmarks = self.bookmarks.borrow();
+                    for button in self
+                        .surface
+                        .tiles
+                        .iter()
+                        .chain(bookmarks.iter().map(|(_, button)| button))
+                    {
                         unsafe {
-                            InvalidateRect(tile.handle.hwnd().unwrap() as _, ptr::null(), 0);
+                            InvalidateRect(button.handle.hwnd().unwrap() as _, ptr::null(), 0);
                         }
                     }
                 }
@@ -2119,37 +2135,6 @@ impl Browser {
             }
         }
     }
-    fn open_bookmarks(&self) {
-        let mut items = vec![(
-            1,
-            "Add or remove current bookmark".into(),
-            !self.history.borrow().is_empty(),
-        )];
-        for (i, (u, _)) in self.bookmarks.borrow().iter().enumerate() {
-            items.push((i + 2, u.as_str().replace('&', "&&"), !self.busy.get()));
-        }
-        items.push((1000, "Show all bookmarks…".into(), true));
-        items.push((1001, "Import browser data…".into(), true));
-        let id = unsafe {
-            chrome::menu(
-                self.bookmarks_menu.handle.hwnd().unwrap() as isize,
-                self.window.handle.hwnd().unwrap() as isize,
-                &items,
-            )
-        };
-        if id == 1000 {
-            self.library(false)
-        } else if id == 1001 {
-            self.import_bookmarks()
-        } else if id == 1 {
-            self.toggle_bookmark()
-        } else if id >= 2 {
-            let url = self.bookmarks.borrow().get(id - 2).map(|(u, _)| u.clone());
-            if let Some(u) = url {
-                self.navigate(u, None, false)
-            }
-        }
-    }
     fn history_step(&self, offset: isize) {
         if let Some(web) = self.current_web() {
             web.step(offset);
@@ -2761,30 +2746,25 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         },
     )?;
     let a = app.clone();
-    let edit_frame =
-        nwg::bind_raw_event_handler(&app.address_host.handle, 0x10003, move |raw, msg, w, l| {
-            if msg == WM_ERASEBKGND {
-                let mut r: RECT = unsafe { zeroed() };
-                unsafe {
-                    GetClientRect(a.address_host.handle.hwnd().unwrap() as _, &mut r);
-                    chrome::address_surface(w as isize, raw as _, r);
-                }
-                Some(1)
-            } else if msg == WM_CTLCOLOREDIT {
-                let mut brush = a.address_brush.borrow_mut();
-                if brush.is_none() {
-                    *brush = unsafe { chrome::AddressBrush::new(raw as _, w as isize) };
-                }
-                Some(unsafe {
-                    brush.as_ref().map_or_else(
-                        || paint_edit(w as isize),
-                        |brush| brush.for_child(l, raw as _, w as isize),
-                    )
-                })
-            } else {
-                None
-            }
-        })?;
+    let edit_frame = nwg::bind_raw_event_handler(
+        &app.address_host.handle,
+        0x10003,
+        move |_, msg, w, l| match msg {
+            WM_ERASEBKGND => Some(1),
+            WM_CTLCOLOREDIT => Some(unsafe {
+                chrome::EditBackdrop::paint(
+                    &mut a.address_brush.borrow_mut(),
+                    l,
+                    a.window.handle.hwnd().unwrap() as isize,
+                    w as isize,
+                    |dc, rect| {
+                        chrome::address_surface(dc, l, rect);
+                    },
+                )
+            }),
+            _ => None,
+        },
+    )?;
     let a = app.clone();
     let repaint_pending = Cell::new(false);
     let last_artwork_frame = Cell::new(None);
@@ -2924,6 +2904,16 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         None
                     }
+                    WM_CTLCOLOREDIT
+                        if a.surface.screen.get() == Screen::Home
+                            && a.surface.search.handle.hwnd().unwrap() as isize == l =>
+                    {
+                        Some(a.surface.paint_search_backdrop(
+                            a.canvas.handle.hwnd().unwrap() as isize,
+                            l,
+                            w as isize,
+                        ))
+                    }
                     WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
                         let returned = match msg {
@@ -2985,6 +2975,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         if chrome::draw_menu(item) {
                             return Some(1);
                         }
+                        let home_background = |dc, rect| {
+                            a.surface.paint_home_behind(
+                                a.canvas.handle.hwnd().unwrap() as isize,
+                                item.hwndItem,
+                                dc,
+                                rect,
+                            );
+                        };
                         if a.panel
                             .more
                             .iter()
@@ -3005,18 +3003,30 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 a.home_data.with_icon(
                                     tile.as_ref().map_or("", |tile| tile.url.as_str()),
                                     |icon| {
-                                        chrome::draw(item, chrome::Face::Tile(&text, icon));
+                                        chrome::draw_home(
+                                            item,
+                                            chrome::Face::Tile(&text, icon),
+                                            home_background,
+                                        );
                                     },
                                 );
                                 return Some(1);
                             }
                         }
                         if a.surface.weather.handle.hwnd().unwrap() as isize == item.hwndItem {
-                            chrome::draw(item, chrome::Face::Action(&a.surface.weather.text()));
+                            chrome::draw_home(
+                                item,
+                                chrome::Face::Action(&a.surface.weather.text()),
+                                home_background,
+                            );
                             return Some(1);
                         }
                         if a.surface.customize.handle.hwnd().unwrap() as isize == item.hwndItem {
-                            chrome::draw(item, chrome::Face::CenteredAction("Customize"));
+                            chrome::draw_home(
+                                item,
+                                chrome::Face::CenteredAction("Customize"),
+                                home_background,
+                            );
                             return Some(1);
                         }
                         for (i, b) in a.surface.categories.iter().enumerate() {
@@ -3118,7 +3128,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             ),
                             (&a.quit, chrome::Face::Caption("×", true)),
                             (&a.go, chrome::Face::FieldGlyph("→")),
-                            (&a.bookmarks_menu, chrome::Face::Bookmark("▱  Bookmarks")),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 chrome::draw(item, face);
@@ -3143,9 +3152,11 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             return Some(1);
                         }
                         if let Ok(entries) = a.bookmarks.try_borrow() {
-                            for (_, b) in entries.iter() {
+                            for (url, b) in entries.iter() {
                                 if b.handle.hwnd().unwrap() as isize == item.hwndItem {
-                                    chrome::draw(item, chrome::Face::Bookmark(&b.text()));
+                                    a.home_data.with_icon(url.as_str(), |icon| {
+                                        chrome::draw(item, chrome::Face::Bookmark(&b.text(), icon));
+                                    });
                                     return Some(1);
                                 }
                             }
@@ -3292,7 +3303,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.close_tab => a.close_active_tab(),
                 OnKeyEnter if handle == a.address => a.enter(false),
                 OnButtonClick if handle == a.menu => a.open_menu(),
-                OnButtonClick if handle == a.bookmarks_menu => a.open_bookmarks(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),

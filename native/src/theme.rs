@@ -325,15 +325,8 @@ fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer>
 pub const ARTWORK_TIMER: usize = 0xC072;
 const TOOLBAR_BOTTOM: windows_sys::core::PCWSTR = windows_sys::w!("CoveThemeToolbarBottom");
 
-pub unsafe fn set_toolbar_edge(hwnd: isize, control: isize, padding: i32) {
-    use windows_sys::Win32::{
-        Foundation::RECT, Graphics::Gdi::MapWindowPoints, UI::WindowsAndMessaging::*,
-    };
-    let mut edge: RECT = std::mem::zeroed();
-    if GetWindowRect(control, &mut edge) != 0 {
-        MapWindowPoints(0, hwnd, (&mut edge as *mut RECT).cast(), 2);
-        SetPropW(hwnd, TOOLBAR_BOTTOM, (edge.bottom + padding) as isize);
-    }
+pub unsafe fn set_toolbar_edge(hwnd: isize, bottom: i32) {
+    windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd, TOOLBAR_BOTTOM, bottom as isize);
 }
 pub unsafe fn toolbar_bottom(hwnd: isize) -> i32 {
     let height = windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, TOOLBAR_BOTTOM) as i32;

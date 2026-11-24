@@ -56,15 +56,7 @@ fn position(app: &Browser, point: POINT) -> Option<Destination> {
         {
             return Some(Destination::Home);
         }
-        let bar = app.bookmarks_menu.handle.hwnd()? as isize;
-        if IsWindowVisible(bar) == 0
-            || GetWindowRect(bar, &mut rect) == 0
-            || !(rect.top..rect.bottom).contains(&point.y)
-        {
-            return None;
-        }
-        let frame = app.window.handle.hwnd()? as isize;
-        if GetWindowRect(frame, &mut rect) == 0 || !(rect.left..rect.right).contains(&point.x) {
+        if PtInRect(&app.bookmark_toolbar_bounds()?, point) == 0 {
             return None;
         }
         let before = app.bookmarks.borrow().iter().find_map(|(url, button)| {

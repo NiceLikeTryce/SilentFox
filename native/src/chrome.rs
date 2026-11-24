@@ -90,12 +90,24 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
-    style_edit(address, 10);
+    style_blended_edit(address, 10);
+}
+#[derive(Clone, Copy)]
+enum EditStyle {
+    Plain,
+    CenteredHint,
+    Blended,
 }
 pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
-    style_edit_with_hint(edit, margin, false);
+    style_edit_as(edit, margin, EditStyle::Plain);
 }
-pub fn style_edit_with_hint(edit: &nwg::TextInput, margin: usize, centered_hint: bool) {
+pub fn style_centered_edit(edit: &nwg::TextInput, margin: usize) {
+    style_edit_as(edit, margin, EditStyle::CenteredHint);
+}
+pub fn style_blended_edit(edit: &nwg::TextInput, margin: usize) {
+    style_edit_as(edit, margin, EditStyle::Blended);
+}
+fn style_edit_as(edit: &nwg::TextInput, margin: usize, style: EditStyle) {
     unsafe {
         let addr = edit.handle.hwnd().unwrap() as isize;
         let unthemed = [0u16];
@@ -111,7 +123,7 @@ pub fn style_edit_with_hint(edit: &nwg::TextInput, margin: usize, centered_hint:
             GWL_STYLE,
             GetWindowLongW(addr, GWL_STYLE) & !(WS_BORDER as i32),
         );
-        SetWindowSubclass(addr, Some(flat_edit), 2, centered_hint as usize);
+        SetWindowSubclass(addr, Some(flat_edit), 2, style as usize);
         SetWindowPos(
             addr,
             0,
@@ -153,11 +165,10 @@ impl SearchClip {
         let paint =
             nwg::bind_raw_event_handler(&clip.handle, 0x10021, move |raw, msg, w, l| unsafe {
                 match msg {
-                    WM_ERASEBKGND => {
-                        let mut rect: RECT = zeroed();
-                        GetClientRect(raw as _, &mut rect);
-                        fill(w as isize, &rect, edit_background());
-                        Some(1)
+                    // The EDIT covers this clip and supplies its own background.
+                    WM_ERASEBKGND => Some(1),
+                    WM_CTLCOLOREDIT if !draw_frame => {
+                        Some(SendMessageW(GetParent(raw as _), msg, w, l))
                     }
                     WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
                     WM_COMMAND if !draw_frame => {
@@ -221,10 +232,10 @@ impl SearchClip {
             (rect.left, rect.top)
         };
         let clip_width = (width - 24).max(1) as u32;
-        self.clip.set_position(x + 12, y + (height - 22) / 2 - 1);
-        self.clip.set_size(clip_width, 22);
+        self.clip.set_position(x + 12, y + (height - 18) / 2 - 1);
+        self.clip.set_size(clip_width, 18);
         // Keep the native EDIT's focus edges beyond its parent's visible area.
-        edit.set_position(-5, -4);
+        edit.set_position(-5, -6);
         edit.set_size(clip_width + 10, 30);
     }
     pub fn set_visible(&self, visible: bool) {
@@ -416,8 +427,9 @@ unsafe extern "system" fn flat_edit(
     w: WPARAM,
     l: LPARAM,
     id: usize,
-    centered_hint: usize,
+    style: usize,
 ) -> LRESULT {
+    let blended = style == EditStyle::Blended as usize;
     match message {
         WM_CHAR if w == 1 => {
             SendMessageW(hwnd, 0x00b1, 0, -1); // EM_SETSEL
@@ -443,7 +455,36 @@ unsafe extern "system" fn flat_edit(
             result
         }
         WM_NCHITTEST => HTCLIENT as isize,
-        WM_PAINT | WM_PRINTCLIENT if draw_unfocused_edit(hwnd, message, w, centered_hint != 0) => 0,
+        WM_PAINT if blended => {
+            // Give the native text and selection painter a full client buffer.
+            // After a tab switch its clipped display DC can have a different origin.
+            let caret_hidden = HideCaret(hwnd) != 0;
+            let mut paint = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            if dc != 0 {
+                let mut rect: RECT = zeroed();
+                GetClientRect(hwnd, &mut rect);
+                buffered(dc, rect, |buffer| {
+                    fill_edit(hwnd, buffer, &rect);
+                    SendMessageW(hwnd, WM_PRINTCLIENT, buffer as usize, PRF_CLIENT as isize);
+                });
+            }
+            EndPaint(hwnd, &paint);
+            if caret_hidden {
+                ShowCaret(hwnd);
+            }
+            0
+        }
+        WM_PAINT | WM_PRINTCLIENT
+            if draw_unfocused_edit(hwnd, message, w, style == EditStyle::CenteredHint as usize) =>
+        {
+            0
+        }
+        WM_SETTEXT if blended => {
+            let result = DefSubclassProc(hwnd, message, w, l);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            result
+        }
         WM_SETFONT => {
             let result = DefSubclassProc(hwnd, message, w, l);
             SetWindowPos(
@@ -457,6 +498,7 @@ unsafe extern "system" fn flat_edit(
             );
             result
         }
+        WM_ERASEBKGND if blended => 1,
         WM_ERASEBKGND => {
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
@@ -480,7 +522,7 @@ pub enum Face<'a> {
     Glyph(&'a str),
     NewTab,
     CloseTab,
-    Bookmark(&'a str),
+    Bookmark(&'a str, Option<&'a crate::home_page::Bitmap>),
     BookmarkFolder(&'a str),
     FieldGlyph(&'a str),
     Caption(&'a str, bool),
@@ -492,11 +534,13 @@ pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     FillRect(dc, r, b);
     DeleteObject(b);
 }
-const ADDRESS_OPACITY: u8 = 128;
 pub unsafe fn address_surface(dc: HDC, hwnd: HWND, rect: RECT) {
     let palette = crate::theme::current();
     fill(dc, &rect, palette.toolbar);
     crate::theme::paint_header(dc, hwnd, rect);
+    translucent_field(dc, rect, false);
+}
+pub unsafe fn translucent_field(dc: HDC, rect: RECT, rounded: bool) {
     capsule_alpha(
         dc,
         rect.left,
@@ -504,29 +548,72 @@ pub unsafe fn address_surface(dc: HDC, hwnd: HWND, rect: RECT) {
         rect.right - rect.left,
         rect.bottom - rect.top,
         edit_background(),
-        ADDRESS_OPACITY,
-        false,
+        128,
+        rounded,
     );
 }
-pub unsafe fn address_pill(dc: HDC, rect: RECT) {
-    capsule_alpha(
-        dc,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        edit_background(),
-        ADDRESS_OPACITY,
-        true,
-    );
+pub struct EditBackdrop {
+    brush: HBRUSH,
+    geometry: [i32; 7],
 }
-pub struct AddressBrush(HBRUSH);
-impl AddressBrush {
-    pub unsafe fn new(host: HWND, dc: HDC) -> Option<Self> {
+impl EditBackdrop {
+    pub unsafe fn paint(
+        cached: &mut Option<Self>,
+        edit: HWND,
+        backdrop: HWND,
+        dc: HDC,
+        background: impl FnOnce(HDC, RECT),
+    ) -> HBRUSH {
         let mut rect: RECT = zeroed();
-        if GetClientRect(host, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
-            return None;
+        if GetClientRect(edit, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
+            return crate::paint_edit(dc);
         }
+        let root = GetAncestor(edit, GA_ROOT);
+        let mut frame: RECT = zeroed();
+        let mut origin: POINT = zeroed();
+        GetClientRect(backdrop, &mut frame);
+        MapWindowPoints(edit, backdrop, &mut origin, 1);
+        let geometry = [
+            rect.right,
+            rect.bottom,
+            origin.x,
+            origin.y,
+            frame.right,
+            frame.bottom,
+            crate::theme::toolbar_bottom(root),
+        ];
+        if cached
+            .as_ref()
+            .is_none_or(|current| current.geometry != geometry)
+        {
+            *cached = Self::build(dc, rect, geometry, background);
+        }
+        let Some(cached) = cached else {
+            return crate::paint_edit(dc);
+        };
+        // The native edit can paint through either its full client DC or the
+        // parent-clipped portion. Align the brush to the same screen pixel in both.
+        let mut brush_origin: POINT = zeroed();
+        let mut device_origin: POINT = zeroed();
+        if GetObjectType(dc) == OBJ_DC as u32 && GetDCOrgEx(dc, &mut device_origin) != 0 {
+            ClientToScreen(edit, &mut brush_origin);
+            brush_origin.x -= device_origin.x;
+            brush_origin.y -= device_origin.y;
+        } else {
+            GetViewportOrgEx(dc, &mut brush_origin);
+        }
+        SetBrushOrgEx(dc, brush_origin.x, brush_origin.y, ptr::null_mut());
+        SetTextColor(dc, 0x00ffffff);
+        SetBkColor(dc, edit_background());
+        SetBkMode(dc, TRANSPARENT as i32);
+        cached.brush
+    }
+    unsafe fn build(
+        dc: HDC,
+        rect: RECT,
+        geometry: [i32; 7],
+        background: impl FnOnce(HDC, RECT),
+    ) -> Option<Self> {
         let buffer = CreateCompatibleDC(dc);
         if buffer == 0 {
             return None;
@@ -535,34 +622,20 @@ impl AddressBrush {
         let mut brush = 0;
         if bitmap != 0 {
             let old = SelectObject(buffer, bitmap);
-            address_surface(buffer, host, rect);
-            SelectObject(buffer, old);
-            brush = CreatePatternBrush(bitmap);
+            if old != 0 {
+                background(buffer, rect);
+                SelectObject(buffer, old);
+                brush = CreatePatternBrush(bitmap);
+            }
             DeleteObject(bitmap);
         }
         DeleteDC(buffer);
-        (brush != 0).then(|| Self(brush))
-    }
-    pub unsafe fn for_child(&self, child: HWND, host: HWND, dc: HDC) -> HBRUSH {
-        let mut child_origin: POINT = zeroed();
-        MapWindowPoints(child, host, &mut child_origin, 1);
-        let mut viewport: POINT = zeroed();
-        GetViewportOrgEx(dc, &mut viewport);
-        SetBrushOrgEx(
-            dc,
-            viewport.x - child_origin.x,
-            viewport.y - child_origin.y,
-            ptr::null_mut(),
-        );
-        SetTextColor(dc, 0x00ffffff);
-        SetBkColor(dc, edit_background());
-        SetBkMode(dc, TRANSPARENT as i32);
-        self.0
+        (brush != 0).then(|| Self { brush, geometry })
     }
 }
-impl Drop for AddressBrush {
+impl Drop for EditBackdrop {
     fn drop(&mut self) {
-        unsafe { DeleteObject(self.0) };
+        unsafe { DeleteObject(self.brush) };
     }
 }
 pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
@@ -638,44 +711,58 @@ unsafe fn capsule_alpha(
     }
     GdipDeleteGraphics(graphics);
 }
-pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
-    if matches!(face, Face::Tab(..) | Face::CloseTab | Face::NewTab) {
-        let rect = item.rcItem;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let buffer = CreateCompatibleDC(item.hDC);
-        let bitmap = CreateCompatibleBitmap(item.hDC, width, height);
-        if buffer != 0 && bitmap != 0 {
+pub unsafe fn buffered(dc: HDC, rect: RECT, paint: impl FnOnce(HDC)) {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let buffer = CreateCompatibleDC(dc);
+    if buffer != 0 {
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if bitmap != 0 {
             let old = SelectObject(buffer, bitmap);
             if old != 0 {
-                let mut copy = *item;
-                copy.hDC = buffer;
-                copy.rcItem = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                };
-                draw_button(&copy, face);
+                SetViewportOrgEx(buffer, -rect.left, -rect.top, ptr::null_mut());
+                paint(buffer);
                 BitBlt(
-                    item.hDC, rect.left, rect.top, width, height, buffer, 0, 0, SRCCOPY,
+                    dc, rect.left, rect.top, width, height, buffer, rect.left, rect.top, SRCCOPY,
                 );
                 SelectObject(buffer, old);
                 DeleteObject(bitmap);
                 DeleteDC(buffer);
                 return;
             }
-        }
-        if bitmap != 0 {
             DeleteObject(bitmap);
         }
-        if buffer != 0 {
-            DeleteDC(buffer);
-        }
+        DeleteDC(buffer);
     }
-    draw_button(item, face);
+    paint(dc);
 }
-unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
+pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
+    if matches!(
+        face,
+        Face::Tab(..)
+            | Face::CloseTab
+            | Face::NewTab
+            | Face::FieldGlyph(_)
+            | Face::Bookmark(..)
+            | Face::BookmarkFolder(_)
+    ) {
+        buffered(item.hDC, item.rcItem, |dc| {
+            draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, false);
+        });
+    } else {
+        draw_button(item, face, false);
+    }
+}
+pub unsafe fn draw_home(item: &DRAWITEMSTRUCT, face: Face<'_>, background: impl FnOnce(HDC, RECT)) {
+    buffered(item.hDC, item.rcItem, |dc| {
+        background(dc, item.rcItem);
+        draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, true);
+    });
+}
+unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let dc = item.hDC;
     let palette = crate::theme::current();
     let saved = SaveDC(dc);
@@ -708,13 +795,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let field_glyph = matches!(face, Face::FieldGlyph(_));
     if field_glyph {
         address_surface(dc, item.hwndItem, r);
-    } else {
+    } else if !over_home {
         fill(dc, &r, base);
     }
     let artwork = (strip
         || matches!(
             face,
-            Face::Glyph(_) | Face::Bookmark(_) | Face::BookmarkFolder(_)
+            Face::Glyph(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
@@ -726,7 +813,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Glyph(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::NewTab => ("+", false, false),
         Face::CloseTab => ("×", false, true),
-        Face::Bookmark(s) | Face::BookmarkFolder(s) => (s, true, false),
+        Face::Bookmark(s, _) | Face::BookmarkFolder(s) => (s, true, false),
         Face::Caption(s, _) => (s, false, false),
         Face::More => ("", false, false),
     };
@@ -835,13 +922,21 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         r.right - 1
     };
-    let radius = if matches!(face, Face::Tile(..)) {
-        12
-    } else {
-        24
-    };
     let interacted = hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
-    if matches!(face, Face::NewTab) {
+    if over_home {
+        if !matches!(face, Face::Tile(..)) {
+            capsule_alpha(
+                dc,
+                r.left + 1,
+                r.top + 1,
+                r.right - r.left - 2,
+                r.bottom - r.top - 2,
+                shade,
+                128,
+                true,
+            );
+        }
+    } else if matches!(face, Face::NewTab) {
         if interacted {
             let diameter = 24;
             capsule(
@@ -896,7 +991,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
                 capsule(dc, left, r.top + 2, right - left, height, shade);
             }
         } else {
-            RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
+            RoundRect(dc, left, r.top + 1, right, r.bottom - 1, 24, 24);
         }
     }
     let font = CreateFontW(
@@ -971,17 +1066,34 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::FieldGlyph("★") => Some(Icon::Saved),
         Face::FieldGlyph("☆") => Some(Icon::Star),
         Face::CloseTab => Some(Icon::Close),
-        Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
+        Face::Bookmark(..) => Some(Icon::Globe),
         Face::BookmarkFolder(_) => Some(Icon::Folder),
         _ => None,
     };
-    let drawn = icon.is_some_and(|shape| {
-        let mut bounds = r;
-        if shape == Icon::Close {
-            OffsetRect(&mut bounds, -3, 1);
-        }
-        shape.paint(dc, bounds, ink)
-    });
+    let favicon = if let Face::Bookmark(_, Some(image)) = face {
+        let side = (r.bottom - r.top) * 2 / 3;
+        let top = (r.top + r.bottom - side) / 2;
+        image.paint(
+            dc,
+            RECT {
+                left: r.left + 7,
+                top,
+                right: r.left + 7 + side,
+                bottom: top + side,
+            },
+            false,
+        )
+    } else {
+        false
+    };
+    let drawn = favicon
+        || icon.is_some_and(|shape| {
+            let mut bounds = r;
+            if shape == Icon::Close {
+                OffsetRect(&mut bounds, -3, 1);
+            }
+            shape.paint(dc, bounds, ink)
+        });
     let mut text = text;
     if let Face::Preference(s) = face {
         if let Some((label, value)) = s.split_once("   ·   ") {
@@ -1030,13 +1142,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             );
         }
     }
-    let text = if drawn && matches!(face, Face::Bookmark("▱  Bookmarks")) {
-        "Bookmarks"
-    } else if drawn && !label {
-        ""
-    } else {
-        text
-    };
+    let text = if drawn && !label { "" } else { text };
     if let Face::Tile(name, icon) = face {
         let side = ((r.bottom - r.top) * 3 / 5).min(r.right - r.left - 6);
         let mid = (r.left + r.right) / 2;
@@ -1046,12 +1152,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             top: r.top + 3,
             bottom: r.top + 3 + side,
         };
-        let tile_brush = CreateSolidBrush(crate::theme::mix(palette.panel, palette.panel_ink, 14));
-        let previous = SelectObject(dc, tile_brush);
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, badge.left, badge.top, badge.right, badge.bottom, 11, 11);
-        SelectObject(dc, previous);
-        DeleteObject(tile_brush);
         let glyph = CreateFontW(
             -side / 2,
             0,

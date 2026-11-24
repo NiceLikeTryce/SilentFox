@@ -29,6 +29,7 @@ pub struct Surface {
     pub customize: nwg::Button,
     pub weather: nwg::Button,
     background: RefCell<(Background, Option<Bitmap>)>,
+    search_backdrop: RefCell<Option<chrome::EditBackdrop>>,
     search_bounds: Cell<Option<RECT>>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
@@ -112,8 +113,8 @@ impl Surface {
             .parent(search_clip.handle())
             .placeholder_text(Some("Find in Settings"))
             .build(&mut filter)?;
-        chrome::style_edit(&search, 9);
-        chrome::style_edit_with_hint(&filter, 9, true);
+        chrome::style_blended_edit(&search, 9);
+        chrome::style_centered_edit(&filter, 9);
         let buttons = |names: &[&str]| {
             names
                 .iter()
@@ -133,6 +134,7 @@ impl Surface {
             customize: chrome::button(w, "Customize")?,
             weather: chrome::button(w, "Set weather location")?,
             background: Default::default(),
+            search_backdrop: Default::default(),
             search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
@@ -157,6 +159,7 @@ impl Surface {
                     _ => None,
                 };
                 *background = (p.home_background.clone(), image);
+                self.invalidate_search_backdrop();
             }
         }
         let columns = ((w - 40) / 110).clamp(2, 6);
@@ -312,28 +315,71 @@ impl Surface {
         }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        let palette = crate::theme::current();
-        chrome::fill(dc, &r, palette.panel);
         if self.screen.get() == Screen::Home {
-            let background = self.background.borrow();
-            if let Background::Color(color) = background.0 {
-                chrome::fill(dc, &r, color);
-            }
-            if let Some(image) = background.1.as_ref() {
-                image.paint(dc, r, true);
-            }
+            chrome::buffered(dc, r, |buffer| self.paint_contents(buffer, r, w));
+        } else {
+            self.paint_contents(dc, r, w);
+        }
+        EndPaint(h, &ps);
+    }
+    pub fn invalidate_search_backdrop(&self) {
+        self.search_backdrop.borrow_mut().take();
+    }
+    pub unsafe fn paint_search_backdrop(&self, canvas: isize, edit: isize, dc: isize) -> isize {
+        chrome::EditBackdrop::paint(
+            &mut self.search_backdrop.borrow_mut(),
+            edit,
+            canvas,
+            dc,
+            |buffer, rect| {
+                self.paint_home_behind(canvas, edit, buffer, rect);
+                chrome::translucent_field(buffer, rect, false);
+            },
+        )
+    }
+    pub unsafe fn paint_home_behind(&self, canvas: isize, control: isize, dc: isize, rect: RECT) {
+        let mut backdrop: RECT = std::mem::zeroed();
+        GetClientRect(canvas, &mut backdrop);
+        MapWindowPoints(canvas, control, (&mut backdrop as *mut RECT).cast(), 2);
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
+        self.paint_home_background(dc, backdrop, rect);
+        RestoreDC(dc, saved);
+    }
+    unsafe fn paint_home_background(&self, dc: isize, canvas: RECT, paint: RECT) {
+        let background = self.background.borrow();
+        let color = match background.0 {
+            Background::Color(color) => color,
+            _ => crate::theme::current().panel,
+        };
+        chrome::fill(dc, &paint, color);
+        if let Some(image) = background.1.as_ref() {
+            image.paint(dc, canvas, true);
+        }
+    }
+    unsafe fn paint_contents(&self, dc: isize, r: RECT, w: u32) {
+        let palette = crate::theme::current();
+        let home = self.screen.get() == Screen::Home;
+        if home {
+            self.paint_home_background(dc, r, r);
+        } else {
+            chrome::fill(dc, &r, palette.panel);
         }
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         if let Some(search) = self.search_rect(px) {
-            chrome::capsule(
-                dc,
-                search.left,
-                search.top,
-                search.right - search.left,
-                search.bottom - search.top,
-                chrome::edit_background(),
-            );
+            if home {
+                chrome::translucent_field(dc, search, true);
+            } else {
+                chrome::capsule(
+                    dc,
+                    search.left,
+                    search.top,
+                    search.right - search.left,
+                    search.bottom - search.top,
+                    chrome::edit_background(),
+                );
+            }
         }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {
@@ -393,6 +439,5 @@ impl Surface {
             );
         }
         RestoreDC(dc, saved);
-        EndPaint(h, &ps);
     }
 }

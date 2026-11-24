@@ -4,24 +4,35 @@ use std::mem::zeroed;
 use url::Url;
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::PtInRect,
-    UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, WindowFromPoint},
+    Graphics::Gdi::{MapWindowPoints, PtInRect},
+    UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsWindowVisible, WindowFromPoint},
 };
 
+pub(super) const TOP: i32 = 80;
+pub(super) const HEIGHT: u32 = 24;
+
 impl Browser {
+    pub(super) fn bookmark_toolbar_bounds(&self) -> Option<RECT> {
+        if !self.prefs.borrow().bookmarks_bar {
+            return None;
+        }
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let mut row: RECT = unsafe { zeroed() };
+        unsafe {
+            if IsWindowVisible(owner) == 0 || GetClientRect(owner, &mut row) == 0 {
+                return None;
+            }
+            row.top = self.client_y(TOP);
+            row.bottom = self.client_y(TOP + HEIGHT as i32);
+            MapWindowPoints(owner, 0, (&mut row as *mut RECT).cast(), 2);
+        }
+        Some(row)
+    }
     pub(super) fn bookmark_toolbar_context(&self, target: isize, coords: isize) -> bool {
         let owner = self.window.handle.hwnd().unwrap() as isize;
-        let bar = self.bookmarks_menu.handle.hwnd().unwrap() as isize;
-        let mut row: RECT = unsafe { zeroed() };
-        let mut outer: RECT = unsafe { zeroed() };
-        unsafe {
-            if IsWindowVisible(bar) == 0
-                || GetWindowRect(bar, &mut row) == 0
-                || GetWindowRect(owner, &mut outer) == 0
-            {
-                return false;
-            }
-        }
+        let Some(row) = self.bookmark_toolbar_bounds() else {
+            return false;
+        };
         let point = if coords == -1 {
             let mut control: RECT = unsafe { zeroed() };
             if unsafe { GetWindowRect(target, &mut control) } == 0 {
@@ -37,8 +48,6 @@ impl Browser {
                 y: (coords >> 16) as i16 as i32,
             }
         };
-        row.left = outer.left;
-        row.right = outer.right;
         if unsafe { PtInRect(&row, point) } == 0 {
             return false;
         }

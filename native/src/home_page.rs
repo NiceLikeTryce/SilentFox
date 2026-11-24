@@ -1,4 +1,3 @@
-use crate::personalize::Shortcut;
 use cove_native::extensions::Addons;
 use image::{ImageFormat, ImageReader, RgbaImage};
 use native_windows_gui as nwg;
@@ -350,10 +349,15 @@ impl Default for PageData {
     }
 }
 impl PageData {
-    pub fn load_icons(&self, tiles: &[Shortcut], addons: &Addons, notice: nwg::NoticeSender) {
+    pub fn load_icons<'a>(
+        &self,
+        sites: impl IntoIterator<Item = &'a str>,
+        addons: &Addons,
+        notice: nwg::NoticeSender,
+    ) {
         let mut icons = self.icons.borrow_mut();
         let mut urls = Vec::new();
-        for url in tiles.iter().take(24).filter_map(|tile| origin(&tile.url)) {
+        for url in sites.into_iter().take(48).filter_map(origin) {
             if let std::collections::hash_map::Entry::Vacant(entry) = icons.entry(url.to_string()) {
                 entry.insert(None);
                 urls.push(url);

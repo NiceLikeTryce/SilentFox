@@ -43,6 +43,7 @@ pub enum Icon {
     Home,
     Extensions,
     Folder,
+    Globe,
     Star,
     Saved,
     Close,
@@ -98,6 +99,19 @@ impl Icon {
                 C(3.5, 19.5, 3., 19., 3., 17.5),
                 Z,
             ],
+            Self::Globe => &[
+                M(21., 12.),
+                C(21., 17., 17., 21., 12., 21.),
+                C(7., 21., 3., 17., 3., 12.),
+                C(3., 7., 7., 3., 12., 3.),
+                C(17., 3., 21., 7., 21., 12.),
+                Z,
+                M(3., 12.),
+                L(21., 12.),
+                M(12., 3.),
+                C(7., 8., 7., 16., 12., 21.),
+                C(17., 16., 17., 8., 12., 3.),
+            ],
             Self::Extensions => &[
                 M(5.0, 6.5),
                 L(8.5, 6.5),
@@ -147,8 +161,9 @@ impl Icon {
         let mut path = ptr::null_mut();
         let mut pen = ptr::null_mut();
         let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
+        let leading = matches!(self, Self::Folder | Self::Globe);
         let scale = (r.bottom - r.top) as f32
-            / if self == Self::Folder {
+            / if leading {
                 30.
             } else if self == Self::Extensions {
                 31.
@@ -157,7 +172,7 @@ impl Icon {
             } else {
                 36.
             };
-        let x = if self == Self::Folder {
+        let x = if leading {
             r.left as f32 + 6. * scale
         } else {
             (r.left + r.right) as f32 / 2. - 12. * scale
