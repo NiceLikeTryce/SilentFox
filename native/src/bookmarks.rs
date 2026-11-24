@@ -85,8 +85,17 @@ impl Bookmark {
     }
     pub fn on_toolbar(&self) -> bool {
         self.folders.is_empty()
-            || matches!(self.folders.as_slice(), [folder] if matches!(folder.as_str(), "Bookmarks Toolbar" | "Bookmarks Bar" | "Toolbar"))
+            || matches!(self.folders.as_slice(), [folder] if toolbar_root(folder))
     }
+    pub fn toolbar_folder(&self) -> Option<&str> {
+        let [root, folder, ..] = self.folders.as_slice() else {
+            return None;
+        };
+        toolbar_root(root).then_some(folder)
+    }
+}
+fn toolbar_root(name: &str) -> bool {
+    matches!(name, "Bookmarks Toolbar" | "Bookmarks Bar" | "Toolbar")
 }
 pub fn read(folder: &Path) -> io::Result<Vec<Bookmark>> {
     let path = folder.join("cove-bookmarks.json");
@@ -139,13 +148,13 @@ pub fn change(
     new: Option<Bookmark>,
 ) -> io::Result<Vec<Bookmark>> {
     modify(folder, |items| {
-        if let Some(old) = old {
-            if let Some(index) = items
+        let original = old.and_then(|old| {
+            items
                 .iter()
                 .position(|item| item.url == old.url && item.folders == old.folders)
-            {
-                items.remove(index);
-            }
+        });
+        if let Some(index) = original {
+            items.remove(index);
         }
         if let Some(new) = new {
             if let Some(item) = items
@@ -154,7 +163,7 @@ pub fn change(
             {
                 *item = new;
             } else {
-                items.push(new);
+                items.insert(original.unwrap_or(items.len()), new);
             }
         }
     })

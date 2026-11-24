@@ -9,10 +9,12 @@ pub struct Shortcut {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub window_state: Option<crate::window_state::WindowState>,
     pub suggestions: bool,
     pub inline_completion: bool,
     pub shortcut_rows: usize,
     pub bookmarks_bar: bool,
+    pub toolbar_folders: Vec<String>,
     pub search: usize,
     pub zoom: usize,
     pub appearance: usize,
@@ -47,10 +49,12 @@ const ENGINES: [(&str, &str, &str); 5] = [
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            window_state: None,
             suggestions: true,
             inline_completion: true,
             shortcut_rows: 2,
             bookmarks_bar: true,
+            toolbar_folders: Vec::new(),
             search: 0,
             zoom: 3,
             appearance: 0,

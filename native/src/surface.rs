@@ -21,6 +21,7 @@ pub struct Surface {
     pub category: Cell<usize>,
     pub search: nwg::TextInput,
     pub filter: nwg::TextInput,
+    search_clip: chrome::SearchClip,
     pub settings_offset: Cell<usize>,
     pub max_offset: Cell<usize>,
     pub tiles: Vec<nwg::Button>,
@@ -101,15 +102,18 @@ fn saved_engine_matches_the_start_page_hint_and_search_destination() {
 }
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
+        let search_clip = chrome::SearchClip::new(w, false)?;
         let mut search = Default::default();
-        nwg::TextInput::builder().parent(w).build(&mut search)?;
+        nwg::TextInput::builder()
+            .parent(search_clip.handle())
+            .build(&mut search)?;
         let mut filter = Default::default();
         nwg::TextInput::builder()
-            .parent(w)
+            .parent(search_clip.handle())
             .placeholder_text(Some("Find in Settings"))
             .build(&mut filter)?;
-        chrome::style_edit(&search, 4);
-        chrome::style_edit(&filter, 13);
+        chrome::style_edit(&search, 9);
+        chrome::style_edit_with_hint(&filter, 9, true);
         let buttons = |names: &[&str]| {
             names
                 .iter()
@@ -121,6 +125,7 @@ impl Surface {
             category: Cell::new(0),
             search,
             filter,
+            search_clip,
             settings_offset: Cell::new(0),
             max_offset: Cell::new(0),
             tiles: buttons(&["Shortcut"; 24])?,
@@ -159,17 +164,12 @@ impl Surface {
         let left = (w - width) / 2;
         let y = top + ((h - top) / 5).clamp(if p.show_weather { 58 } else { 25 }, 128);
         self.search.set_visible(home && p.home_search);
+        self.search_clip
+            .set_visible(home && p.home_search || settings);
         self.search_bounds.set(None);
         if home && p.home_search {
             self.search.set_placeholder_text(Some(&p.search_hint()));
-            self.search.set_position(left + 12, y + 6);
-            self.search.set_size((width - 24).max(1) as _, 22);
-            self.search_bounds.set(Some(RECT {
-                left,
-                top: y - top,
-                right: left + width,
-                bottom: y - top + 36,
-            }));
+            self.place_search(&self.search, left, y, width, 36, top);
         }
         let cap = (columns as usize * p.shortcut_rows).min(self.tiles.len());
         let n = tiles.len().min(cap);
@@ -206,9 +206,7 @@ impl Surface {
         self.filter.set_visible(settings);
         if settings {
             let width = (right - left).clamp(90, 245);
-            self.filter.set_position(right - width, top + 12);
-            self.filter.set_size(width as _, 29);
-            chrome::round_search_edit(&self.filter);
+            self.place_search(&self.filter, right - width, top + 12, width, 29, top);
         }
         let term = self.filter.text().trim().to_lowercase();
         let matches = |i: usize| {
@@ -254,6 +252,28 @@ impl Surface {
             self.import.set_size(192, 34);
         }
     }
+    fn place_search(
+        &self,
+        edit: &nwg::TextInput,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        canvas_top: i32,
+    ) {
+        let rect = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+        self.search_clip.place(edit, rect);
+        self.search_bounds.set(Some(RECT {
+            top: rect.top - canvas_top,
+            bottom: rect.bottom - canvas_top,
+            ..rect
+        }));
+    }
     fn search_rect(&self, px: impl Fn(i32) -> i32) -> Option<RECT> {
         let rect = self.search_bounds.get()?;
         Some(RECT {
@@ -274,7 +294,12 @@ impl Surface {
             .search_rect(|v| (v as f32 * scale).round() as i32)
             .is_some_and(|rect| PtInRect(&rect, point) != 0)
         {
-            SetFocus(self.search.handle.hwnd().unwrap() as _);
+            let edit = if self.screen.get() == Screen::Settings {
+                &self.filter
+            } else {
+                &self.search
+            };
+            SetFocus(edit.handle.hwnd().unwrap() as _);
             return true;
         }
         false

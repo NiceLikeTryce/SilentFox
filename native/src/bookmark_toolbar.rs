@@ -1,0 +1,281 @@
+use crate::{bookmarks, chrome, dialogs, private_window, Browser, Screen, Shortcut};
+use native_windows_gui as nwg;
+use std::mem::zeroed;
+use url::Url;
+use windows_sys::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::PtInRect,
+    UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, WindowFromPoint},
+};
+
+impl Browser {
+    pub(super) fn bookmark_toolbar_context(&self, target: isize, coords: isize) -> bool {
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let bar = self.bookmarks_menu.handle.hwnd().unwrap() as isize;
+        let mut row: RECT = unsafe { zeroed() };
+        let mut outer: RECT = unsafe { zeroed() };
+        unsafe {
+            if IsWindowVisible(bar) == 0
+                || GetWindowRect(bar, &mut row) == 0
+                || GetWindowRect(owner, &mut outer) == 0
+            {
+                return false;
+            }
+        }
+        let point = if coords == -1 {
+            let mut control: RECT = unsafe { zeroed() };
+            if unsafe { GetWindowRect(target, &mut control) } == 0 {
+                return false;
+            }
+            POINT {
+                x: (control.left + control.right) / 2,
+                y: (control.top + control.bottom) / 2,
+            }
+        } else {
+            POINT {
+                x: coords as i16 as i32,
+                y: (coords >> 16) as i16 as i32,
+            }
+        };
+        row.left = outer.left;
+        row.right = outer.right;
+        if unsafe { PtInRect(&row, point) } == 0 {
+            return false;
+        }
+        let button = if coords == -1 {
+            target
+        } else {
+            unsafe { WindowFromPoint(point) }
+        };
+        let url = self.bookmarks.borrow().iter().find_map(|(url, control)| {
+            (control.handle.hwnd().unwrap() as isize == button).then(|| url.clone())
+        });
+        let mark = url.and_then(|url| {
+            self.saved
+                .borrow()
+                .iter()
+                .find(|item| item.url == url.as_str() && item.on_toolbar())
+                .cloned()
+        });
+        let folder = self
+            .bookmark_folders
+            .borrow()
+            .iter()
+            .find_map(|(name, control)| {
+                (control.handle.hwnd().unwrap() as isize == button).then(|| name.clone())
+            });
+
+        let mut items = Vec::new();
+        if mark.is_some() {
+            items.extend([
+                (10, "Open".into(), !self.busy.get()),
+                (11, "Open in New Tab".into(), !self.busy.get()),
+                (12, "Open in New Window".into(), true),
+                (13, "Copy Link".into(), true),
+                (14, "Edit Bookmark…".into(), true),
+                (15, "Delete Bookmark".into(), true),
+                (0, String::new(), false),
+            ]);
+        }
+        items.extend([
+            (
+                1,
+                if folder.is_some() {
+                    "Add Bookmark Here…"
+                } else {
+                    "Add Bookmark…"
+                }
+                .into(),
+                true,
+            ),
+            (2, "Add Folder…".into(), true),
+            (
+                3,
+                "Bookmark This Tab…".into(),
+                !self.history.borrow().is_empty(),
+            ),
+            (0, String::new(), false),
+            (4, "Manage Bookmarks…".into(), true),
+            (5, "Import Bookmarks…".into(), true),
+            (6, "Hide Bookmarks Toolbar".into(), true),
+        ]);
+        match unsafe { chrome::context_menu(owner, &items, (point.x, point.y)) } {
+            1 => self.edit_toolbar_bookmark(None, folder.as_deref()),
+            2 => self.add_toolbar_folder(),
+            3 => self.toggle_bookmark(),
+            4 => self.library(false),
+            5 => self.import_bookmarks(),
+            6 => self.edit_pref(|prefs| prefs.bookmarks_bar = false),
+            choice => {
+                if let Some(mark) = mark {
+                    self.bookmark_action(choice, mark);
+                }
+            }
+        }
+        true
+    }
+
+    fn bookmark_action(&self, choice: usize, mark: bookmarks::Bookmark) {
+        match choice {
+            10 | 11 if !self.busy.get() => {
+                if let Ok(url) = Url::parse(&mark.url) {
+                    if choice == 11 {
+                        self.new_tab(Screen::Web);
+                    }
+                    self.navigate(url, None, false);
+                }
+            }
+            12 => {
+                let result = std::env::current_exe().and_then(|exe| {
+                    let mut command = std::process::Command::new(exe);
+                    if private_window() {
+                        command.arg("--private-window");
+                    }
+                    command.arg(&mark.url).spawn()
+                });
+                if let Err(error) = result {
+                    dialogs::info(&self.window, "Open bookmark", &error.to_string());
+                }
+            }
+            13 => nwg::Clipboard::set_data_text(&self.window, &mark.url),
+            14 => self.edit_toolbar_bookmark(Some(mark), None),
+            15 if dialogs::confirm(
+                &self.window,
+                "Delete bookmark",
+                &format!("Delete “{}”?", mark.title),
+            ) =>
+            {
+                self.save_toolbar_bookmark(Some(&mark), None);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_toolbar_folder(&self) {
+        let result = dialogs::text_entry(
+            &self.window,
+            "Add Bookmark Folder",
+            "Folder name",
+            "",
+            "Add",
+            |name| {
+                if name.is_empty() {
+                    return Err("Enter a folder name.");
+                }
+                Ok(name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(100)
+                    .collect::<String>())
+            },
+        );
+        match result {
+            Ok(Some(name)) => {
+                if self
+                    .bookmark_folders
+                    .borrow()
+                    .iter()
+                    .any(|(existing, _)| existing == &name)
+                {
+                    dialogs::info(
+                        &self.window,
+                        "Bookmarks",
+                        "A folder with that name already exists.",
+                    );
+                    return;
+                }
+                self.edit_pref(|prefs| {
+                    if !prefs.toolbar_folders.contains(&name) {
+                        prefs.toolbar_folders.push(name);
+                    }
+                });
+                let saved = self.saved.borrow().clone();
+                self.refresh_toolbar_bookmarks(saved);
+            }
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+            Ok(None) => {}
+        }
+    }
+
+    fn edit_toolbar_bookmark(&self, old: Option<bookmarks::Bookmark>, folder: Option<&str>) {
+        let title = if old.is_some() {
+            "Edit Bookmark"
+        } else {
+            "Add Bookmark"
+        };
+        let initial = old.as_ref().map(|mark| Shortcut {
+            name: mark.title.clone(),
+            url: mark.url.clone(),
+        });
+        match dialogs::shortcut(&self.window, title, initial.as_ref()) {
+            Ok(Some(edited)) => {
+                let folders = old
+                    .as_ref()
+                    .map(|mark| mark.folders.clone())
+                    .unwrap_or_else(|| {
+                        folder.map_or_else(Vec::new, |name| {
+                            vec!["Bookmarks Toolbar".into(), name.into()]
+                        })
+                    });
+                self.save_toolbar_bookmark(
+                    old.as_ref(),
+                    Some(bookmarks::Bookmark {
+                        url: edited.url,
+                        title: edited.name,
+                        folders,
+                    }),
+                );
+            }
+            Err(error) => dialogs::info(&self.window, title, &error.to_string()),
+            Ok(None) => {}
+        }
+    }
+
+    fn save_toolbar_bookmark(
+        &self,
+        old: Option<&bookmarks::Bookmark>,
+        new: Option<bookmarks::Bookmark>,
+    ) {
+        match std::env::current_exe()
+            .and_then(|exe| bookmarks::change(exe.parent().unwrap(), old, new))
+        {
+            Ok(saved) => self.refresh_toolbar_bookmarks(saved),
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+        }
+    }
+
+    fn refresh_toolbar_bookmarks(&self, saved: Vec<bookmarks::Bookmark>) {
+        match self.show_bookmarks(saved) {
+            Ok(()) => self.resize(),
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+        }
+    }
+
+    pub(super) fn open_toolbar_folder(&self, name: &str, anchor: isize) {
+        let bookmarks: Vec<_> = self
+            .saved
+            .borrow()
+            .iter()
+            .filter(|item| item.toolbar_folder() == Some(name))
+            .cloned()
+            .collect();
+        let mut items: Vec<_> = bookmarks
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (index + 2, item.title.replace('&', "&&"), !self.busy.get()))
+            .collect();
+        if !items.is_empty() {
+            items.push((0, String::new(), false));
+        }
+        items.push((1, "Add Bookmark Here…".into(), true));
+        let choice =
+            unsafe { chrome::menu(anchor, self.window.handle.hwnd().unwrap() as isize, &items) };
+        if choice == 1 {
+            self.edit_toolbar_bookmark(None, Some(name));
+        } else if let Some(item) = choice.checked_sub(2).and_then(|index| bookmarks.get(index)) {
+            if let Ok(url) = Url::parse(&item.url) {
+                self.navigate(url, None, false);
+            }
+        }
+    }
+}

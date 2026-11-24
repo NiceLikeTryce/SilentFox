@@ -4,7 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
 
 pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -503,9 +503,10 @@ pub fn install(
 }
 pub fn shortcut(
     owner: &nwg::Window,
+    title: &str,
     old: Option<&Shortcut>,
 ) -> Result<Option<Shortcut>, nwg::NwgError> {
-    let w = window(owner, "Edit shortcut", (420, 186))?;
+    let w = window(owner, title, (420, 214))?;
     let mut name = nwg::TextInput::default();
     let mut url = nwg::TextInput::default();
     let mut labels = Vec::new();
@@ -564,7 +565,7 @@ pub fn shortcut(
                 d.set(true)
             }
             Err(e) => {
-                nwg::error_message("Shortcut", e);
+                nwg::error_message("Invalid address", e);
             }
         },
         _ => {}
@@ -587,7 +588,15 @@ pub fn text_entry<T: 'static>(
     action: &str,
     validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
 ) -> Result<Option<T>, nwg::NwgError> {
-    text_entry_impl(owner, title, hint, current, action, false, validate)
+    text_entry_impl(
+        owner,
+        title,
+        hint,
+        current,
+        action,
+        action == "Search",
+        validate,
+    )
 }
 pub fn theme_search(owner: &nwg::Window) -> Result<Option<String>, nwg::NwgError> {
     text_entry_impl(
@@ -610,17 +619,30 @@ fn text_entry_impl<T: 'static>(
     validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
 ) -> Result<Option<T>, nwg::NwgError> {
     let w = window(owner, title, (490, 144))?;
+    let clip = if rounded_search {
+        Some(crate::chrome::SearchClip::new(&w, true)?)
+    } else {
+        None
+    };
     let mut input = nwg::TextInput::default();
     nwg::TextInput::builder()
-        .parent(&w)
+        .parent(clip.as_ref().map_or(w.handle, |clip| clip.handle()))
         .position((16, 18))
         .size((458, 30))
         .placeholder_text(Some(hint))
         .text(current)
         .build(&mut input)?;
-    if rounded_search {
-        crate::chrome::style_edit(&input, 13);
-        crate::chrome::round_search_edit(&input);
+    if let Some(clip) = &clip {
+        crate::chrome::style_edit(&input, 9);
+        clip.place(
+            &input,
+            RECT {
+                left: 16,
+                top: 18,
+                right: 474,
+                bottom: 48,
+            },
+        );
     }
     let save = button(&w, action, 376, 66)?;
     let cancel = button(&w, "Cancel", 267, 66)?;
@@ -665,24 +687,26 @@ pub fn choose(
 ) -> Result<Option<String>, nwg::NwgError> {
     let w = window(owner, title, (700, 460))?;
     w.set_size(700, 460);
+    let clip = crate::chrome::SearchClip::new(&w, true)?;
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
-        .parent(&w)
-        .position((16, 16))
-        .size((666, 30))
+        .parent(clip.handle())
         .placeholder_text(Some(if action == "Select" {
             "Filter these results"
         } else {
             "Search"
         }))
         .build(&mut search)?;
-    crate::chrome::style_edit(&search, 13);
-    crate::chrome::round_search_edit(&search);
-    let search_handle = search.handle.hwnd().unwrap() as isize;
-    let paint_search = nwg::bind_raw_event_handler(&w.handle, 0x10011, move |_, msg, w, l| {
-        (msg == WM_CTLCOLOREDIT && l == search_handle)
-            .then(|| unsafe { crate::paint_edit(w as isize) })
-    })?;
+    crate::chrome::style_edit(&search, 9);
+    clip.place(
+        &search,
+        RECT {
+            left: 16,
+            top: 16,
+            right: 682,
+            bottom: 46,
+        },
+    );
     let mut list = nwg::ListBox::<String>::default();
     nwg::ListBox::builder()
         .parent(&w)
@@ -724,7 +748,6 @@ pub fn choose(
     });
     modal(owner, &w, &done, primary);
     nwg::unbind_event_handler(&h);
-    let _ = nwg::unbind_raw_event_handler(&paint_search);
     let value = result.borrow_mut().take();
     Ok(value)
 }

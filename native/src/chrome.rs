@@ -8,7 +8,7 @@ use windows_sys::Win32::{
             SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS,
             ODS_SELECTED, ODT_MENU,
         },
-        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -93,6 +93,9 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
     style_edit(address, 10);
 }
 pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
+    style_edit_with_hint(edit, margin, false);
+}
+pub fn style_edit_with_hint(edit: &nwg::TextInput, margin: usize, centered_hint: bool) {
     unsafe {
         let addr = edit.handle.hwnd().unwrap() as isize;
         let unthemed = [0u16];
@@ -108,7 +111,7 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
             GWL_STYLE,
             GetWindowLongW(addr, GWL_STYLE) & !(WS_BORDER as i32),
         );
-        SetWindowSubclass(addr, Some(flat_edit), 2, 0);
+        SetWindowSubclass(addr, Some(flat_edit), 2, centered_hint as usize);
         SetWindowPos(
             addr,
             0,
@@ -124,27 +127,118 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
 pub fn edit_background() -> u32 {
     white_text_background(crate::theme::current().field)
 }
-pub fn round_search_edit(edit: &nwg::TextInput) {
-    unsafe {
-        let hwnd = edit.handle.hwnd().unwrap() as isize;
-        let mut rect: RECT = zeroed();
-        GetWindowRect(hwnd, &mut rect);
+pub struct SearchClip {
+    clip: nwg::ExternCanvas,
+    frame: Option<(nwg::ExternCanvas, nwg::RawEventHandler)>,
+    paint: nwg::RawEventHandler,
+}
+impl SearchClip {
+    pub fn new(owner: &nwg::Window, draw_frame: bool) -> Result<Self, nwg::NwgError> {
+        let frame = if draw_frame {
+            let mut frame = nwg::ExternCanvas::default();
+            nwg::ExternCanvas::builder()
+                .parent(Some(owner))
+                .ex_flags(WS_EX_CONTROLPARENT)
+                .build(&mut frame)?;
+            Some(frame)
+        } else {
+            None
+        };
+        let mut clip = nwg::ExternCanvas::default();
+        let parent = frame.as_ref().map_or(owner.handle, |frame| frame.handle);
+        nwg::ExternCanvas::builder()
+            .parent(Some(parent))
+            .ex_flags(WS_EX_CONTROLPARENT)
+            .build(&mut clip)?;
+        let paint =
+            nwg::bind_raw_event_handler(&clip.handle, 0x10021, move |raw, msg, w, l| unsafe {
+                match msg {
+                    WM_ERASEBKGND => {
+                        let mut rect: RECT = zeroed();
+                        GetClientRect(raw as _, &mut rect);
+                        fill(w as isize, &rect, edit_background());
+                        Some(1)
+                    }
+                    WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
+                    WM_COMMAND if !draw_frame => {
+                        // Main-window input events are bound to the browser HWND.
+                        SendMessageW(GetParent(raw as _), msg, w, l);
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            })?;
+        let frame = if let Some(frame) = frame {
+            let clip_hwnd = clip.handle.hwnd().unwrap() as isize;
+            let paint = nwg::bind_raw_event_handler(
+                &frame.handle,
+                0x10020,
+                move |raw, msg, w, _| unsafe {
+                    match msg {
+                        WM_ERASEBKGND => Some(1),
+                        WM_PAINT | WM_PRINTCLIENT => {
+                            let hwnd = raw as isize;
+                            let mut paint = zeroed();
+                            let dc = if msg == WM_PAINT {
+                                BeginPaint(hwnd, &mut paint)
+                            } else {
+                                w as isize
+                            };
+                            let mut rect: RECT = zeroed();
+                            GetClientRect(hwnd, &mut rect);
+                            fill(dc, &rect, crate::theme::current().panel);
+                            capsule(dc, 0, 0, rect.right, rect.bottom, edit_background());
+                            if msg == WM_PAINT {
+                                EndPaint(hwnd, &paint);
+                            }
+                            Some(0)
+                        }
+                        WM_LBUTTONDOWN => {
+                            SetFocus(GetWindow(clip_hwnd, GW_CHILD));
+                            Some(0)
+                        }
+                        _ => None,
+                    }
+                },
+            )?;
+            Some((frame, paint))
+        } else {
+            None
+        };
+        Result::Ok(Self { clip, frame, paint })
+    }
+    pub fn handle(&self) -> nwg::ControlHandle {
+        self.clip.handle
+    }
+    pub fn place(&self, edit: &nwg::TextInput, rect: RECT) {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
-            return;
+        let (x, y) = if let Some((frame, _)) = &self.frame {
+            frame.set_position(rect.left, rect.top);
+            frame.set_size(width as u32, height as u32);
+            (0, 0)
+        } else {
+            (rect.left, rect.top)
+        };
+        let clip_width = (width - 24).max(1) as u32;
+        self.clip.set_position(x + 12, y + (height - 22) / 2 - 1);
+        self.clip.set_size(clip_width, 22);
+        // Keep the native EDIT's focus edges beyond its parent's visible area.
+        edit.set_position(-5, -4);
+        edit.set_size(clip_width + 10, 30);
+    }
+    pub fn set_visible(&self, visible: bool) {
+        if let Some((frame, _)) = &self.frame {
+            frame.set_visible(visible);
         }
-        let mut current: RECT = zeroed();
-        if GetWindowRgnBox(hwnd, &mut current) != 0
-            && current.right == width
-            && current.bottom == height
-        {
-            return;
-        }
-        let radius = width.min(height);
-        let region = CreateRoundRectRgn(0, 0, width, height, radius, radius);
-        if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
-            DeleteObject(region);
+        self.clip.set_visible(visible);
+    }
+}
+impl Drop for SearchClip {
+    fn drop(&mut self) {
+        let _ = nwg::unbind_raw_event_handler(&self.paint);
+        if let Some((_, paint)) = &self.frame {
+            let _ = nwg::unbind_raw_event_handler(paint);
         }
     }
 }
@@ -164,6 +258,14 @@ fn white_text_background(color: u32) -> u32 {
     // Keep the theme's hue while reserving enough contrast for white text.
     let darken = (100.0 * (1.0 - (0.179 / luminance).powf(1.0 / 2.4)) + 2.0).ceil() as u32;
     crate::theme::mix(color, 0, darken)
+}
+unsafe fn fill_edit(hwnd: HWND, dc: HDC, rect: &RECT) {
+    let brush = SendMessageW(GetParent(hwnd), WM_CTLCOLOREDIT, dc as usize, hwnd);
+    if brush == 0 {
+        fill(dc, rect, edit_background());
+    } else {
+        FillRect(dc, rect, brush);
+    }
 }
 unsafe fn centered_edit_client(hwnd: HWND, area: &mut RECT) {
     let dc = GetDC(hwnd);
@@ -194,22 +296,19 @@ unsafe fn edit_margins(hwnd: HWND) {
     GetWindowRect(hwnd, &mut outer);
     GetClientRect(hwnd, &mut inner);
     MapWindowPoints(hwnd, 0, (&mut inner as *mut RECT).cast(), 2);
-    ExcludeClipRect(
-        dc,
-        inner.left - outer.left,
-        inner.top - outer.top,
-        inner.right - outer.left,
-        inner.bottom - outer.top,
-    );
-    fill(
+    let x = inner.left - outer.left;
+    let y = inner.top - outer.top;
+    ExcludeClipRect(dc, x, y, inner.right - outer.left, inner.bottom - outer.top);
+    OffsetViewportOrgEx(dc, x, y, ptr::null_mut());
+    fill_edit(
+        hwnd,
         dc,
         &RECT {
-            left: 0,
-            top: 0,
-            right: outer.right - outer.left,
-            bottom: outer.bottom - outer.top,
+            left: -x,
+            top: -y,
+            right: outer.right - outer.left - x,
+            bottom: outer.bottom - outer.top - y,
         },
-        edit_background(),
     );
     ReleaseDC(hwnd, dc);
 }
@@ -227,25 +326,25 @@ unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
     }
     let mut bounds: RECT = zeroed();
     GetWindowRect(hwnd, &mut bounds);
-    let outer = RECT {
-        left: 0,
-        top: 0,
-        right: bounds.right - bounds.left,
-        bottom: bounds.bottom - bounds.top,
-    };
-    fill(dc, &outer, edit_background());
     let mut client: POINT = zeroed();
     ClientToScreen(hwnd, &mut client);
-    OffsetViewportOrgEx(
+    let x = client.x - bounds.left;
+    let y = client.y - bounds.top;
+    OffsetViewportOrgEx(dc, x, y, ptr::null_mut());
+    fill_edit(
+        hwnd,
         dc,
-        client.x - bounds.left,
-        client.y - bounds.top,
-        ptr::null_mut(),
+        &RECT {
+            left: -x,
+            top: -y,
+            right: bounds.right - bounds.left - x,
+            bottom: bounds.bottom - bounds.top - y,
+        },
     );
     SendMessageW(hwnd, WM_PRINTCLIENT, dc as usize, flags);
     RestoreDC(dc, saved);
 }
-unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM) -> bool {
+unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM, centered_hint: bool) -> bool {
     if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
         return false;
     }
@@ -279,7 +378,7 @@ unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM) -> bool {
     }
     let mut rect: RECT = zeroed();
     GetClientRect(hwnd, &mut rect);
-    fill(dc, &rect, edit_background());
+    fill_edit(hwnd, dc, &rect);
     let mut formatting = rect;
     SendMessageW(hwnd, 0x00b2, 0, (&mut formatting as *mut RECT) as _); // EM_GETRECT
     rect.left = formatting.left;
@@ -296,7 +395,14 @@ unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM) -> bool {
         text.as_ptr(),
         -1,
         &mut rect,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        (if centered_hint && length == 0 {
+            DT_CENTER
+        } else {
+            DT_LEFT
+        }) | DT_VCENTER
+            | DT_SINGLELINE
+            | DT_END_ELLIPSIS
+            | DT_NOPREFIX,
     );
     RestoreDC(dc, saved);
     if message == WM_PAINT {
@@ -310,7 +416,7 @@ unsafe extern "system" fn flat_edit(
     w: WPARAM,
     l: LPARAM,
     id: usize,
-    _: usize,
+    centered_hint: usize,
 ) -> LRESULT {
     match message {
         WM_CHAR if w == 1 => {
@@ -337,7 +443,7 @@ unsafe extern "system" fn flat_edit(
             result
         }
         WM_NCHITTEST => HTCLIENT as isize,
-        WM_PAINT | WM_PRINTCLIENT if draw_unfocused_edit(hwnd, message, w) => 0,
+        WM_PAINT | WM_PRINTCLIENT if draw_unfocused_edit(hwnd, message, w, centered_hint != 0) => 0,
         WM_SETFONT => {
             let result = DefSubclassProc(hwnd, message, w, l);
             SetWindowPos(
@@ -354,7 +460,7 @@ unsafe extern "system" fn flat_edit(
         WM_ERASEBKGND => {
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
-            fill(w as isize, &area, edit_background());
+            fill_edit(hwnd, w as isize, &area);
             1
         }
         WM_NCDESTROY => {
@@ -375,6 +481,7 @@ pub enum Face<'a> {
     NewTab,
     CloseTab,
     Bookmark(&'a str),
+    BookmarkFolder(&'a str),
     FieldGlyph(&'a str),
     Caption(&'a str, bool),
     More,
@@ -384,6 +491,79 @@ pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let b = CreateSolidBrush(color);
     FillRect(dc, r, b);
     DeleteObject(b);
+}
+const ADDRESS_OPACITY: u8 = 128;
+pub unsafe fn address_surface(dc: HDC, hwnd: HWND, rect: RECT) {
+    let palette = crate::theme::current();
+    fill(dc, &rect, palette.toolbar);
+    crate::theme::paint_header(dc, hwnd, rect);
+    capsule_alpha(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        edit_background(),
+        ADDRESS_OPACITY,
+        false,
+    );
+}
+pub unsafe fn address_pill(dc: HDC, rect: RECT) {
+    capsule_alpha(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        edit_background(),
+        ADDRESS_OPACITY,
+        true,
+    );
+}
+pub struct AddressBrush(HBRUSH);
+impl AddressBrush {
+    pub unsafe fn new(host: HWND, dc: HDC) -> Option<Self> {
+        let mut rect: RECT = zeroed();
+        if GetClientRect(host, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
+            return None;
+        }
+        let buffer = CreateCompatibleDC(dc);
+        if buffer == 0 {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(dc, rect.right, rect.bottom);
+        let mut brush = 0;
+        if bitmap != 0 {
+            let old = SelectObject(buffer, bitmap);
+            address_surface(buffer, host, rect);
+            SelectObject(buffer, old);
+            brush = CreatePatternBrush(bitmap);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(buffer);
+        (brush != 0).then(|| Self(brush))
+    }
+    pub unsafe fn for_child(&self, child: HWND, host: HWND, dc: HDC) -> HBRUSH {
+        let mut child_origin: POINT = zeroed();
+        MapWindowPoints(child, host, &mut child_origin, 1);
+        let mut viewport: POINT = zeroed();
+        GetViewportOrgEx(dc, &mut viewport);
+        SetBrushOrgEx(
+            dc,
+            viewport.x - child_origin.x,
+            viewport.y - child_origin.y,
+            ptr::null_mut(),
+        );
+        SetTextColor(dc, 0x00ffffff);
+        SetBkColor(dc, edit_background());
+        SetBkMode(dc, TRANSPARENT as i32);
+        self.0
+    }
+}
+impl Drop for AddressBrush {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
 }
 pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
     let dc = item.hDC;
@@ -418,15 +598,31 @@ pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
     RestoreDC(dc, saved);
 }
 pub unsafe fn capsule(dc: HDC, x: i32, y: i32, width: i32, height: i32, color: u32) {
+    capsule_alpha(dc, x, y, width, height, color, 255, true);
+}
+unsafe fn capsule_alpha(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    color: u32,
+    alpha: u8,
+    rounded: bool,
+) {
     let mut graphics = ptr::null_mut();
     if GdipCreateFromHDC(dc, &mut graphics) != 0 {
         return;
     }
-    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-    let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
+    if rounded {
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    }
+    let argb = (u32::from(alpha) << 24) | (color & 255) << 16 | color & 0xff00 | color >> 16;
     let mut brush = ptr::null_mut();
     if GdipCreateSolidFill(argb, &mut brush) == 0 {
-        if width <= height {
+        if !rounded {
+            GdipFillRectangleI(graphics, brush, x, y, width, height);
+        } else if width <= height {
             GdipFillEllipseI(graphics, brush, x, y, width, height);
         } else {
             let mut path = ptr::null_mut();
@@ -509,8 +705,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         palette.toolbar
     };
-    fill(dc, &r, base);
-    let artwork = (strip || matches!(face, Face::Glyph(_) | Face::Bookmark(_)))
+    let field_glyph = matches!(face, Face::FieldGlyph(_));
+    if field_glyph {
+        address_surface(dc, item.hwndItem, r);
+    } else {
+        fill(dc, &r, base);
+    }
+    let artwork = (strip
+        || matches!(
+            face,
+            Face::Glyph(_) | Face::Bookmark(_) | Face::BookmarkFolder(_)
+        ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
@@ -521,7 +726,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Glyph(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::NewTab => ("+", false, false),
         Face::CloseTab => ("×", false, true),
-        Face::Bookmark(s) => (s, true, false),
+        Face::Bookmark(s) | Face::BookmarkFolder(s) => (s, true, false),
         Face::Caption(s, _) => (s, false, false),
         Face::More => ("", false, false),
     };
@@ -648,7 +853,39 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
                 shade,
             );
         }
-    } else if !artwork || selected || interacted {
+    } else if artwork && matches!(face, Face::Tab(..) | Face::CloseTab) {
+        let width = r.right - r.left;
+        if selected && !closing && width > 28 {
+            let indicator = width.min(38);
+            let x = (r.left + r.right - indicator) / 2;
+            capsule(dc, x, r.bottom - 4, indicator, 2, palette.tab_ink);
+        }
+        if interacted && !closing {
+            capsule_alpha(
+                dc,
+                r.left + 1,
+                r.top + 2,
+                width - 2,
+                r.bottom - r.top - 4,
+                palette.tab_ink,
+                30,
+                true,
+            );
+        }
+    } else if artwork || field_glyph {
+        if interacted {
+            capsule_alpha(
+                dc,
+                r.left + 1,
+                r.top + 2,
+                r.right - r.left - 2,
+                r.bottom - r.top - 4,
+                palette.ink,
+                30,
+                true,
+            );
+        }
+    } else {
         if matches!(face, Face::Tab(..) | Face::CloseTab) {
             let height = r.bottom - r.top - 4;
             if selected {
@@ -690,7 +927,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     );
     SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let ink = if selected && strip {
+    let ink = if selected && strip && !artwork {
         palette.selected_ink
     } else if strip {
         palette.tab_ink
@@ -735,6 +972,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::FieldGlyph("☆") => Some(Icon::Star),
         Face::CloseTab => Some(Icon::Close),
         Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
+        Face::BookmarkFolder(_) => Some(Icon::Folder),
         _ => None,
     };
     let drawn = icon.is_some_and(|shape| {
@@ -792,9 +1030,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             );
         }
     }
-    let text = if drawn && label {
+    let text = if drawn && matches!(face, Face::Bookmark("▱  Bookmarks")) {
         "Bookmarks"
-    } else if drawn {
+    } else if drawn && !label {
         ""
     } else {
         text
@@ -953,16 +1191,40 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
     true
 }
 pub unsafe fn menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
-    popup(anchor, owner, items, false)
+    anchored_menu(anchor, owner, items, false)
 }
 pub unsafe fn browser_menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
-    popup(anchor, owner, items, true)
+    anchored_menu(anchor, owner, items, true)
 }
-unsafe fn popup(
+unsafe fn anchored_menu(
     anchor: isize,
     owner: isize,
     items: &[(usize, String, bool)],
     grouped: bool,
+) -> usize {
+    let mut rect: RECT = zeroed();
+    GetWindowRect(anchor, &mut rect);
+    popup(
+        owner,
+        items,
+        grouped,
+        (rect.right, rect.bottom),
+        TPM_RIGHTALIGN,
+    )
+}
+pub unsafe fn context_menu(
+    owner: isize,
+    items: &[(usize, String, bool)],
+    point: (i32, i32),
+) -> usize {
+    popup(owner, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN)
+}
+unsafe fn popup(
+    owner: isize,
+    items: &[(usize, String, bool)],
+    grouped: bool,
+    point: (i32, i32),
+    flags: u32,
 ) -> usize {
     let m = CreatePopupMenu();
     if m == 0 {
@@ -1025,13 +1287,11 @@ unsafe fn popup(
             SetMenuItemInfoW(parent, *id as u32, 0, &info);
         }
     }
-    let mut r: RECT = zeroed();
-    GetWindowRect(anchor, &mut r);
     let result = TrackPopupMenu(
         m,
-        TPM_RETURNCMD | TPM_RIGHTALIGN,
-        r.right,
-        r.bottom,
+        TPM_RETURNCMD | flags,
+        point.0,
+        point.1,
         0,
         owner,
         ptr::null(),
