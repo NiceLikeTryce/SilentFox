@@ -1314,7 +1314,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             ),
             Some(shortcut_pixels(r, 30) as f32),
             if hover { 0x002a2727 } else { 0x00232222 },
-            if hover { 242 } else { 229 },
+            128,
         );
         let mut picture = shortcut_square(r, 48);
         let glyph = CreateFontW(
