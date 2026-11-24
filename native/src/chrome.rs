@@ -372,13 +372,13 @@ pub enum Face<'a> {
     Action(&'a str),
     Tab(&'a str, bool),
     Glyph(&'a str),
-    Strip(&'a str),
+    NewTab,
     CloseTab,
     Bookmark(&'a str),
     FieldGlyph(&'a str),
     Caption(&'a str, bool),
     More,
-    Search,
+    CenteredAction(&'a str),
 }
 pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let b = CreateSolidBrush(color);
@@ -443,7 +443,7 @@ pub unsafe fn capsule(dc: HDC, x: i32, y: i32, width: i32, height: i32, color: u
     GdipDeleteGraphics(graphics);
 }
 pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
-    if matches!(face, Face::Tab(..) | Face::CloseTab) {
+    if matches!(face, Face::Tab(..) | Face::CloseTab | Face::NewTab) {
         let rect = item.rcItem;
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
@@ -486,7 +486,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let r = item.rcItem;
     let strip = matches!(
         face,
-        Face::Tab(..) | Face::Strip(_) | Face::CloseTab | Face::Caption(..)
+        Face::Tab(..) | Face::NewTab | Face::CloseTab | Face::Caption(..)
     );
     let closing = matches!(face, Face::CloseTab);
     let base = if matches!(face, Face::More) {
@@ -495,7 +495,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         crate::theme::mix(palette.panel, palette.panel_ink, 5)
     } else if matches!(
         face,
-        Face::Action(_) | Face::Tile(..) | Face::Preference(_) | Face::Search
+        Face::Action(_) | Face::Tile(..) | Face::Preference(_) | Face::CenteredAction(_)
     ) {
         palette.panel
     } else if strip {
@@ -514,16 +514,16 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
-        Face::Action(s) => (s, true, true),
+        Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
         Face::Preference(s) => (s, true, false),
         Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
         Face::Tile(s, _) => (s, true, false),
-        Face::Glyph(s) | Face::Strip(s) | Face::FieldGlyph(s) => (s, false, false),
+        Face::Glyph(s) | Face::FieldGlyph(s) => (s, false, false),
+        Face::NewTab => ("+", false, false),
         Face::CloseTab => ("×", false, true),
         Face::Bookmark(s) => (s, true, false),
         Face::Caption(s, _) => (s, false, false),
         Face::More => ("", false, false),
-        Face::Search => ("Search", true, true),
     };
     let mut point: POINT = zeroed();
     GetCursorPos(&mut point);
@@ -571,15 +571,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             };
             fill(dc, &r, shade);
         }
+        let ink = if pressed || hover {
+            0x00ffffff
+        } else {
+            palette.tab_ink
+        };
+        if close && crate::icons::Icon::CloseWindow.paint(dc, r, ink) {
+            RestoreDC(dc, saved);
+            return;
+        }
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(
-            dc,
-            if pressed || hover {
-                0x00ffffff
-            } else {
-                palette.tab_ink
-            },
-        );
+        SetTextColor(dc, ink);
         let font = CreateFontW(
             if close { -17 } else { -15 },
             0,
@@ -633,7 +635,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         24
     };
-    if !artwork || selected || hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
+    let interacted = hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
+    if matches!(face, Face::NewTab) {
+        if interacted {
+            let diameter = 24;
+            capsule(
+                dc,
+                (r.left + r.right - diameter) / 2,
+                (r.top + r.bottom - diameter) / 2,
+                diameter,
+                diameter,
+                shade,
+            );
+        }
+    } else if !artwork || selected || interacted {
         if matches!(face, Face::Tab(..) | Face::CloseTab) {
             let height = r.bottom - r.top - 4;
             if selected {
@@ -652,7 +667,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             -16
         } else if matches!(face, Face::Category(..)) {
             -15
-        } else if matches!(face, Face::Search) {
+        } else if matches!(face, Face::CenteredAction(_)) {
             -14
         } else if label {
             -13
@@ -818,7 +833,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         let prev_font = SelectObject(dc, glyph);
         let mut picture = badge;
         InflateRect(&mut picture, -6, -6);
-        if !icon.is_some_and(|image| image.paint(dc, picture, false)) {
+        let pictured = if name == "Add shortcut" {
+            Icon::Plus.paint(dc, badge, ink)
+        } else {
+            icon.is_some_and(|image| image.paint(dc, picture, false))
+        };
+        if !pictured {
             DrawTextW(
                 dc,
                 wide(&if name == "Add shortcut" {
@@ -856,15 +876,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         content.top = badge.bottom + 2;
         SetTextColor(dc, palette.panel_ink);
     }
-    if label && !matches!(face, Face::Tile(..) | Face::Search) {
+    let left_aligned = label && !matches!(face, Face::Tile(..) | Face::CenteredAction(_));
+    if left_aligned {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
-    let align = if label && !matches!(face, Face::Tile(..) | Face::Search) {
-        DT_LEFT
-    } else {
-        DT_CENTER
-    };
+    let align = if left_aligned { DT_LEFT } else { DT_CENTER };
     DrawTextW(
         dc,
         wide(text).as_ptr(),

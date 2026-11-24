@@ -5,7 +5,11 @@ use crate::{
 };
 use native_windows_gui as nwg;
 use std::cell::{Cell, RefCell};
-use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::*,
+    UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Screen {
     Web,
@@ -24,6 +28,7 @@ pub struct Surface {
     pub customize: nwg::Button,
     pub weather: nwg::Button,
     background: RefCell<(Background, Option<Bitmap>)>,
+    search_bounds: Cell<Option<RECT>>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
@@ -103,7 +108,7 @@ impl Surface {
             .parent(w)
             .placeholder_text(Some("Find in Settings"))
             .build(&mut filter)?;
-        chrome::style_edit(&search, 13);
+        chrome::style_edit(&search, 4);
         chrome::style_edit(&filter, 13);
         let buttons = |names: &[&str]| {
             names
@@ -123,6 +128,7 @@ impl Surface {
             customize: chrome::button(w, "Customize")?,
             weather: chrome::button(w, "Set weather location")?,
             background: Default::default(),
+            search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
             import: chrome::button(w, "Import browser data…")?,
@@ -153,11 +159,17 @@ impl Surface {
         let left = (w - width) / 2;
         let y = top + ((h - top) / 5).clamp(if p.show_weather { 58 } else { 25 }, 128);
         self.search.set_visible(home && p.home_search);
-        if home {
+        self.search_bounds.set(None);
+        if home && p.home_search {
             self.search.set_placeholder_text(Some(&p.search_hint()));
-            self.search.set_position(left, y);
-            self.search.set_size(width as _, 36);
-            chrome::round_search_edit(&self.search);
+            self.search.set_position(left + 12, y + 6);
+            self.search.set_size((width - 24).max(1) as _, 22);
+            self.search_bounds.set(Some(RECT {
+                left,
+                top: y - top,
+                right: left + width,
+                bottom: y - top + 36,
+            }));
         }
         let cap = (columns as usize * p.shortcut_rows).min(self.tiles.len());
         let n = tiles.len().min(cap);
@@ -242,6 +254,31 @@ impl Surface {
             self.import.set_size(192, 34);
         }
     }
+    fn search_rect(&self, px: impl Fn(i32) -> i32) -> Option<RECT> {
+        let rect = self.search_bounds.get()?;
+        Some(RECT {
+            left: px(rect.left),
+            top: px(rect.top),
+            right: px(rect.right),
+            bottom: px(rect.bottom),
+        })
+    }
+    pub unsafe fn focus_search_at(&self, canvas: isize, width: u32, point: POINT) -> bool {
+        if self.search_bounds.get().is_none() {
+            return false;
+        }
+        let mut bounds: RECT = std::mem::zeroed();
+        GetClientRect(canvas, &mut bounds);
+        let scale = bounds.right as f32 / width.max(1) as f32;
+        if self
+            .search_rect(|v| (v as f32 * scale).round() as i32)
+            .is_some_and(|rect| PtInRect(&rect, point) != 0)
+        {
+            SetFocus(self.search.handle.hwnd().unwrap() as _);
+            return true;
+        }
+        false
+    }
     pub unsafe fn paint(&self, h: isize, w: u32) {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(h, &mut ps);
@@ -263,6 +300,16 @@ impl Surface {
         }
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
+        if let Some(search) = self.search_rect(px) {
+            chrome::capsule(
+                dc,
+                search.left,
+                search.top,
+                search.right - search.left,
+                search.bottom - search.top,
+                chrome::edit_background(),
+            );
+        }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {
             let f = CreateFontW(

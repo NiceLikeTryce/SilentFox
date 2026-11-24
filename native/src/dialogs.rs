@@ -6,6 +6,33 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        ChooseColorW, CommDlgExtendedError, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    };
+
+    let mut custom = [0x00ffffff; 16];
+    let mut picker = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner.handle.hwnd().unwrap() as isize,
+        rgbResult: initial,
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..unsafe { std::mem::zeroed() }
+    };
+    if unsafe { ChooseColorW(&mut picker) } != 0 {
+        return Some(picker.rgbResult);
+    }
+    if unsafe { CommDlgExtendedError() } != 0 {
+        info(
+            owner,
+            "New Tab background color",
+            "The color picker could not be opened.",
+        );
+    }
+    None
+}
+
 fn modal(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>, primary: isize) {
     modal_with_entry(owner, win, done, None, primary);
 }

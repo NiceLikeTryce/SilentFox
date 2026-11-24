@@ -46,6 +46,8 @@ pub enum Icon {
     Star,
     Saved,
     Close,
+    CloseWindow,
+    Plus,
 }
 impl Icon {
     fn segments(self) -> &'static [Segment] {
@@ -133,7 +135,8 @@ impl Icon {
                 L(9., 8.8),
                 Z,
             ],
-            Self::Close => &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)],
+            Self::Close | Self::CloseWindow => &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)],
+            Self::Plus => &[M(5., 12.), L(19., 12.), M(12., 5.), L(12., 19.)],
         }
     }
     pub unsafe fn paint(self, dc: HDC, r: RECT, color: u32) -> bool {
@@ -149,7 +152,7 @@ impl Icon {
                 30.
             } else if self == Self::Extensions {
                 31.
-            } else if self == Self::Close {
+            } else if matches!(self, Self::Close | Self::CloseWindow) {
                 46.
             } else {
                 36.

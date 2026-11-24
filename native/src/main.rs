@@ -428,7 +428,7 @@ impl Browser {
         self.go.set_size(24, 24);
         self.star.set_position(address_x + width as i32 + 37, 50);
         self.star.set_size(24, 24);
-        self.extensions.set_position(w as i32 - 71, 43);
+        self.extensions.set_position(w as i32 - 71, 45);
         self.extensions.set_size(30, 30);
         self.menu.set_position(w as i32 - 41, 44);
         self.menu.set_size(33, 32);
@@ -1471,22 +1471,11 @@ impl Browser {
                 }
             }
             3 => {
-                if let Ok(Some(color)) = dialogs::text_entry(
-                    &self.window,
-                    "New Tab background color",
-                    "#123456",
-                    "",
-                    "Apply",
-                    |value| {
-                        let value = value.trim_start_matches('#');
-                        if value.len() != 6 {
-                            return Err("Enter six hexadecimal digits, such as #123456.");
-                        }
-                        let rgb = u32::from_str_radix(value, 16)
-                            .map_err(|_| "Enter a valid hexadecimal color.")?;
-                        Ok(rgb.swap_bytes() >> 8)
-                    },
-                ) {
+                let initial = match self.prefs.borrow().home_background {
+                    Background::Color(color) => color,
+                    _ => theme::current().panel,
+                };
+                if let Some(color) = dialogs::pick_color(&self.window, initial) {
                     self.edit_pref(|prefs| prefs.home_background = Background::Color(color));
                 }
             }
@@ -2924,11 +2913,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 return Some(1);
                             }
                         }
-                        for b in [&a.surface.weather, &a.surface.customize] {
-                            if b.handle.hwnd().unwrap() as isize == item.hwndItem {
-                                chrome::draw(item, chrome::Face::Action(&b.text()));
-                                return Some(1);
-                            }
+                        if a.surface.weather.handle.hwnd().unwrap() as isize == item.hwndItem {
+                            chrome::draw(item, chrome::Face::Action(&a.surface.weather.text()));
+                            return Some(1);
+                        }
+                        if a.surface.customize.handle.hwnd().unwrap() as isize == item.hwndItem {
+                            chrome::draw(item, chrome::Face::CenteredAction("Customize"));
+                            return Some(1);
                         }
                         for (i, b) in a.surface.categories.iter().enumerate() {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
@@ -2958,7 +2949,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         let add_label = a.panel.add.text();
                         for (b, face) in [
                             (&a.panel.add, chrome::Face::Action(&add_label)),
-                            (&a.panel.submit, chrome::Face::Search),
+                            (&a.panel.submit, chrome::Face::CenteredAction("Search")),
                             (
                                 &a.panel.installed,
                                 chrome::Face::AddonCategory("My extensions", true),
@@ -3013,7 +3004,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             }
                         }
                         for (b, face) in [
-                            (&a.new_tab, chrome::Face::Strip("+")),
+                            (&a.new_tab, chrome::Face::NewTab),
                             (&a.close_tab, chrome::Face::CloseTab),
                             (&a.minimize, chrome::Face::Caption("−", false)),
                             (
@@ -3144,6 +3135,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 drop(view);
                 a.redraw();
                 Some(0)
+            }
+            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Home => {
+                let point = windows_sys::Win32::Foundation::POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                unsafe { a.surface.focus_search_at(hwnd, a.window.size().0, point) }.then_some(0)
             }
             WM_LBUTTONUP => {
                 if a.is_manager() || a.surface.screen.get() != Screen::Web {
