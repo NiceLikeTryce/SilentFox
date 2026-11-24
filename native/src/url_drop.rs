@@ -1,4 +1,4 @@
-use crate::Browser;
+use crate::{drag_preview::Preview, Browser};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -18,10 +18,11 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{POINT, RECT},
-    Graphics::Gdi::{ClientToScreen, PtInRect},
+    Foundation::{HWND as RawHwnd, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Gdi::*,
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, SetFocus},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -241,43 +242,158 @@ fn read_url(data: &IDataObject) -> Option<Url> {
 
 #[derive(Default)]
 pub struct AddressDrag {
-    pending: Option<(isize, POINT, Url)>,
+    pending: Option<AddressPress>,
+}
+struct AddressPress {
+    edit: RawHwnd,
+    start: POINT,
+    click: (u32, WPARAM, LPARAM),
+    text: String,
     dragging: bool,
+    preview: Option<Preview>,
+}
+impl Drop for AddressPress {
+    fn drop(&mut self) {
+        self.preview.take();
+        unsafe {
+            RemoveWindowSubclass(self.edit, Some(wake_drag_loop), 9);
+            if GetCapture() == self.edit {
+                ReleaseCapture();
+            }
+        }
+    }
+}
+unsafe extern "system" fn wake_drag_loop(
+    hwnd: RawHwnd,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    owner: usize,
+) -> LRESULT {
+    if matches!(message, WM_CANCELMODE | WM_CAPTURECHANGED | WM_NCDESTROY) {
+        PostMessageW(owner as RawHwnd, WM_NULL, 0, 0);
+    }
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(wake_drag_loop), id);
+    }
+    DefSubclassProc(hwnd, message, w, l)
+}
+unsafe fn text_preview(edit: RawHwnd, text: &str) -> Option<Preview> {
+    let words = crate::chrome::wide(text);
+    let font = SendMessageW(edit, WM_GETFONT, 0, 0);
+    let dc = GetDC(edit);
+    if dc == 0 {
+        return None;
+    }
+    let previous = if font != 0 { SelectObject(dc, font) } else { 0 };
+    let mut measured: SIZE = std::mem::zeroed();
+    GetTextExtentPoint32W(dc, words.as_ptr(), (words.len() - 1) as i32, &mut measured);
+    if previous != 0 {
+        SelectObject(dc, previous);
+    }
+    ReleaseDC(edit, dc);
+    let width = (measured.cx + 16).clamp(26, 500);
+    let height = (measured.cy + 8).max(23);
+    Preview::new(edit, width, height, 250, |dc| {
+        crate::chrome::fill(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            GetSysColor(COLOR_HIGHLIGHT),
+        );
+        let previous = if font != 0 { SelectObject(dc, font) } else { 0 };
+        SetTextColor(dc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+        SetBkMode(dc, TRANSPARENT as i32);
+        DrawTextW(
+            dc,
+            words.as_ptr(),
+            -1,
+            &mut RECT {
+                left: 8,
+                top: 0,
+                right: width - 8,
+                bottom: height,
+            },
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+    })
 }
 impl AddressDrag {
+    pub unsafe fn reconcile(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|press| press.edit != GetCapture())
+        {
+            self.pending.take();
+        }
+    }
     pub unsafe fn handle(&mut self, app: &Browser, msg: &MSG) -> bool {
         let edit = app.address.handle.hwnd().unwrap() as isize;
-        if msg.message == WM_LBUTTONDOWN {
-            self.pending = None;
-            self.dragging = false;
-            if msg.hwnd == edit {
-                let selection = SendMessageW(edit, 0x00b0, 0, 0) as u32; // EM_GETSEL
-                let start = selection as u16 as usize;
-                let end = (selection >> 16) as usize;
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            self.pending.take();
+            if msg.hwnd == edit && msg.wParam & (4 | 8) == 0 {
+                let mut start = 0u32;
+                let mut end = 0u32;
+                SendMessageW(
+                    edit,
+                    0x00b0,
+                    (&mut start as *mut u32) as _,
+                    (&mut end as *mut u32) as _,
+                ); // EM_GETSEL
                 let hit = SendMessageW(edit, 0x00d7, 0, msg.lParam) as u16 as usize; // EM_CHARFROMPOS
-                if (start..end).contains(&hit) {
+                if (start as usize..end as usize).contains(&hit) {
                     let wide: Vec<_> = app.address.text().encode_utf16().collect();
-                    if let Some(url) = wide
-                        .get(start..end)
+                    if let Some(text) = wide
+                        .get(start as usize..end as usize)
                         .and_then(|words| String::from_utf16(words).ok())
-                        .as_deref()
-                        .and_then(parse)
                     {
                         let mut start = POINT {
                             x: msg.lParam as i16 as i32,
                             y: (msg.lParam >> 16) as i16 as i32,
                         };
                         ClientToScreen(edit, &mut start);
-                        self.pending = Some((edit, start, url));
+                        SetFocus(edit);
+                        SetCapture(edit);
+                        if GetCapture() == edit {
+                            SetWindowSubclass(
+                                edit,
+                                Some(wake_drag_loop),
+                                9,
+                                GetAncestor(edit, GA_ROOT) as usize,
+                            );
+                            self.pending = Some(AddressPress {
+                                edit,
+                                start,
+                                click: (msg.message, msg.wParam, msg.lParam),
+                                text,
+                                dragging: false,
+                                preview: None,
+                            });
+                            // Letting EDIT see the press would collapse the selection.
+                            return true;
+                        }
                     }
                 }
             }
             return false;
         }
-        let Some((origin, start, url)) = &self.pending else {
+        let Some(press) = &mut self.pending else {
             return false;
         };
-        if msg.hwnd != *origin {
+        if msg.message == WM_KEYDOWN && msg.wParam == 0x1b {
+            self.pending.take();
+            return true;
+        }
+        if msg.hwnd != press.edit {
             return false;
         }
         let mut point = POINT {
@@ -286,31 +402,32 @@ impl AddressDrag {
         };
         if msg.message == WM_MOUSEMOVE && msg.wParam & 1 != 0 {
             ClientToScreen(edit, &mut point);
-            if !self.dragging
-                && ((point.x - start.x).abs() >= GetSystemMetrics(SM_CXDRAG)
-                    || (point.y - start.y).abs() >= GetSystemMetrics(SM_CYDRAG))
+            if !press.dragging
+                && ((point.x - press.start.x).abs() >= GetSystemMetrics(SM_CXDRAG)
+                    || (point.y - press.start.y).abs() >= GetSystemMetrics(SM_CYDRAG))
             {
-                self.dragging = true;
-                if GetCapture() != edit {
-                    SetCapture(edit);
-                }
+                press.dragging = true;
+                press.preview = text_preview(edit, &press.text);
             }
-            return self.dragging;
+            if let Some(preview) = &press.preview {
+                preview.follow(point);
+            }
+            return true;
         }
         if msg.message == WM_LBUTTONUP {
             ClientToScreen(edit, &mut point);
-            let url = url.clone();
-            self.pending = None;
-            if std::mem::take(&mut self.dragging) {
-                SendMessageW(edit, WM_CANCELMODE, 0, 0);
-                if GetCapture() == edit {
-                    ReleaseCapture();
-                }
-                if let Some(target) = position(app, point) {
+            let press = self.pending.take().unwrap();
+            if press.dragging {
+                if let Some((target, url)) = position(app, point).zip(parse(&press.text)) {
                     queue(app, target, url);
                 }
-                return true;
+            } else {
+                let (message, w, l) = press.click;
+                drop(press);
+                SendMessageW(edit, message, w, l);
+                SendMessageW(edit, WM_LBUTTONUP, msg.wParam, msg.lParam);
             }
+            return true;
         }
         false
     }

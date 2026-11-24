@@ -1,4 +1,5 @@
 use super::*;
+use crate::drag_preview::Preview;
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
@@ -19,61 +20,6 @@ pub(super) struct Gesture {
     pressed: Option<Drag>,
     deferred: Option<(Drag, POINT)>,
     preview: Option<Preview>,
-}
-
-// One bitmap the size of the tab. Moving this non-activating popup leaves the
-// page and its renderer untouched until the user actually drops the tab.
-struct Preview {
-    hwnd: isize,
-    image: isize,
-}
-impl Preview {
-    unsafe fn new(button: isize, rect: RECT) -> Option<Self> {
-        use windows_sys::Win32::Graphics::Gdi::*;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let dc = GetDC(button);
-        let mem = CreateCompatibleDC(dc);
-        let image = CreateCompatibleBitmap(dc, width, height);
-        let old = SelectObject(mem, image);
-        SendMessageW(button, WM_PRINTCLIENT, mem as _, PRF_CLIENT as _);
-        SelectObject(mem, old);
-        DeleteDC(mem);
-        ReleaseDC(button, dc);
-        if image == 0 {
-            return None;
-        }
-        const SS_BITMAP: u32 = 0x000e;
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-            windows_sys::w!("STATIC"),
-            ptr::null(),
-            WS_POPUP | SS_BITMAP,
-            0,
-            0,
-            width,
-            height,
-            GetAncestor(button, GA_ROOT),
-            0,
-            0,
-            ptr::null(),
-        );
-        if hwnd == 0 {
-            DeleteObject(image);
-            return None;
-        }
-        SendMessageW(hwnd, STM_SETIMAGE, IMAGE_BITMAP as _, image);
-        SetLayeredWindowAttributes(hwnd, 0, 220, LWA_ALPHA);
-        Some(Self { hwnd, image })
-    }
-}
-impl Drop for Preview {
-    fn drop(&mut self) {
-        unsafe {
-            DestroyWindow(self.hwnd);
-            windows_sys::Win32::Graphics::Gdi::DeleteObject(self.image);
-        }
-    }
 }
 
 impl Gesture {
@@ -135,18 +81,18 @@ impl Gesture {
             && ((p.x - drag.start.x).abs() >= dx || (p.y - drag.start.y).abs() >= dy);
         if msg.message == WM_MOUSEMOVE && outside {
             if self.preview.is_none() {
-                self.preview = Preview::new(drag.button, strip);
+                self.preview = Preview::new(
+                    drag.button,
+                    strip.right - strip.left,
+                    strip.bottom - strip.top,
+                    220,
+                    |dc| {
+                        SendMessageW(drag.button, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                    },
+                );
             }
             if let Some(preview) = &self.preview {
-                SetWindowPos(
-                    preview.hwnd,
-                    HWND_TOPMOST,
-                    p.x - drag.grip.x,
-                    p.y - drag.grip.y,
-                    0,
-                    0,
-                    SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                preview.move_to(p.x - drag.grip.x, p.y - drag.grip.y);
             }
             return true;
         }

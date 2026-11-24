@@ -3,6 +3,7 @@ mod autocomplete;
 mod bookmark_toolbar;
 mod bookmarks;
 mod dialogs;
+mod drag_preview;
 mod personalize;
 mod surface;
 mod tab_drag;
@@ -3558,6 +3559,7 @@ fn run() -> Result<(), nwg::NwgError> {
             if windows.is_empty() || GetMessageW(&mut msg, 0, 0, 0) <= 0 {
                 break;
             }
+            address_drag.reconcile();
             let root = GetAncestor(msg.hwnd, GA_ROOT);
             let Some(app) = windows
                 .iter()

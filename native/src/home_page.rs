@@ -9,7 +9,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -70,6 +70,17 @@ impl Bitmap {
             height: height as i32,
             pixels,
         }
+    }
+    pub unsafe fn paint_icon(&self, dc: isize, mut slot: RECT) -> bool {
+        let width = slot.right - slot.left;
+        let height = slot.bottom - slot.top;
+        if self.width < width && self.height < height {
+            slot.left += (width - self.width) / 2;
+            slot.top += (height - self.height) / 2;
+            slot.right = slot.left + self.width;
+            slot.bottom = slot.top + self.height;
+        }
+        self.paint(dc, slot, false)
     }
     pub unsafe fn paint(&self, dc: isize, rect: RECT, cover: bool) -> bool {
         let mut image = std::ptr::null_mut();
@@ -133,20 +144,7 @@ fn decode(bytes: &[u8], max: u32, allocation: u64) -> Option<image::DynamicImage
     reader.limits(limits);
     reader.decode().ok()
 }
-fn save_image(
-    bytes: &[u8],
-    image_size: u32,
-    directory: &Path,
-    name: &str,
-    cover: bool,
-) -> Option<Bitmap> {
-    let image = decode(
-        bytes,
-        if cover { 8000 } else { 512 },
-        if cover { 96 << 20 } else { 4 << 20 },
-    )?
-    .thumbnail(image_size, image_size)
-    .into_rgba8();
+fn cache_image(image: &RgbaImage, directory: &Path, name: &str) {
     if fs::create_dir_all(directory).is_ok() {
         if let Ok(mut staged) = tempfile::NamedTempFile::new_in(directory) {
             let write = image::DynamicImage::ImageRgba8(image.clone())
@@ -156,7 +154,6 @@ fn save_image(
             }
         }
     }
-    Some(Bitmap::new(image))
 }
 pub fn save_wallpaper(path: &Path) -> Option<String> {
     if fs::metadata(path).ok()?.len() > 32 << 20 {
@@ -165,7 +162,10 @@ pub fn save_wallpaper(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let key = format!("{:x}", Sha256::digest(&bytes));
     let folder = profile_dir("cove-new-tab-images").ok()?;
-    save_image(&bytes, 1920, &folder, &key, true)?;
+    let image = decode(&bytes, 8000, 96 << 20)?
+        .thumbnail(1920, 1920)
+        .into_rgba8();
+    cache_image(&image, &folder, &key);
     folder.join(format!("{key}.png")).is_file().then_some(key)
 }
 pub fn wallpaper(key: &str) -> Option<Bitmap> {
@@ -193,18 +193,33 @@ fn icon_url(
     target: &Url,
     addons: &Addons,
     limit: u64,
+    prefix: bool,
 ) -> Option<Vec<u8>> {
     let mut next = target.clone();
     for _ in 0..4 {
         if next.origin() != base.origin() || addons.blocked(&next) {
             return None;
         }
-        let mut response = agent.get(next.as_str()).call().ok()?;
+        let mut response = agent
+            .get(next.as_str())
+            .header("User-Agent", "Mozilla/5.0")
+            .call()
+            .ok()?;
         if response.status().is_redirection() {
             next = next
                 .join(response.headers().get("Location")?.to_str().ok()?)
                 .ok()?;
         } else if response.status().is_success() {
+            if prefix {
+                let mut bytes = Vec::new();
+                response
+                    .body_mut()
+                    .as_reader()
+                    .take(limit)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                return Some(bytes);
+            }
             return response
                 .body_mut()
                 .with_config()
@@ -218,39 +233,96 @@ fn icon_url(
     None
 }
 fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
+    const ICON_SIDE: u32 = 128;
     let folder = profile_dir("cove-favicons").ok()?;
     let key = format!("{:x}", Sha256::digest(base.as_str().as_bytes()));
-    let cached = folder.join(format!("{key}.png"));
-    if let Ok(bytes) = fs::read(cached) {
-        if let Some(image) = decode(&bytes, 32, 65_536) {
-            return Some(Bitmap::new(image.into_rgba8()));
+    let high_key = format!("{key}-{ICON_SIDE}");
+    let cached = |name: &str| {
+        let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;
+        decode(&bytes, ICON_SIDE, 256 << 10).map(|image| image.into_rgba8())
+    };
+    if let Some(image) = cached(&high_key) {
+        return Some(Bitmap::new(image));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(html) = icon_url(agent, base, base, addons, 256 << 10, true) {
+        let html = scraper::Html::parse_document(&String::from_utf8_lossy(&html));
+        let selector = scraper::Selector::parse(
+            "head link[rel~=icon][href], head link[rel~=apple-touch-icon][href]",
+        )
+        .unwrap();
+        for link in html.select(&selector).take(32) {
+            let tag = link.value();
+            let Some(target) = tag.attr("href").and_then(|href| base.join(href).ok()) else {
+                continue;
+            };
+            if target.origin() != base.origin() {
+                continue;
+            }
+            let vector = tag.attr("type") == Some("image/svg+xml")
+                || target.path().to_ascii_lowercase().ends_with(".svg");
+            let size = tag
+                .attr("sizes")
+                .unwrap_or("")
+                .split_whitespace()
+                .filter_map(|size| size.split_once('x'))
+                .filter_map(|(w, h)| Some(w.parse::<u32>().ok()?.min(h.parse::<u32>().ok()?)))
+                .max()
+                .unwrap_or_else(|| {
+                    if tag.attr("rel") == Some("apple-touch-icon") {
+                        180
+                    } else {
+                        48
+                    }
+                });
+            candidates.push((vector, size, target));
         }
     }
-    let target = base.join("/favicon.ico").ok()?;
-    if let Some(bytes) = icon_url(agent, base, &target, addons, 256 << 10) {
-        if let Some(icon) = save_image(&bytes, 32, &folder, &key, false) {
-            return Some(icon);
+    candidates.sort_by_key(|(vector, size, _)| std::cmp::Reverse((*vector, *size)));
+    let default = base.join("/favicon.ico").ok()?;
+    let mut best: Option<RgbaImage> = None;
+    let mut visited = std::collections::HashSet::new();
+    for (vector, _, url) in candidates.into_iter().take(5).chain([(false, 0, default)]) {
+        if !visited.insert(url.clone()) {
+            continue;
         }
-    }
-    let html = icon_url(agent, base, base, addons, 768 << 10)?;
-    let html = scraper::Html::parse_document(&String::from_utf8_lossy(&html));
-    let selector =
-        scraper::Selector::parse("link[rel~=icon][href], link[rel=apple-touch-icon][href]").ok()?;
-    for link in html.select(&selector).take(5) {
-        let Some(icon) = link
-            .value()
-            .attr("href")
-            .and_then(|href| base.join(href).ok())
-        else {
+        let Some(bytes) = icon_url(agent, base, &url, addons, 512 << 10, false) else {
             continue;
         };
-        if let Some(bytes) = icon_url(agent, base, &icon, addons, 256 << 10) {
-            if let Some(bitmap) = save_image(&bytes, 32, &folder, &key, false) {
-                return Some(bitmap);
+        let image = if vector {
+            crate::theme_artwork::svg_icon(&bytes, ICON_SIDE)
+        } else {
+            decode(&bytes, 1024, 8 << 20).map(|image| {
+                image
+                    .resize(
+                        ICON_SIDE.min(image.width()),
+                        ICON_SIDE.min(image.height()),
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                    .into_rgba8()
+            })
+        };
+        let Some(image) = image else {
+            continue;
+        };
+        let side = image.width().min(image.height());
+        if best
+            .as_ref()
+            .is_none_or(|old| side > old.width().min(old.height()))
+        {
+            best = Some(image);
+            if side >= 96 {
+                break;
             }
         }
     }
-    None
+    if let Some(image) = best {
+        cache_image(&image, &folder, &high_key);
+        Some(Bitmap::new(image))
+    } else {
+        cached(&key).map(Bitmap::new)
+    }
 }
 
 fn client(seconds: u64) -> ureq::Agent {
@@ -367,7 +439,7 @@ impl PageData {
             let Some(url) = crate::url_drop::parse(&mark.url) else {
                 return;
             };
-            let Some(bytes) = icon_url(&client(4), &url, &url, &addons, 768 << 10) else {
+            let Some(bytes) = icon_url(&client(4), &url, &url, &addons, 256 << 10, true) else {
                 return;
             };
             let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));

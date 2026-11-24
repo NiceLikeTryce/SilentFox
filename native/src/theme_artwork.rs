@@ -149,19 +149,36 @@ fn decode_frames<'a>(decoder: impl AnimationDecoder<'a>, budget: usize) -> Optio
     })
 }
 
-fn svg(input: &[u8], budget: usize) -> Option<Artwork> {
-    if input.len() > 512 << 10 {
-        return None;
-    }
-    let text = std::str::from_utf8(input).ok()?;
-    let options = resvg::usvg::Options {
+fn svg_options() -> resvg::usvg::Options<'static> {
+    resvg::usvg::Options {
         max_depth: 96,
         image_href_resolver: resvg::usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
         ..Default::default()
-    };
+    }
+}
+
+pub fn svg_icon(input: &[u8], side: u32) -> Option<RgbaImage> {
+    if input.len() > 512 << 10 {
+        return None;
+    }
+    let text = std::str::from_utf8(input).ok()?;
+    let tree = resvg::usvg::Tree::from_str(text, &svg_options()).ok()?;
+    let size = tree.size();
+    let scale = side as f32 / size.width().max(size.height());
+    let width = (size.width() * scale).ceil().clamp(1., side as f32) as u32;
+    let height = (size.height() * scale).ceil().clamp(1., side as f32) as u32;
+    render_svg(&tree, width, height, scale)
+}
+
+fn svg(input: &[u8], budget: usize) -> Option<Artwork> {
+    if input.len() > 512 << 10 {
+        return None;
+    }
+    let text = std::str::from_utf8(input).ok()?;
+    let options = svg_options();
     let tree = resvg::usvg::Tree::from_str(text, &options).ok()?;
     let size = tree.size();
     let scale = (8192.0 / size.width())

@@ -722,28 +722,50 @@ unsafe fn capsule_alpha(
     alpha: u8,
     rounded: bool,
 ) {
+    rounded_fill(
+        dc,
+        (x as f32, y as f32, width as f32, height as f32),
+        rounded.then_some(height as f32),
+        color,
+        alpha,
+    );
+}
+unsafe fn rounded_fill(
+    dc: HDC,
+    (x, y, width, height): (f32, f32, f32, f32),
+    corner_diameter: Option<f32>,
+    color: u32,
+    alpha: u8,
+) {
     let mut graphics = ptr::null_mut();
     if GdipCreateFromHDC(dc, &mut graphics) != 0 {
         return;
     }
-    if rounded {
+    if corner_diameter.is_some() {
         GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
     }
     let argb = (u32::from(alpha) << 24) | (color & 255) << 16 | color & 0xff00 | color >> 16;
     let mut brush = ptr::null_mut();
     if GdipCreateSolidFill(argb, &mut brush) == 0 {
-        if !rounded {
-            GdipFillRectangleI(graphics, brush, x, y, width, height);
-        } else if width <= height {
-            GdipFillEllipseI(graphics, brush, x, y, width, height);
-        } else {
-            let mut path = ptr::null_mut();
-            if GdipCreatePath(FillModeWinding, &mut path) == 0 {
-                GdipAddPathArcI(path, x, y, height, height, 90., 180.);
-                GdipAddPathArcI(path, x + width - height, y, height, height, 270., 180.);
-                GdipClosePathFigure(path);
-                GdipFillPath(graphics, brush, path);
-                GdipDeletePath(path);
+        match corner_diameter {
+            None => {
+                GdipFillRectangle(graphics, brush, x, y, width, height);
+            }
+            Some(diameter) if diameter >= width && diameter >= height => {
+                GdipFillEllipse(graphics, brush, x, y, width, height);
+            }
+            Some(diameter) => {
+                let d = diameter.min(width).min(height);
+                let mut path = ptr::null_mut();
+                if GdipCreatePath(FillModeWinding, &mut path) == 0 {
+                    GdipAddPathArc(path, x, y, d, d, 180., 90.);
+                    GdipAddPathArc(path, x + width - d, y, d, d, 270., 90.);
+                    GdipAddPathArc(path, x + width - d, y + height - d, d, d, 0., 90.);
+                    GdipAddPathArc(path, x, y + height - d, d, d, 90., 90.);
+                    GdipClosePathFigure(path);
+                    GdipFillPath(graphics, brush, path);
+                    GdipDeletePath(path);
+                }
             }
         }
         GdipDeleteBrush(brush);
@@ -1144,11 +1166,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ink
     };
     if closing && (hover || item.itemState & ODS_SELECTED != 0) {
-        let side = (r.right - r.left - 7).clamp(12, 22);
-        let x = (r.left + r.right - side) / 2;
-        let y = (r.top + r.bottom - side) / 2;
+        let side = (r.right - r.left - 7).clamp(12, 22) as f32;
+        let x = ((r.left + r.right) as f32 - side) / 2.;
+        let y = ((r.top + r.bottom) as f32 - side) / 2.;
         let highlight = crate::theme::mix(palette.selected, palette.selected_ink, 35);
-        capsule(dc, x, y, side, side, white_text_background(highlight));
+        rounded_fill(
+            dc,
+            (x, y, side, side),
+            Some(side),
+            white_text_background(highlight),
+            255,
+        );
         ink = 0x00ffffff;
     }
     SetTextColor(dc, ink);
@@ -1251,8 +1279,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         let mut badge = RECT {
             left: mid - side / 2,
             right: mid + (side + 1) / 2,
-            top: r.top + 3,
-            bottom: r.top + 3 + side,
+            top: r.top + 8,
+            bottom: r.top + 8 + side,
         };
         let glyph = CreateFontW(
             -side / 2,
@@ -1274,21 +1302,26 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         let mut picture = badge;
         InflateRect(&mut picture, -3, -3);
         if hover {
-            capsule_alpha(
+            let hover_side = (side + 12)
+                .min(r.right - r.left - 8)
+                .min(r.bottom - r.top - 7);
+            rounded_fill(
                 dc,
-                badge.left,
-                badge.top,
-                side,
-                side,
+                (
+                    ((badge.left + badge.right - hover_side) as f32) / 2.,
+                    ((badge.top + badge.bottom - hover_side) as f32) / 2.,
+                    hover_side as f32,
+                    hover_side as f32,
+                ),
+                Some(24.),
                 crate::theme::mix(palette.panel, palette.panel_ink, 22),
                 180,
-                true,
             );
         }
         let pictured = if name == "Add shortcut" {
             Icon::Plus.paint(dc, badge, ink)
         } else {
-            icon.is_some_and(|image| image.paint(dc, picture, false))
+            icon.is_some_and(|image| image.paint_icon(dc, picture))
         };
         if !pictured {
             DrawTextW(
@@ -1338,13 +1371,16 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         content.right -= 7;
     }
     let align = if left_aligned { DT_LEFT } else { DT_CENTER };
-    DrawTextW(
-        dc,
-        wide(text).as_ptr(),
-        -1,
-        &mut content,
-        align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
+    let format = align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    let text = wide(text);
+    if matches!(face, Face::Tile(..)) {
+        let mut shadow = content;
+        OffsetRect(&mut shadow, 1, 2);
+        SetTextColor(dc, 0x00070503);
+        DrawTextW(dc, text.as_ptr(), -1, &mut shadow, format);
+        SetTextColor(dc, palette.panel_ink);
+    }
+    DrawTextW(dc, text.as_ptr(), -1, &mut content, format);
     RestoreDC(dc, saved);
     DeleteObject(font);
     DeleteObject(brush);
@@ -1353,42 +1389,42 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
 unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, details: &str, ink: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
-    let mut top = r.top + (r.bottom - r.top) / 10;
-    for (text, size, weight, part) in [(city, 13, 400, 3), (details, 17, 600, 4)] {
-        let height = (r.bottom - r.top) * part / 10;
-        let font = CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let previous = SelectObject(dc, font);
+    let height = (r.bottom - r.top) / 3;
+    let mut top = (r.top + r.bottom) / 2 - height;
+    let font = CreateFontW(
+        -17,
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    );
+    let previous = SelectObject(dc, font);
+    for text in [city, details] {
         DrawTextW(
             dc,
             wide(text).as_ptr(),
             -1,
             &mut RECT {
-                left: r.left + 18,
+                left: r.left + 14,
                 top,
                 right: r.right - 14,
                 bottom: top + height,
             },
-            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
-        SelectObject(dc, previous);
-        DeleteObject(font);
         top += height;
     }
+    SelectObject(dc, previous);
+    DeleteObject(font);
 }
 const MENU_TAG: usize = 0x436f7665;
 pub unsafe fn measure_menu(l: isize) -> bool {
