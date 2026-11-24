@@ -209,8 +209,8 @@ pub const LABELS: [&str; 23] = [
     "Form autofill",
     "Offer to save passwords",
     "", // Keep the legacy settings indices stable.
-    "Pinch to zoom",
-    "Swipe to navigate",
+    "", // Keep legacy setting indices stable.
+    "",
     "Location requests",
     "Camera requests",
     "Microphone requests",

@@ -452,8 +452,8 @@ impl Browser {
         self.go.set_size(24, 24);
         self.star.set_position(address_x + width as i32 + 37, 50);
         self.star.set_size(24, 24);
-        self.extensions.set_position(w as i32 - 71, 45);
-        self.extensions.set_size(30, 30);
+        self.extensions.set_position(w as i32 - 77, 42);
+        self.extensions.set_size(36, 36);
         self.menu.set_position(w as i32 - 41, 44);
         self.menu.set_size(33, 32);
         let show_bar = self.prefs.borrow().bookmarks_bar;
@@ -952,7 +952,7 @@ impl Browser {
                     self.address.set_selection(0..u32::MAX)
                 }
                 0x54 if shift => self.reopen_tab(),
-                0x54 => self.add_tab(),
+                0x54 => self.add_tab_from_keyboard(),
                 0x57 => self.close_active_tab(),
                 _ => {}
             },
@@ -2180,7 +2180,6 @@ impl Browser {
             std::mem::take(&mut tabs[index].state)
         };
         self.restore_tab_state(next);
-        self.address.set_focus();
     }
     fn update_tab_strip(&self, update: impl FnOnce()) {
         use windows_sys::Win32::Graphics::Gdi::*;
@@ -2231,6 +2230,12 @@ impl Browser {
     }
     fn add_tab(&self) {
         self.new_tab(Screen::Home)
+    }
+    fn add_tab_from_keyboard(&self) {
+        if !self.busy.get() {
+            self.add_tab();
+            self.address.set_focus();
+        }
     }
     fn open_link_tab(&self, url: Url, activate: bool) {
         if self.busy.get() {
@@ -2548,7 +2553,6 @@ impl Browser {
         self.window.set_text("Extensions — Cove Native");
         self.resize();
         self.redraw();
-        self.panel.search.set_focus();
     }
     fn web_switch(&self, id: String, on: Option<bool>) {
         if private_window() || self.installing.replace(true) {
@@ -3363,8 +3367,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.navigate(url, None, false);
                     } else if !a.address.text().is_empty() {
                         a.add_tab()
-                    } else {
-                        a.address.set_focus()
                     }
                 }
                 OnButtonClick if handle == a.minimize => unsafe {
@@ -3572,6 +3574,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 DispatchMessageW(&msg);
                 continue;
             };
+            chrome::blur_text_on_click(root, &msg);
             if address_drag.handle(&app, &msg) || drag.handle(&app, &msg, &mut windows) {
                 continue;
             }
@@ -3739,7 +3742,7 @@ fn run() -> Result<(), nwg::NwgError> {
                                     app.reopen_tab();
                                 }
                             } else {
-                                app.add_tab();
+                                app.add_tab_from_keyboard();
                             }
                             continue;
                         }

@@ -62,6 +62,7 @@ fn modal_with_entry(
                 }
                 break;
             }
+            crate::chrome::blur_text_on_click(h, &msg);
             if msg.message == WM_KEYDOWN && msg.wParam == 27 {
                 break;
             }

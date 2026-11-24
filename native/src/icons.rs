@@ -179,7 +179,7 @@ impl Icon {
             / if leading {
                 30.
             } else if self == Self::Extensions {
-                31.
+                37.2
             } else if self == Self::Close {
                 56.
             } else if self == Self::CloseWindow {
@@ -233,6 +233,17 @@ impl Icon {
                     Z => {
                         GdipClosePathFigure(path);
                     }
+                }
+            }
+            if self == Self::Extensions {
+                let mut bounds: RectF = std::mem::zeroed();
+                if GdipGetPathWorldBounds(path, &mut bounds, ptr::null_mut(), pen) == 0 {
+                    GdipTranslateWorldTransform(
+                        g,
+                        (r.left + r.right) as f32 / 2. - bounds.X - bounds.Width / 2.,
+                        (r.top + r.bottom) as f32 / 2. - bounds.Y - bounds.Height / 2.,
+                        MatrixOrderPrepend,
+                    );
                 }
             }
             if matches!(self, Self::Saved | Self::Extensions) {

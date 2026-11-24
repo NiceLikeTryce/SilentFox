@@ -17,6 +17,40 @@ use windows_sys::Win32::{
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
+
+unsafe fn is_text_field(hwnd: HWND) -> bool {
+    let mut name = [0u16; 32];
+    let count = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+    if count <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&name[..count as usize]);
+    name.eq_ignore_ascii_case("edit")
+        || name
+            .get(..8)
+            .is_some_and(|name| name.eq_ignore_ascii_case("richedit"))
+}
+
+pub unsafe fn blur_text_on_click(window: HWND, msg: &MSG) {
+    if !matches!(
+        msg.message,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_NCLBUTTONDOWN
+            | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN
+            | WM_NCXBUTTONDOWN
+    ) || is_text_field(msg.hwnd)
+    {
+        return;
+    }
+    let focused = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+    if focused != 0 && GetAncestor(focused, GA_ROOT) == window && is_text_field(focused) {
+        SetFocus(window);
+    }
+}
 pub fn button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
     let mut b = nwg::Button::default();
     nwg::Button::builder()
@@ -402,9 +436,7 @@ unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
 }
 unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> bool {
     let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
-    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
-        && (length != 0 || style != EditStyle::Blended as usize)
-    {
+    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
         return false;
     }
     let mut text = vec![
@@ -475,6 +507,44 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
     }
     true
 }
+
+const ADDRESS_CARET_TIMER: usize = 0xC0CA;
+const ADDRESS_CARET: windows_sys::core::PCWSTR = windows_sys::w!("CoveAddressCaret");
+
+unsafe fn address_caret_rect(hwnd: HWND) -> Option<RECT> {
+    let mut state: GUITHREADINFO = zeroed();
+    state.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(0, &mut state) != 0 && state.hwndFocus == hwnd && state.hwndCaret == hwnd {
+        Some(state.rcCaret)
+    } else {
+        None
+    }
+}
+
+unsafe fn restart_address_caret(hwnd: HWND) {
+    if address_caret_rect(hwnd).is_none() {
+        return;
+    }
+    if GetPropW(hwnd, ADDRESS_CARET) == 0 && HideCaret(hwnd) == 0 {
+        return;
+    }
+    SetPropW(hwnd, ADDRESS_CARET, 2);
+    let interval = GetCaretBlinkTime();
+    if interval != 0 && interval != u32::MAX {
+        SetTimer(hwnd, ADDRESS_CARET_TIMER, interval, None);
+    } else {
+        KillTimer(hwnd, ADDRESS_CARET_TIMER);
+    }
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+unsafe fn stop_address_caret(hwnd: HWND) {
+    KillTimer(hwnd, ADDRESS_CARET_TIMER);
+    if RemovePropW(hwnd, ADDRESS_CARET) != 0 {
+        ShowCaret(hwnd);
+    }
+}
+
 unsafe extern "system" fn flat_edit(
     hwnd: HWND,
     message: u32,
@@ -503,16 +573,32 @@ unsafe extern "system" fn flat_edit(
             0
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if blended && message == WM_KILLFOCUS {
+                stop_address_caret(hwnd);
+            }
             let result = DefSubclassProc(hwnd, message, w, l);
+            if blended && message == WM_SETFOCUS {
+                restart_address_caret(hwnd);
+            }
             edit_margins(hwnd);
             InvalidateRect(hwnd, ptr::null(), 0);
             result
+        }
+        WM_TIMER if blended && w == ADDRESS_CARET_TIMER => {
+            let phase = GetPropW(hwnd, ADDRESS_CARET);
+            if phase != 0 {
+                if let Some(rect) = address_caret_rect(hwnd) {
+                    SetPropW(hwnd, ADDRESS_CARET, if phase == 2 { 1 } else { 2 });
+                    InvalidateRect(hwnd, &rect, 0);
+                }
+            }
+            0
         }
         WM_NCHITTEST => HTCLIENT as isize,
         WM_PAINT if blended => {
             // Give the native text and selection painter a full client buffer.
             // After a tab switch its clipped display DC can have a different origin.
-            let caret_hidden = HideCaret(hwnd) != 0;
+            // BeginPaint and EndPaint manage the system caret's visibility.
             let mut paint = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
             if dc != 0 {
@@ -521,21 +607,33 @@ unsafe extern "system" fn flat_edit(
                 buffered(dc, rect, |buffer| {
                     fill_edit(hwnd, buffer, &rect);
                     SendMessageW(hwnd, WM_PRINTCLIENT, buffer as usize, PRF_CLIENT as isize);
+                    // Blinking is independent of theme repaint frequency.
+                    if GetPropW(hwnd, ADDRESS_CARET) == 2 {
+                        if let Some(caret) = address_caret_rect(hwnd) {
+                            fill(buffer, &caret, 0x00ffffff);
+                        }
+                    }
                 });
             }
             EndPaint(hwnd, &paint);
-            if caret_hidden {
-                ShowCaret(hwnd);
-            }
             0
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
-        WM_SETTEXT if blended => {
+        WM_CHAR | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_PASTE
+        | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_COMPOSITION | WM_SETTEXT | 0x00b1
+            if blended =>
+        {
             let result = DefSubclassProc(hwnd, message, w, l);
-            InvalidateRect(hwnd, ptr::null(), 0);
+            restart_address_caret(hwnd);
+            if message == WM_SETTEXT {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             result
         }
         WM_SETFONT => {
+            if blended {
+                stop_address_caret(hwnd);
+            }
             let result = DefSubclassProc(hwnd, message, w, l);
             SetWindowPos(
                 hwnd,
@@ -546,6 +644,9 @@ unsafe extern "system" fn flat_edit(
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            if blended {
+                restart_address_caret(hwnd);
+            }
             result
         }
         WM_ERASEBKGND if blended => 1,
@@ -556,6 +657,9 @@ unsafe extern "system" fn flat_edit(
             1
         }
         WM_NCDESTROY => {
+            if blended {
+                stop_address_caret(hwnd);
+            }
             RemoveWindowSubclass(hwnd, Some(flat_edit), id);
             DefSubclassProc(hwnd, message, w, l)
         }
@@ -879,6 +983,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             | Face::FieldGlyph(_)
             | Face::Bookmark(..)
             | Face::BookmarkFolder(_)
+            | Face::Glyph(_)
     ) {
         buffered(item.hDC, item.rcItem, |dc| {
             draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, false);
@@ -1154,6 +1259,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             if selected {
                 tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
             }
+        }
+    } else if matches!(face, Face::Glyph("⊞")) {
+        if interacted {
+            capsule_alpha(
+                dc,
+                r.left + 1,
+                r.top + 1,
+                r.right - r.left - 2,
+                r.bottom - r.top - 2,
+                if artwork { palette.ink } else { shade },
+                if artwork { 30 } else { 255 },
+                true,
+            );
         }
     } else if artwork || field_glyph {
         if interacted {
