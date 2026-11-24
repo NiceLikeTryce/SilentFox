@@ -81,6 +81,7 @@ fn build_button(
 }
 const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("CoveHoverPeer");
 const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabHighlighted");
+const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabCloseHover");
 const HOVER_TIMER: usize = 0xC077;
 struct HoverFade {
     start: Instant,
@@ -126,7 +127,11 @@ pub fn pair_hover(tab: &nwg::Button, close: &nwg::Button) {
     unsafe {
         SetPropW(tab, HOVER_PEER, close);
         SetPropW(close, HOVER_PEER, tab);
+        SetPropW(close, CLOSE_HOVER_STATE, 1);
     }
+}
+pub fn invalidate_tab(tab: &nwg::Button) {
+    unsafe { repaint_hover(tab.handle.hwnd().unwrap() as HWND) }
 }
 unsafe fn repaint_hover(hwnd: HWND) {
     InvalidateRect(hwnd, ptr::null(), 0);
@@ -143,6 +148,21 @@ unsafe extern "system" fn hover_button(
     id: usize,
     tracking: usize,
 ) -> LRESULT {
+    // The X and its tab share a highlight, but entering the X has its own fill.
+    // Give that fill one immediate paint even if the tab pair is already hovered.
+    let close_transition = match message {
+        WM_MOUSEMOVE if w & 1 == 0 => GetPropW(hwnd, CLOSE_HOVER_STATE) == 1,
+        0x02A3 => GetPropW(hwnd, CLOSE_HOVER_STATE) == 2, // WM_MOUSELEAVE
+        _ => false,
+    };
+    if close_transition {
+        RedrawWindow(
+            hwnd,
+            ptr::null(),
+            0,
+            RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+        );
+    }
     match message {
         WM_MOUSEMOVE if tracking == 0 => {
             let mut event = TRACKMOUSEEVENT {
@@ -199,6 +219,7 @@ unsafe extern "system" fn hover_button(
                 states.borrow_mut().remove(&hwnd);
             });
             RemovePropW(hwnd, TAB_HIGHLIGHTED);
+            RemovePropW(hwnd, CLOSE_HOVER_STATE);
             let peer = RemovePropW(hwnd, HOVER_PEER);
             if peer != 0 {
                 RemovePropW(peer, HOVER_PEER);
@@ -1493,6 +1514,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         ink
     };
+    if closing {
+        SetPropW(item.hwndItem, CLOSE_HOVER_STATE, if hover { 2 } else { 1 });
+    }
     if closing && (hover || item.itemState & ODS_SELECTED != 0) {
         let side = (r.right - r.left - 7).clamp(12, 22) as f32;
         let x = ((r.left + r.right) as f32 - side) / 2.;

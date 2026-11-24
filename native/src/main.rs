@@ -2445,7 +2445,9 @@ impl Browser {
                 page: std::mem::take(&mut view.page),
                 offset: view.offset,
             };
-            self.active.set(index);
+            let old_index = self.active.replace(index);
+            chrome::invalidate_tab(&tabs[old_index].button);
+            chrome::invalidate_tab(&tabs[index].button);
             std::mem::take(&mut tabs[index].state)
         };
         self.restore_tab_state(next);
