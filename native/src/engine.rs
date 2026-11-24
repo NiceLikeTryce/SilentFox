@@ -737,6 +737,26 @@ impl Tab {
         }
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
     }
+    pub fn attach_popup(
+        &self,
+        request: &ICoreWebView2NewWindowRequestedEventArgs,
+        active: bool,
+    ) -> Result<(), String> {
+        unsafe {
+            let mut address = PWSTR::null();
+            result(request.Uri(&mut address))?;
+            let address = CoTaskMemPWSTR::from(address).to_string();
+            result(request.SetNewWindow(&self.core))?;
+            if matches!(address.as_str(), "" | "about:blank") {
+                self.present(active);
+            } else {
+                // Attaching a link popup starts navigation when its deferral
+                // completes. Keep the native loading page until DocumentReady.
+                self.visible(active);
+            }
+            Ok(())
+        }
+    }
     pub fn install_package(
         &self,
         folder: tempfile::TempDir,

@@ -931,10 +931,7 @@ impl Browser {
                 match target {
                     Destination::Address(u) => web.navigate(&u),
                     Destination::ExtensionOptions(page) => web.open_options(&page),
-                    Destination::Popup(p) => unsafe {
-                        web.present(active && !self.is_minimized());
-                        p.0.SetNewWindow(&web.core).map_err(|e| e.to_string())
-                    },
+                    Destination::Popup(p) => web.attach_popup(&p.0, active && !self.is_minimized()),
                 }
             });
             if let Err(e) = result {
