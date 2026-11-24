@@ -17,6 +17,7 @@ use windows::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+pub type SharedRuntime = (ICoreWebView2Environment, Option<String>);
 pub enum Event {
     ExtensionResult(Result<String, String>),
     Ready(u64, Result<Rc<Tab>, String>),
@@ -354,7 +355,7 @@ impl Tab {
         token: u64,
         parent: isize,
         folder: &Path,
-        shared: Option<(ICoreWebView2Environment, Option<String>)>,
+        shared: Option<SharedRuntime>,
         addons: Rc<RefCell<Addons>>,
         events: Events,
     ) {

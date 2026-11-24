@@ -20,6 +20,7 @@ mod engine;
 mod home_page;
 mod icons;
 mod manager;
+mod motion;
 mod packages;
 mod variant;
 mod view;
@@ -50,6 +51,8 @@ type MediaResult = (Arc<AtomicBool>, Result<(), String>);
 const LOADING: &str = "Loading...";
 const LOADING_TIMER: usize = 0xC073;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
+const WARM_TAB_TIMER: usize = 0xC075;
+const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
 #[derive(Default)]
 struct TabState {
@@ -125,6 +128,7 @@ struct Browser {
     prefs: RefCell<Prefs>,
     saved: RefCell<Vec<bookmarks::Bookmark>>,
     recent: RefCell<Vec<Url>>,
+    recent_titles: RefCell<std::collections::HashMap<String, String>>,
     completion: Option<autocomplete::Completion>,
     window: nwg::Window,
     fullscreen: Cell<Option<(i32, WINDOWPLACEMENT)>>,
@@ -146,8 +150,12 @@ struct Browser {
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     bookmark_folders: RefCell<Vec<(String, nwg::Button)>>,
     tabs: RefCell<Vec<Tab>>,
+    tab_motion: RefCell<motion::TabStrip>,
     closed_tabs: RefCell<Vec<ClosedTab>>,
     opening: Cell<Option<u64>>,
+    shared_runtime: RefCell<Option<engine::SharedRuntime>>,
+    warm_web: RefCell<Option<Rc<engine::Tab>>>,
+    can_warm_web: Cell<bool>,
     token: Cell<u64>,
     active: Cell<usize>,
     position: Cell<usize>,
@@ -281,6 +289,9 @@ impl Browser {
             prefs: RefCell::new(prefs),
             saved: Default::default(),
             recent: Default::default(),
+            recent_titles: RefCell::new(
+                source.map_or_else(Default::default, |app| app.recent_titles.borrow().clone()),
+            ),
             web_events,
             web_rx,
             panel,
@@ -316,9 +327,15 @@ impl Browser {
             bookmarks: Default::default(),
             bookmark_folders: Default::default(),
             tabs: RefCell::new(vec![first]),
+            tab_motion: Default::default(),
             closed_tabs: Default::default(),
             active: Cell::new(0),
             opening: Cell::new(None),
+            shared_runtime: RefCell::new(
+                source.and_then(|window| window.shared_runtime.borrow().clone()),
+            ),
+            warm_web: Default::default(),
+            can_warm_web: Cell::new(!private_window() && source.is_none()),
             token: Cell::new(0),
             position: Cell::new(0),
             canvas,
@@ -399,13 +416,20 @@ impl Browser {
         if let Some(state) = window_state::WindowState::capture(hwnd, before_fullscreen) {
             if let Ok(executable) = std::env::current_exe() {
                 if let Some(folder) = executable.parent() {
-                    let _ = Prefs::update(folder, |prefs| prefs.window_state = Some(state));
+                    let titles = self.recent_titles.borrow();
+                    let _ = Prefs::update(folder, |prefs| {
+                        prefs.window_state = Some(state);
+                        for (url, _) in &prefs.address_choices {
+                            if let Some(title) = titles.get(url) {
+                                prefs.address_titles.insert(url.clone(), title.clone());
+                            }
+                        }
+                    });
                 }
             }
         }
     }
     fn layout_tabs(&self, w: u32) {
-        use windows_sys::Win32::Graphics::Gdi::*;
         let tabs = self.tabs.borrow();
         let visible = tabs
             .len()
@@ -444,31 +468,12 @@ impl Browser {
             0,
         ));
         drop(tabs);
-        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW;
         unsafe {
-            let mut batch = BeginDeferWindowPos(positions.len() as i32);
-            for &(hwnd, x, width, visibility) in &positions {
-                if batch == 0 {
-                    break;
-                }
-                batch = DeferWindowPos(batch, hwnd, 0, x, 0, width, height, flags | visibility);
-            }
-            if batch == 0 || EndDeferWindowPos(batch) == 0 {
-                for (hwnd, x, width, visibility) in positions {
-                    SetWindowPos(hwnd, 0, x, 0, width, height, flags | visibility);
-                }
-            }
-            // Repaint the finalized tab strip without hiding the browser or touching its page.
-            RedrawWindow(
+            self.tab_motion.borrow_mut().layout(
                 self.window.handle.hwnd().unwrap() as isize,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: px(w as i32),
-                    bottom: height,
-                },
-                0,
-                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+                px(w as i32),
+                height,
+                positions,
             );
         }
     }
@@ -858,19 +863,32 @@ impl Browser {
             return;
         }
         let tabs = self.tabs.borrow();
-        let Some(id) = tabs
-            .iter()
-            .find_map(|t| t.pending.as_ref().map(|(id, _)| *id))
+        let Some(id) = tabs[self.active.get()]
+            .pending
+            .as_ref()
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                tabs.iter()
+                    .find_map(|t| t.pending.as_ref().map(|(id, _)| *id))
+            })
             .or_else(|| self.switch_job.borrow().as_ref().map(|_| 0))
+            .or_else(|| self.can_warm_web.replace(false).then_some(WARM_TAB))
         else {
             return;
         };
-        let shared = tabs.iter().find_map(|t| {
-            t.web
-                .as_ref()
-                .map(|w| (w.env.clone(), w.extension_id.clone()))
-        });
         drop(tabs);
+        self.can_warm_web.set(false);
+        if !matches!(id, 0 | WARM_TAB) {
+            let warm = self.warm_web.borrow_mut().take();
+            if let Some(web) = warm {
+                unsafe {
+                    KillTimer(self.window.handle.hwnd().unwrap() as _, WARM_TAB_TIMER);
+                }
+                self.web_ready(id, Ok(web));
+                return;
+            }
+        }
+        let shared = self.shared_runtime.borrow().clone();
         self.opening.set(Some(id));
         match std::env::current_exe() {
             Ok(p) => engine::Tab::start(
@@ -937,6 +955,28 @@ impl Browser {
             return;
         }
         if let Event::Ready(token, result) = event {
+            if let Ok(web) = &result {
+                self.shared_runtime
+                    .replace(Some((web.env.clone(), web.extension_id.clone())));
+            }
+            if token == WARM_TAB {
+                self.opening.set(None);
+                if let Ok(web) = result {
+                    let timer = unsafe {
+                        SetTimer(
+                            self.window.handle.hwnd().unwrap() as _,
+                            WARM_TAB_TIMER,
+                            8000,
+                            None,
+                        )
+                    };
+                    if timer != 0 {
+                        self.warm_web.replace(Some(web));
+                    }
+                }
+                self.start_pending();
+                return;
+            }
             if token == 0 {
                 self.opening.set(None);
                 let job = self.switch_job.borrow_mut().take();
@@ -994,7 +1034,11 @@ impl Browser {
                     let web = self.tabs.borrow()[i].web.clone().unwrap();
                     let (source, title, _, _) = web.state();
                     if let Ok(url) = Url::parse(&source) {
+                        let title_changed = self.remember_page_title(&url, &title);
                         self.remember(&url);
+                        if title_changed {
+                            self.update_completion();
+                        }
                         let label = if title.trim().is_empty() {
                             url.host_str().unwrap_or("Page")
                         } else {
@@ -1673,6 +1717,23 @@ impl Browser {
             _ => {}
         }
     }
+    fn remember_page_title(&self, url: &Url, title: &str) -> bool {
+        if url.scheme() != "https" || title.is_empty() || title == LOADING {
+            return false;
+        }
+        let title: String = title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let mut titles = self.recent_titles.borrow_mut();
+        if title.is_empty() || titles.get(url.as_str()) == Some(&title) {
+            return false;
+        }
+        titles.insert(url.as_str().to_owned(), title);
+        true
+    }
     fn remember(&self, u: &Url) {
         if u.scheme() != "https" {
             return;
@@ -1684,7 +1745,11 @@ impl Browser {
             }
             recent.retain(|x| x != u);
             recent.insert(0, u.clone());
-            recent.truncate(200);
+            if recent.len() > 200 {
+                if let Some(removed) = recent.pop() {
+                    self.recent_titles.borrow_mut().remove(removed.as_str());
+                }
+            }
         }
         self.update_completion();
     }
@@ -1692,6 +1757,7 @@ impl Browser {
         if let Some(completion) = &self.completion {
             let prefs = self.prefs.borrow();
             let saved = self.saved.borrow();
+            let titles = self.recent_titles.borrow();
             let choices = if private_window() {
                 &[][..]
             } else {
@@ -1715,10 +1781,21 @@ impl Browser {
                 if !seen.insert(address.to_string()) {
                     continue;
                 }
-                let title = saved
-                    .iter()
-                    .find(|item| item.url == url)
-                    .map(|item| item.title.as_str())
+                let title = titles
+                    .get(address.as_str())
+                    .map(String::as_str)
+                    .or_else(|| {
+                        (!private_window())
+                            .then(|| prefs.address_titles.get(address.as_str()))
+                            .flatten()
+                            .map(String::as_str)
+                    })
+                    .or_else(|| {
+                        saved
+                            .iter()
+                            .find(|item| item.url == url)
+                            .map(|item| item.title.as_str())
+                    })
                     .or_else(|| {
                         prefs
                             .shortcuts
@@ -2532,14 +2609,18 @@ impl Browser {
         if closed.len() >= 20 {
             closed.remove(0);
         }
+        let label = tab.button.text();
         closed.push(ClosedTab {
             state: tab.state,
             screen: tab.screen,
-            label: tab.button.text(),
+            label: label.clone(),
             manager: tab.manager,
             index,
             address,
         });
+        self.tab_motion
+            .borrow_mut()
+            .retire(tab.button, tab.close, label);
     }
     fn reopen_tab(&self) {
         if self.busy.get() || self.closed_tabs.borrow().is_empty() {
@@ -3015,6 +3096,18 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.finish_web_handoff();
                         Some(0)
                     }
+                    WM_TIMER if w == WARM_TAB_TIMER => {
+                        KillTimer(raw as _, WARM_TAB_TIMER);
+                        a.warm_web.borrow_mut().take();
+                        if a.tabs.borrow().iter().all(|tab| tab.web.is_none()) {
+                            a.shared_runtime.borrow_mut().take();
+                        }
+                        Some(0)
+                    }
+                    WM_TIMER if w == motion::TAB_TIMER => {
+                        a.tab_motion.borrow_mut().tick(raw as _);
+                        Some(0)
+                    }
                     autocomplete::ACCEPT => {
                         a.enter(false);
                         Some(0)
@@ -3429,6 +3522,12 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                     );
                                     return Some(1);
                                 }
+                            }
+                        }
+                        if let Ok(motion) = a.tab_motion.try_borrow() {
+                            if let Some(face) = motion.retired_face(item.hwndItem) {
+                                chrome::draw(item, face);
+                                return Some(1);
                             }
                         }
                         None

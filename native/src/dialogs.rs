@@ -49,7 +49,7 @@ fn modal_with_entry(
         let parent = owner.handle.hwnd().unwrap() as isize;
         let h = win.handle.hwnd().unwrap() as isize;
         windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(parent, 0);
-        win.set_visible(true);
+        crate::motion::show_popup(h, true);
         if let Some((input, _)) = entry {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(input);
         }

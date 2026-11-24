@@ -1,5 +1,5 @@
 use native_windows_gui as nwg;
-use std::{mem::zeroed, ptr};
+use std::{cell::RefCell, collections::HashMap, mem::zeroed, ptr, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*, GdiPlus::*},
@@ -81,6 +81,45 @@ fn build_button(
 }
 const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("CoveHoverPeer");
 const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabHighlighted");
+const HOVER_TIMER: usize = 0xC077;
+struct HoverFade {
+    start: Instant,
+    from: u32,
+    target: u32,
+}
+impl HoverFade {
+    fn value(&self) -> u32 {
+        let t = crate::motion::ease(self.start.elapsed().as_secs_f32() / 0.12);
+        (self.from as f32 + (self.target as f32 - self.from as f32) * t).round() as u32
+    }
+}
+thread_local! {
+    static HOVER_FADES: RefCell<HashMap<HWND, HoverFade>> = RefCell::new(HashMap::new());
+}
+unsafe fn hover_strength(hwnd: HWND, hovering: bool) -> u32 {
+    let target = if hovering { 100 } else { 0 };
+    HOVER_FADES.with(|states| {
+        let mut states = states.borrow_mut();
+        if let Some(fade) = states.get(&hwnd).filter(|fade| fade.target == target) {
+            return fade.value();
+        }
+        let from = states.get(&hwnd).map_or(0, HoverFade::value);
+        if from == target || !crate::motion::enabled() || SetTimer(hwnd, HOVER_TIMER, 15, None) == 0
+        {
+            states.remove(&hwnd);
+            return target;
+        }
+        states.insert(
+            hwnd,
+            HoverFade {
+                start: Instant::now(),
+                from,
+                target,
+            },
+        );
+        from
+    })
+}
 pub fn pair_hover(tab: &nwg::Button, close: &nwg::Button) {
     let tab = tab.handle.hwnd().unwrap() as HWND;
     let close = close.handle.hwnd().unwrap() as HWND;
@@ -136,8 +175,29 @@ unsafe extern "system" fn hover_button(
             SetWindowSubclass(hwnd, Some(hover_button), id, 0);
             repaint_hover(hwnd);
         }
+        WM_TIMER if w == HOVER_TIMER => {
+            let done = HOVER_FADES.with(|states| {
+                let mut states = states.borrow_mut();
+                let done = states
+                    .get(&hwnd)
+                    .is_none_or(|fade| fade.value() == fade.target);
+                if done && states.get(&hwnd).is_some_and(|fade| fade.target == 0) {
+                    states.remove(&hwnd);
+                }
+                done
+            });
+            if done {
+                KillTimer(hwnd, HOVER_TIMER);
+            }
+            repaint_hover(hwnd);
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_NCDESTROY => {
+            KillTimer(hwnd, HOVER_TIMER);
+            HOVER_FADES.with(|states| {
+                states.borrow_mut().remove(&hwnd);
+            });
             RemovePropW(hwnd, TAB_HIGHLIGHTED);
             let peer = RemovePropW(hwnd, HOVER_PEER);
             if peer != 0 {
@@ -219,6 +279,27 @@ fn style_edit_as(edit: &nwg::TextInput, margin: usize, style: EditStyle) {
 }
 pub fn edit_background() -> u32 {
     white_text_background(crate::theme::current().field)
+}
+fn address_background() -> u32 {
+    let palette = crate::theme::current();
+    crate::theme::mix(palette.toolbar, palette.field, 50)
+}
+fn address_ink() -> u32 {
+    let palette = crate::theme::current();
+    let ink = if palette.field_ink == crate::theme::COVE.field_ink {
+        0x00ffffff
+    } else {
+        palette.field_ink
+    };
+    let background = relative_luminance(address_background());
+    let text = relative_luminance(ink);
+    if (background.max(text) + 0.05) / (background.min(text) + 0.05) >= 4.5 {
+        ink
+    } else if background > 0.179 {
+        0
+    } else {
+        0x00ffffff
+    }
 }
 pub const EDIT_VIEWPORT_HEIGHT: u32 = 24;
 pub struct SearchClip {
@@ -497,7 +578,16 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
     if font != 0 {
         SelectObject(dc, font);
     }
-    SetTextColor(dc, if address_hint { 0x00c1bfbc } else { 0x00ffffff });
+    SetTextColor(
+        dc,
+        if address_hint {
+            crate::theme::mix(address_background(), address_ink(), 75)
+        } else if style == EditStyle::Blended as usize {
+            address_ink()
+        } else {
+            0x00ffffff
+        },
+    );
     SetBkMode(dc, TRANSPARENT as i32);
     DrawTextW(
         dc,
@@ -623,7 +713,7 @@ unsafe extern "system" fn flat_edit(
                     // Blinking is independent of theme repaint frequency.
                     if GetPropW(hwnd, ADDRESS_CARET) == 2 {
                         if let Some(caret) = address_caret_rect(hwnd) {
-                            fill(buffer, &caret, 0x00ffffff);
+                            fill(buffer, &caret, address_ink());
                         }
                     }
                 });
@@ -744,7 +834,7 @@ pub unsafe fn translucent_field(dc: HDC, rect: RECT, rounded: bool) {
         rect.top,
         rect.right - rect.left,
         rect.bottom - rect.top,
-        edit_background(),
+        crate::theme::current().field,
         128,
         rounded,
     );
@@ -800,8 +890,8 @@ impl EditBackdrop {
             GetViewportOrgEx(dc, &mut brush_origin);
         }
         SetBrushOrgEx(dc, brush_origin.x, brush_origin.y, ptr::null_mut());
-        SetTextColor(dc, 0x00ffffff);
-        SetBkColor(dc, edit_background());
+        SetTextColor(dc, address_ink());
+        SetBkColor(dc, address_background());
         SetBkMode(dc, TRANSPARENT as i32);
         cached.brush
     }
@@ -1131,6 +1221,23 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         }
         _ => None,
     };
+    let tab_hover = tab.is_some_and(|tab| {
+        PtInRect(
+            &RECT {
+                top: hit_top,
+                ..tab
+            },
+            point,
+        ) != 0
+    });
+    let hover_fade = hover_strength(
+        item.hwndItem,
+        if tab.is_some() {
+            tab_hover && !disabled
+        } else {
+            hover
+        },
+    );
     if matches!(face, Face::More) {
         let x = (r.left + r.right) / 2 - 1;
         let y = (r.top + r.bottom) / 2 - 1;
@@ -1157,10 +1264,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             (true, true, _) => 0x001122a9,
             (true, _, true) => 0x001623e8,
             (_, true, _) => crate::theme::mix(base, palette.tab_ink, 30),
-            (_, _, true) => crate::theme::mix(base, palette.tab_ink, 17),
-            _ => base,
+            _ => crate::theme::mix(base, palette.tab_ink, 17 * hover_fade / 100),
         };
-        if !artwork || pressed || hover {
+        if !artwork || pressed || hover_fade != 0 {
             let shade = if pressed || hover {
                 white_text_background(shade)
             } else {
@@ -1208,19 +1314,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         return;
     }
     let shade = if item.itemState & ODS_SELECTED != 0 {
-        0x003b3028
+        crate::theme::mix(base, palette.accent, 24)
     } else if selected {
         palette.selected
-    } else if hover || (!matches!(face, Face::Category(..)) && item.itemState & ODS_FOCUS != 0) {
+    } else if !matches!(face, Face::Category(..)) && item.itemState & ODS_FOCUS != 0 {
         crate::theme::mix(base, palette.ink, 17)
     } else {
-        base
+        crate::theme::mix(base, palette.ink, 17 * hover_fade / 100)
     };
     let brush = CreateSolidBrush(shade);
     SelectObject(dc, brush);
     let outline = CreatePen(PS_SOLID, 1, if selected { 0x004e3e31 } else { shade });
     SelectObject(dc, outline);
-    let interacted = hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
+    let focus_fill = item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
+    let interacted = hover_fade != 0 || focus_fill;
     if over_home {
         if !matches!(face, Face::Tile(..)) {
             capsule_alpha(
@@ -1253,19 +1360,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else if let Some(tab) = tab {
         let width = tab.right - tab.left;
         let height = tab.bottom - tab.top - 4;
-        let tab_hover = PtInRect(
-            &RECT {
-                top: hit_top,
-                ..tab
-            },
-            point,
-        ) != 0;
         if tab_hover {
             SetPropW(item.hwndItem, TAB_HIGHLIGHTED, 1);
         } else {
             RemovePropW(item.hwndItem, TAB_HIGHLIGHTED);
         }
-        if selected || tab_hover {
+        if selected || hover_fade != 0 {
             let bounds = (
                 (tab.left + 1) as f32,
                 (tab.top + 2) as f32,
@@ -1276,10 +1376,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             let light_ink =
                 (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
             let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
-            let surface = match (selected, tab_hover) {
-                (true, true) => crate::theme::mix(palette.selected, neutral, 12),
-                (true, false) => palette.selected,
-                _ => crate::theme::mix(base, neutral, 22),
+            let surface = if selected {
+                crate::theme::mix(palette.selected, neutral, 12 * hover_fade / 100)
+            } else {
+                crate::theme::mix(base, neutral, 22)
             };
             rounded_fill(
                 dc,
@@ -1289,9 +1389,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 if selected {
                     128
                 } else if artwork {
-                    204
+                    (204 * hover_fade / 100) as u8
                 } else {
-                    255
+                    (255 * hover_fade / 100) as u8
                 },
             );
             if selected {

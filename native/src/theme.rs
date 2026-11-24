@@ -80,29 +80,32 @@ thread_local! {
 struct ThemeArtwork {
     key: String,
     dark: bool,
+    palette: Palette,
     layers: Vec<Layer>,
     started: Instant,
 }
 pub fn apply(prefs: &crate::personalize::Prefs) {
-    PALETTE.set(prefs.palette());
+    let fallback = prefs.palette();
     let Some(key) = prefs
         .active_theme()
         .and_then(|theme| theme.archive.as_ref())
         .filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
+        PALETTE.set(fallback);
         ARTWORK.set(None);
         return;
     };
     let dark = prefs.appearance == 2;
     ARTWORK.with(|state| {
-        if state
+        if let Some(art) = state
             .borrow()
             .as_ref()
-            .is_some_and(|art| &art.key == key && art.dark == dark)
+            .filter(|art| &art.key == key && art.dark == dark)
         {
+            PALETTE.set(art.palette);
             return;
         }
-        let artwork = theme_directory()
+        let (palette, layers) = theme_directory()
             .ok()
             .and_then(|dir| File::open(dir.join(format!("{key}.xpi"))).ok())
             .and_then(|file| zip::ZipArchive::new(file).ok())
@@ -113,13 +116,18 @@ pub fn apply(prefs: &crate::personalize::Prefs) {
                 } else {
                     &manifest["theme"]
                 };
-                Some(load_layers(&mut archive, theme))
+                Some((
+                    palette_from(theme).unwrap_or(fallback),
+                    load_layers(&mut archive, theme),
+                ))
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (fallback, Vec::new()));
+        PALETTE.set(palette);
         state.replace(Some(ThemeArtwork {
             key: key.clone(),
             dark,
-            layers: artwork,
+            palette,
+            layers,
             started: Instant::now(),
         }));
     });
@@ -190,10 +198,28 @@ fn palette_from(theme: &Value) -> Option<Palette> {
             .and_then(|v| color(v, default))
             .unwrap_or(default)
     };
-    let frame = get("frame", COVE.frame);
-    let toolbar = get("toolbar", COVE.toolbar);
-    let field = get("toolbar_field", COVE.field);
-    let ink = get("toolbar_text", get("bookmark_text", COVE.ink));
+    let theme_frame = ["frame", "accentcolor"]
+        .into_iter()
+        .find_map(|key| colors.get(key).and_then(|v| color(v, COVE.frame)));
+    let frame = theme_frame.unwrap_or(COVE.frame);
+    let toolbar = get("toolbar", theme_frame.unwrap_or(COVE.toolbar));
+    let ink = get(
+        "toolbar_text",
+        get(
+            "bookmark_text",
+            get("tab_background_text", get("textcolor", COVE.ink)),
+        ),
+    );
+    let field = colors
+        .get("toolbar_field")
+        .and_then(|value| color(value, COVE.field))
+        .unwrap_or_else(|| {
+            if theme_frame.is_some() || colors.contains_key("toolbar") {
+                mix(toolbar, ink, 12)
+            } else {
+                COVE.field
+            }
+        });
     let tab_ink = get("tab_background_text", ink);
     let selected = get("tab_selected", toolbar);
     let panel = get("ntp_background", COVE.panel);
@@ -529,4 +555,10 @@ fn firefox_theme_colors_use_the_native_palette_and_keep_default_fallbacks() {
     assert_eq!(imported.palette.ink, 0xffffff);
     assert_eq!(imported.palette.accent, 0x00ff00);
     assert_eq!(imported.palette.panel, COVE.panel);
+    let legacy =
+        palette_from(&serde_json::json!({"colors": {"accentcolor":"#26527f","textcolor":"#fff"}}))
+            .unwrap();
+    assert_eq!(legacy.toolbar, legacy.frame);
+    assert_ne!(legacy.field, COVE.field);
+    assert_eq!(legacy.ink, 0xffffff);
 }

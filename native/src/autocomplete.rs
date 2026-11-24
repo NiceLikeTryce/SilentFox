@@ -217,15 +217,10 @@ impl Completion {
                     y = anchor.top - height - 2;
                 }
             }
-            SetWindowPos(
-                self.window,
-                HWND_TOP,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            SetWindowPos(self.window, HWND_TOP, x, y, width, height, SWP_NOACTIVATE);
+            if IsWindowVisible(self.window) == 0 {
+                crate::motion::show_popup(self.window, false);
+            }
         }
     }
 
@@ -344,11 +339,13 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
 unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
     let palette = crate::theme::current();
     let colors = |percent| crate::theme::mix(palette.panel, palette.panel_ink, percent);
+    let url_ink = colors(if crate::chrome::relative_luminance(palette.panel) < 0.3 {
+        50
+    } else {
+        60
+    });
     crate::chrome::buffered(dc, bounds, |dc| {
-        crate::chrome::fill(dc, &bounds, colors(20));
-        let mut inner = bounds;
-        InflateRect(&mut inner, -1, -1);
-        crate::chrome::fill(dc, &inner, palette.panel);
+        crate::chrome::fill(dc, &bounds, palette.panel);
         SetBkMode(dc, TRANSPARENT as i32);
         if popup.font != 0 {
             SelectObject(dc, popup.font);
@@ -383,7 +380,15 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 );
             };
             write(&row.label, y + 4, palette.panel_ink);
-            write(&row.detail, y + 22, colors(65));
+            write(
+                &row.detail,
+                y + 22,
+                if matches!(row.choice, Choice::Site(_)) {
+                    url_ink
+                } else {
+                    colors(65)
+                },
+            );
         }
     });
 }

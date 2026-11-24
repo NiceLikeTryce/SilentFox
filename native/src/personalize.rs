@@ -13,6 +13,7 @@ pub struct Prefs {
     pub suggestions: bool,
     pub inline_completion: bool,
     pub address_choices: Vec<(String, u32)>,
+    pub address_titles: std::collections::BTreeMap<String, String>,
     pub shortcut_rows: usize,
     pub bookmarks_bar: bool,
     pub toolbar_folders: Vec<String>,
@@ -53,6 +54,7 @@ impl Default for Prefs {
             suggestions: true,
             inline_completion: true,
             address_choices: Vec::new(),
+            address_titles: Default::default(),
             shortcut_rows: 2,
             bookmarks_bar: true,
             toolbar_folders: Vec::new(),
@@ -145,6 +147,8 @@ impl Prefs {
         self.address_choices
             .insert(0, (url.to_owned(), count.saturating_add(1)));
         self.address_choices.truncate(512);
+        self.address_titles
+            .retain(|url, _| self.address_choices.iter().any(|(chosen, _)| chosen == url));
     }
     pub fn palette(&self) -> crate::theme::Palette {
         use crate::theme::*;
