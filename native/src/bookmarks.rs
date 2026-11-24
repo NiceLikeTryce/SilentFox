@@ -42,6 +42,31 @@ pub fn firefox_profiles() -> Vec<(String, String)> {
     }
     profiles
 }
+pub fn chrome_profiles() -> Vec<(String, String)> {
+    let Some(root) = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("Google/Chrome/User Data"))
+    else {
+        return vec![];
+    };
+    let Ok(dirs) = fs::read_dir(root) else {
+        return vec![];
+    };
+    let mut profiles: Vec<_> = dirs
+        .flatten()
+        .filter_map(|dir| {
+            let path = dir.path().join("Bookmarks");
+            path.is_file().then(|| {
+                (
+                    format!("Chrome profile   ·   {}", dir.file_name().to_string_lossy()),
+                    path.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    profiles.sort();
+    profiles
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -57,6 +82,10 @@ impl Bookmark {
             title: u.host_str().unwrap_or(u.as_str()).to_owned(),
             folders: Vec::new(),
         }
+    }
+    pub fn on_toolbar(&self) -> bool {
+        self.folders.is_empty()
+            || matches!(self.folders.as_slice(), [folder] if matches!(folder.as_str(), "Bookmarks Toolbar" | "Bookmarks Bar" | "Toolbar"))
     }
 }
 pub fn read(folder: &Path) -> io::Result<Vec<Bookmark>> {
@@ -104,12 +133,29 @@ fn modify(folder: &Path, edit: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<Ve
     fs::rename(tmp, folder.join("cove-bookmarks.json"))?;
     Ok(values)
 }
-pub fn toggle(folder: &Path, url: &Url) -> io::Result<Vec<Bookmark>> {
-    modify(folder, |b| {
-        if let Some(i) = b.iter().position(|x| x.url == url.as_str()) {
-            b.remove(i);
-        } else {
-            b.push(Bookmark::from_url(url));
+pub fn change(
+    folder: &Path,
+    old: Option<&Bookmark>,
+    new: Option<Bookmark>,
+) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        if let Some(old) = old {
+            if let Some(index) = items
+                .iter()
+                .position(|item| item.url == old.url && item.folders == old.folders)
+            {
+                items.remove(index);
+            }
+        }
+        if let Some(new) = new {
+            if let Some(item) = items
+                .iter_mut()
+                .find(|item| item.url == new.url && item.folders == new.folders)
+            {
+                *item = new;
+            } else {
+                items.push(new);
+            }
         }
     })
 }
@@ -120,14 +166,72 @@ pub fn insert(folder: &Path, url: &Url, before: Option<&Url>) -> io::Result<Vec<
         }
         let bookmark = items
             .iter()
-            .position(|item| item.url == url.as_str())
+            .position(|item| item.url == url.as_str() && item.on_toolbar())
             .map(|index| items.remove(index))
             .unwrap_or_else(|| Bookmark::from_url(url));
+        let bookmark = Bookmark {
+            folders: vec![],
+            ..bookmark
+        };
         let index = before
             .and_then(|anchor| items.iter().position(|item| item.url == anchor.as_str()))
             .unwrap_or(items.len());
         items.insert(index, bookmark);
     })
+}
+fn from_chrome(source: &Path) -> io::Result<Vec<Bookmark>> {
+    fn append(node: &serde_json::Value, folders: &mut Vec<String>, out: &mut Vec<Bookmark>) {
+        match node["type"].as_str() {
+            Some("url") => {
+                if let Some(url) = node["url"].as_str() {
+                    if let Some(bookmark) = entry(url, node["name"].as_str().unwrap_or(""), folders)
+                    {
+                        out.push(bookmark);
+                    }
+                }
+            }
+            Some("folder") if folders.len() < 64 => {
+                let Some(children) = node["children"].as_array() else {
+                    return;
+                };
+                folders.push(
+                    node["name"]
+                        .as_str()
+                        .unwrap_or("Folder")
+                        .chars()
+                        .take(256)
+                        .collect(),
+                );
+                for child in children {
+                    append(child, folders, out);
+                }
+                folders.pop();
+            }
+            _ => {}
+        }
+    }
+    let source = fs::File::open(source)?;
+    if source.metadata()?.len() > 32 << 20 {
+        return Err(io::Error::other("Chrome bookmarks file exceeds 32 MiB."));
+    }
+    let data: serde_json::Value = serde_json::from_reader(source)?;
+    let roots = data["roots"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("This file does not contain Chrome bookmarks."))?;
+    let mut out = Vec::new();
+    for (key, folder) in [
+        ("bookmark_bar", None),
+        ("other", Some("Other Bookmarks")),
+        ("synced", Some("Mobile Bookmarks")),
+    ] {
+        if let Some(children) = roots.get(key).and_then(|root| root["children"].as_array()) {
+            let mut folders = folder.into_iter().map(str::to_owned).collect();
+            for child in children {
+                append(child, &mut folders, &mut out);
+            }
+        }
+    }
+    Ok(out)
 }
 fn entry(href: &str, title: &str, folders: &[String]) -> Option<Bookmark> {
     let u = Url::parse(href).ok()?;
@@ -221,6 +325,14 @@ pub fn import(folder: &Path, source: &Path) -> io::Result<(Vec<Bookmark>, usize)
         .is_some_and(|s| s.eq_ignore_ascii_case("sqlite"))
     {
         from_places(source)?
+    } else if source
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Bookmarks"))
+        || source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        from_chrome(source)?
     } else {
         from_html(source)?
     };

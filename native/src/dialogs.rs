@@ -311,16 +311,28 @@ pub fn shortcut(
     Ok(value)
 }
 pub fn homepage(owner: &nwg::Window, current: &str) -> Result<Option<url::Url>, nwg::NwgError> {
-    let w = window(owner, "Homepage URL", (490, 144))?;
+    text_entry(owner, "Homepage URL", "https://", current, "Save", |text| {
+        crate::url_drop::parse(text).ok_or("Enter a valid HTTPS URL.")
+    })
+}
+pub fn text_entry<T: 'static>(
+    owner: &nwg::Window,
+    title: &str,
+    hint: &str,
+    current: &str,
+    action: &str,
+    validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
+) -> Result<Option<T>, nwg::NwgError> {
+    let w = window(owner, title, (490, 144))?;
     let mut input = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&w)
         .position((16, 18))
         .size((448, 30))
-        .placeholder_text(Some("https://"))
+        .placeholder_text(Some(hint))
         .text(current)
         .build(&mut input)?;
-    let save = button(&w, "Save", 376, 66)?;
+    let save = button(&w, action, 376, 66)?;
     let cancel = button(&w, "Cancel", 276, 66)?;
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
@@ -329,14 +341,15 @@ pub fn homepage(owner: &nwg::Window, current: &str) -> Result<Option<url::Url>, 
     let handler = nwg::full_bind_event_handler(&w.handle, move |event, _, control| match event {
         nwg::Event::OnWindowClose => finished.set(true),
         nwg::Event::OnButtonClick if control == cancel => finished.set(true),
-        nwg::Event::OnButtonClick if control == save => {
-            if let Some(url) = crate::url_drop::parse(&input.text()) {
-                output.replace(Some(url));
+        nwg::Event::OnButtonClick if control == save => match validate(input.text().trim()) {
+            Ok(value) => {
+                output.replace(Some(value));
                 finished.set(true);
-            } else {
-                nwg::error_message("Homepage", "Enter a valid HTTPS URL.");
             }
-        }
+            Err(message) => {
+                nwg::error_message("Invalid entry", message);
+            }
+        },
         _ => {}
     });
     modal(owner, &w, &done);

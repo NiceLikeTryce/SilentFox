@@ -24,6 +24,7 @@ pub struct Prefs {
     pub home_url: Option<String>,
     pub toolbar_theme: usize,
     pub imported_theme: Option<crate::theme::Imported>,
+    pub theme_library: Vec<crate::theme::Imported>,
     pub pinch_zoom: bool,
     pub swipe_navigation: bool,
     pub blocked_permissions: [bool; 4],
@@ -57,6 +58,7 @@ impl Default for Prefs {
             home_url: None,
             toolbar_theme: 0,
             imported_theme: None,
+            theme_library: Vec::new(),
             pinch_zoom: true,
             swipe_navigation: true,
             blocked_permissions: [false; 4],
@@ -85,7 +87,8 @@ impl Prefs {
                     || p.zoom >= ZOOMS.len()
                     || p.appearance >= 3
                     || p.tracking >= 3
-                    || p.toolbar_theme > 3
+                    || p.theme_library.len() > 64
+                    || (p.toolbar_theme >= 3 && p.active_theme().is_none())
                     || p.shortcut_rows > 4
                     || p.shortcuts.len() > 64
                     || p.home_url
@@ -126,10 +129,13 @@ impl Prefs {
         match self.toolbar_theme {
             1 => DARK,
             2 => LIGHT,
-            3 => self
-                .imported_theme
-                .as_ref()
-                .map_or(COVE, |theme| theme.palette),
+            3.. => self.active_theme().map_or(COVE, |theme| {
+                if self.appearance == 2 {
+                    theme.dark_palette.unwrap_or(theme.palette)
+                } else {
+                    theme.palette
+                }
+            }),
             _ => COVE,
         }
     }
@@ -139,12 +145,49 @@ impl Prefs {
         url.query_pairs_mut().append_pair(parameter, term);
         url
     }
+    pub fn active_theme(&self) -> Option<&crate::theme::Imported> {
+        let index = self.toolbar_theme.checked_sub(3)?;
+        self.imported_theme
+            .iter()
+            .chain(&self.theme_library)
+            .nth(index)
+    }
+    pub fn add_theme(&mut self, imported: crate::theme::Imported) {
+        self.migrate_theme();
+        if let Some(index) = self
+            .theme_library
+            .iter()
+            .position(|theme| theme.archive == imported.archive)
+        {
+            self.toolbar_theme = 3 + index;
+            return;
+        }
+        if self.theme_library.len() >= 64 {
+            self.theme_library.remove(0);
+        }
+        self.theme_library.push(imported);
+        self.toolbar_theme = 2 + self.theme_library.len();
+    }
+    pub fn remove_active_theme(&mut self) {
+        if self.active_theme().is_some() {
+            self.migrate_theme();
+            self.theme_library.remove(self.toolbar_theme - 3);
+            self.toolbar_theme = 0;
+        }
+    }
+    fn migrate_theme(&mut self) {
+        if let Some(old) = self.imported_theme.take() {
+            self.theme_library.insert(0, old);
+        }
+    }
 }
 pub const CATEGORIES: [&str; 5] = ["General", "Home", "Search", "Privacy & Security", "Themes"];
 pub const THEME: usize = 17;
 pub const IMPORT_THEME: usize = 18;
 pub const HOME_PAGE: usize = 19;
-pub const LABELS: [&str; 21] = [
+pub const BROWSE_THEMES: usize = 21;
+pub const REMOVE_THEME: usize = 22;
+pub const LABELS: [&str; 23] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
@@ -166,15 +209,21 @@ pub const LABELS: [&str; 21] = [
     "Import Firefox theme…",
     "Homepage",
     "Inline address autocomplete",
+    "Search Firefox themes…",
+    "Remove active imported theme…",
 ];
-pub const GROUP: [usize; 21] = [
-    0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2,
+pub const GROUP: [usize; 23] = [
+    0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["Cove", "Dark", "Light"].map(String::from).to_vec();
-    if let Some(theme) = &prefs.imported_theme {
-        themes.push(theme.name.clone());
-    }
+    themes.extend(
+        prefs
+            .imported_theme
+            .iter()
+            .chain(&prefs.theme_library)
+            .map(|theme| theme.name.clone()),
+    );
     themes
 }
 pub fn field_caption(prefs: &Prefs, field: usize) -> String {
@@ -184,7 +233,7 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
             .get(prefs.toolbar_theme)
             .cloned()
             .unwrap_or_else(|| "Cove".into()),
-        IMPORT_THEME => return label.into(),
+        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME => return label.into(),
         HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "Cove Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };

@@ -29,7 +29,7 @@ pub enum Event {
         ICoreWebView2NewWindowRequestedEventArgs,
         ICoreWebView2Deferral,
     ),
-    Key(u64, u32),
+    Key(u64, u32, bool),
 }
 #[derive(Clone)]
 pub struct Events(
@@ -626,7 +626,9 @@ impl Tab {
                         && (key == 0x7a || ctrl && matches!(key, 0x4c | 0x54 | 0x57))
                     {
                         a.SetHandled(true)?;
-                        events.borrow().post(Event::Key(id, key));
+                        let shift =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
+                        events.borrow().post(Event::Key(id, key, shift));
                     }
                 }
                 Ok(())

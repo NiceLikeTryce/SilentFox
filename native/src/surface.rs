@@ -103,7 +103,7 @@ impl Surface {
             add: chrome::button(w, "Add shortcut")?,
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
-            import: chrome::button(w, "Import Firefox bookmarks…")?,
+            import: chrome::button(w, "Import browser data…")?,
         })
     }
     pub fn layout(&self, screen: Screen, w: i32, h: i32, top: i32, p: &Prefs, tiles: &[Shortcut]) {
@@ -170,7 +170,8 @@ impl Surface {
         let count = (0..self.fields.len()).filter(|i| matches(*i)).count();
         let import = settings
             && ((term.is_empty() && self.category.get() == 0)
-                || (!term.is_empty() && "import firefox bookmarks".contains(&term)));
+                || (!term.is_empty()
+                    && "import browser data firefox chrome bookmarks".contains(&term)));
         self.max_offset
             .set((count + import as usize).saturating_sub(available));
         let offset = self.settings_offset.get().min(self.max_offset.get());
@@ -186,6 +187,9 @@ impl Surface {
             b.set_visible(on);
             if on {
                 b.set_text(&field_caption(p, i));
+                if i == REMOVE_THEME {
+                    b.set_enabled(p.active_theme().is_some());
+                }
                 b.set_position(nav + 16, top + 62 + row * 41);
                 b.set_size((right - nav - 16).max(90) as _, 35);
                 row += 1;

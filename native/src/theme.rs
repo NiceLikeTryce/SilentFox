@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{cell::Cell, fs::File, io::Read, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    fs::{self, File},
+    io::{Cursor, Read, Write},
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -68,9 +73,43 @@ impl Default for Palette {
 }
 thread_local! {
     static PALETTE: Cell<Palette> = const { Cell::new(COVE) };
+    static ARTWORK: RefCell<Option<(String, bool, Vec<Layer>)>> = const { RefCell::new(None) };
 }
-pub fn apply(palette: Palette) {
-    PALETTE.set(palette);
+pub fn apply(prefs: &crate::personalize::Prefs) {
+    PALETTE.set(prefs.palette());
+    let Some(key) = prefs
+        .active_theme()
+        .and_then(|theme| theme.archive.as_ref())
+        .filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        ARTWORK.set(None);
+        return;
+    };
+    let dark = prefs.appearance == 2;
+    ARTWORK.with(|state| {
+        if state
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old_key, old_dark, _)| old_key == key && *old_dark == dark)
+        {
+            return;
+        }
+        let artwork = theme_directory()
+            .ok()
+            .and_then(|dir| File::open(dir.join(format!("{key}.xpi"))).ok())
+            .and_then(|file| zip::ZipArchive::new(file).ok())
+            .and_then(|mut archive| {
+                let manifest = read_manifest(&mut archive).ok()?;
+                let theme = if dark && manifest["dark_theme"].is_object() {
+                    &manifest["dark_theme"]
+                } else {
+                    &manifest["theme"]
+                };
+                Some(load_layers(&mut archive, theme))
+            })
+            .unwrap_or_default();
+        state.replace(Some((key.clone(), dark, artwork)));
+    });
 }
 pub fn current() -> Palette {
     PALETTE.get()
@@ -87,6 +126,10 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
 pub struct Imported {
     pub name: String,
     pub palette: Palette,
+    #[serde(default)]
+    pub dark_palette: Option<Palette>,
+    #[serde(default)]
+    pub archive: Option<String>,
 }
 
 fn color(value: &Value, base: u32) -> Option<u32> {
@@ -133,12 +176,7 @@ fn color(value: &Value, base: u32) -> Option<u32> {
     Some(mix(base, rgb, percent))
 }
 
-pub fn import(path: &Path) -> Result<Imported, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() > 32 << 20 {
-        return Err("The theme exceeds 32 MiB.".into());
-    }
-    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+fn read_manifest(archive: &mut zip::ZipArchive<File>) -> Result<Value, String> {
     let mut bytes = Vec::new();
     archive
         .by_name("manifest.json")
@@ -149,10 +187,10 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     if bytes.len() > 128 << 10 {
         return Err("The theme manifest is too large.".into());
     }
-    let manifest: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    let colors = manifest["theme"]["colors"]
-        .as_object()
-        .ok_or("Choose a Firefox static theme with colors.")?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+fn palette_from(theme: &Value) -> Option<Palette> {
+    let colors = theme["colors"].as_object()?;
     let get = |key: &str, default| {
         colors
             .get(key)
@@ -166,7 +204,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     let tab_ink = get("tab_background_text", ink);
     let selected = get("tab_selected", toolbar);
     let panel = get("ntp_background", COVE.panel);
-    let palette = Palette {
+    Some(Palette {
         frame,
         inactive: get("frame_inactive", frame),
         toolbar,
@@ -179,7 +217,17 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         tab_ink,
         panel,
         panel_ink: get("ntp_text", COVE.panel_ink),
-    };
+    })
+}
+pub fn import(path: &Path) -> Result<Imported, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    if file.metadata().map_err(|error| error.to_string())?.len() > 32 << 20 {
+        return Err("The theme exceeds 32 MiB.".into());
+    }
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let manifest = read_manifest(&mut archive)?;
+    let palette =
+        palette_from(&manifest["theme"]).ok_or("Choose a Firefox static theme with colors.")?;
     let name = manifest["name"]
         .as_str()
         .filter(|name| !name.starts_with("__MSG_"))
@@ -187,6 +235,242 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     Ok(Imported {
         name: name.chars().filter(|c| !c.is_control()).take(70).collect(),
         palette,
+        dark_palette: palette_from(&manifest["dark_theme"]),
+        archive: None,
+    })
+}
+
+fn theme_directory() -> std::io::Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("cove-themes"))
+}
+pub fn install(path: &Path) -> Result<Imported, String> {
+    use sha2::{Digest, Sha256};
+    let mut imported = import(path)?;
+    let save = || -> std::io::Result<String> {
+        let dir = theme_directory()?;
+        fs::create_dir_all(&dir)?;
+        let bytes = fs::read(path)?;
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let target = dir.join(format!("{hash}.xpi"));
+        if !target.is_file() {
+            let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+            temp.write_all(&bytes)?;
+            temp.persist(&target)?;
+        }
+        Ok(hash)
+    };
+    imported.archive = Some(save().map_err(|error| error.to_string())?);
+    Ok(imported)
+}
+
+struct Layer {
+    bgra: Vec<u8>,
+    width: i32,
+    height: i32,
+    alignment: String,
+    tiling: String,
+    size: String,
+}
+fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer> {
+    let images = &theme["images"];
+    let properties = &theme["properties"];
+    let mut layers = Vec::new();
+    let mut add = |asset: &str, alignment: &str, tiling: &str, size: &str| {
+        let Ok(entry) = archive.by_name(asset) else {
+            return;
+        };
+        const MAX_IMAGE: u64 = 4 << 20;
+        let mut bytes = Vec::new();
+        if entry.take(MAX_IMAGE + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > MAX_IMAGE
+        {
+            return;
+        }
+        let Ok(mut reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+        else {
+            return;
+        };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(2048);
+        limits.max_alloc = Some(16 << 20);
+        reader.limits(limits);
+        let Ok(image) = reader.decode() else {
+            return;
+        };
+        let (width, height) = (image.width() as i32, image.height() as i32);
+        let mut bgra = image.into_rgba8().into_raw();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        layers.push(Layer {
+            bgra,
+            width,
+            height,
+            alignment: alignment.into(),
+            tiling: tiling.into(),
+            size: size.into(),
+        });
+    };
+    if let Some(backgrounds) = images["additional_backgrounds"].as_array() {
+        let prop = |key: &str, index: usize, default| {
+            properties[key]
+                .as_array()
+                .filter(|values| !values.is_empty())
+                .and_then(|values| values[index % values.len()].as_str())
+                .unwrap_or(default)
+        };
+        for (index, layer) in backgrounds.iter().take(6).enumerate().rev() {
+            if let Some(asset) = layer.as_str() {
+                add(
+                    asset,
+                    prop("additional_backgrounds_alignment", index, "right top"),
+                    prop("additional_backgrounds_tiling", index, "no-repeat"),
+                    prop("additional_backgrounds_size", index, "auto"),
+                );
+            }
+        }
+    }
+    if let Some(frame) = images["theme_frame"].as_str() {
+        add(frame, "right top", "no-repeat", "auto");
+    }
+    layers
+}
+
+pub unsafe fn paint_header(
+    dc: isize,
+    hwnd: isize,
+    rect: windows_sys::Win32::Foundation::RECT,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::{Gdi::*, GdiPlus::*},
+        UI::WindowsAndMessaging::*,
+    };
+    ARTWORK.with(|state| {
+        let art = state.borrow();
+        let Some((_, _, layers)) = art.as_ref() else {
+            return false;
+        };
+        if layers.is_empty() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let mut available: RECT = std::mem::zeroed();
+        let mut origin: POINT = std::mem::zeroed();
+        GetClientRect(root, &mut available);
+        MapWindowPoints(hwnd, root, &mut origin, 1);
+        let mut graphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+            return false;
+        }
+        GdipSetClipRectI(
+            graphics,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            CombineModeIntersect,
+        );
+        let width = available.right;
+        let height = 41;
+        for layer in layers {
+            let mut bitmap = std::ptr::null_mut();
+            const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
+            if GdipCreateBitmapFromScan0(
+                layer.width,
+                layer.height,
+                layer.width * 4,
+                PIXEL_FORMAT_32BPP_ARGB,
+                layer.bgra.as_ptr(),
+                &mut bitmap,
+            ) != 0
+            {
+                continue;
+            }
+            let scale = match layer.size.as_str() {
+                "cover" => {
+                    (width as f32 / layer.width as f32).max(height as f32 / layer.height as f32)
+                }
+                "contain" => {
+                    (width as f32 / layer.width as f32).min(height as f32 / layer.height as f32)
+                }
+                _ => 1.0,
+            };
+            let mut dimensions = layer.size.split_whitespace();
+            let dimension = |value: Option<&str>, extent: i32, natural: i32| {
+                let pixels = value.and_then(|value| {
+                    if let Some(value) = value.strip_suffix('%') {
+                        value
+                            .parse::<f32>()
+                            .ok()
+                            .map(|fraction| extent as f32 * fraction / 100.0)
+                    } else {
+                        value.strip_suffix("px")?.parse().ok()
+                    }
+                });
+                pixels
+                    .unwrap_or(natural as f32 * scale)
+                    .round()
+                    .clamp(1.0, 16384.0) as i32
+            };
+            let image_width = dimension(dimensions.next(), width, layer.width);
+            let image_height = dimension(dimensions.next(), height, layer.height);
+            let has = |keyword| {
+                layer
+                    .alignment
+                    .split_whitespace()
+                    .any(|word| word == keyword)
+            };
+            let x = if has("left") {
+                0
+            } else if has("right") {
+                width - image_width
+            } else {
+                (width - image_width) / 2
+            };
+            let y = if has("bottom") {
+                height - image_height
+            } else if has("top") {
+                0
+            } else {
+                (height - image_height) / 2
+            };
+            let repeat_x =
+                matches!(layer.tiling.as_str(), "repeat" | "repeat-x") && image_width >= 4;
+            let repeat_y =
+                matches!(layer.tiling.as_str(), "repeat" | "repeat-y") && image_height >= 4;
+            let x = if repeat_x {
+                x.rem_euclid(image_width) - image_width
+            } else {
+                x
+            };
+            let y = if repeat_y {
+                y.rem_euclid(image_height) - image_height
+            } else {
+                y
+            };
+            let end_x = if repeat_x { width } else { x + 1 };
+            let end_y = if repeat_y { height } else { y + 1 };
+            for tile_y in (y..end_y).step_by(image_height as usize) {
+                for tile_x in (x..end_x).step_by(image_width as usize) {
+                    if tile_x + image_width <= origin.x || tile_x >= origin.x + rect.right {
+                        continue;
+                    }
+                    GdipDrawImageRectI(
+                        graphics,
+                        bitmap,
+                        tile_x - origin.x,
+                        tile_y - origin.y,
+                        image_width,
+                        image_height,
+                    );
+                }
+            }
+            GdipDisposeImage(bitmap);
+        }
+        GdipDeleteGraphics(graphics);
+        true
     })
 }
 

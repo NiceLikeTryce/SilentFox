@@ -21,6 +21,7 @@ pub struct Offer {
     pub guid: String,
     pub listing: Url,
     pub publisher_repo: Option<String>,
+    pub is_theme: bool,
     file: Url,
     hash: String,
     size: u64,
@@ -93,10 +94,16 @@ fn slug(s: &str) -> bool {
 }
 
 pub fn search_url(query: &str, page: u32) -> Url {
+    search_url_for(query, page, false)
+}
+pub fn theme_search_url(query: &str) -> Url {
+    search_url_for(query, 1, true)
+}
+fn search_url_for(query: &str, page: u32, themes: bool) -> Url {
     let mut u = Url::parse(&format!("{SITE}/en-US/firefox/search/")).unwrap();
     u.query_pairs_mut()
         .append_pair("q", query)
-        .append_pair("type", "extension");
+        .append_pair("type", if themes { "statictheme" } else { "extension" });
     if page > 1 {
         u.query_pairs_mut().append_pair("page", &page.to_string());
     }
@@ -170,7 +177,7 @@ fn row(page: &mut Page, text: impl Into<String>, style: Style) {
     })
 }
 fn available(v: &Value) -> bool {
-    v["type"] == "extension"
+    matches!(v["type"].as_str(), Some("extension" | "statictheme"))
         && v["status"] == "public"
         && v["is_disabled"] == false
         && v["current_version"]["file"]["status"] == "public"
@@ -207,6 +214,7 @@ fn offer(v: &Value) -> Result<Offer, String> {
         .filter(|s| slug(s))
         .ok_or("Invalid listing address.")?;
     Ok(Offer {
+        is_theme: v["type"] == "statictheme",
         listing: listing(addon_slug),
         publisher_repo: publisher_repo(v),
         name: label(&v["name"], 140),
@@ -270,11 +278,12 @@ fn query(
     q: &str,
     p: u32,
     limit: usize,
+    themes: bool,
 ) -> Result<Value, String> {
     let mut api = Url::parse(&format!("{SITE}/api/v5/addons/search/")).unwrap();
     api.query_pairs_mut()
         .append_pair("app", "firefox")
-        .append_pair("type", "extension")
+        .append_pair("type", if themes { "statictheme" } else { "extension" })
         .append_pair("lang", "en-US")
         .append_pair("page_size", &limit.to_string())
         .append_pair("page", &p.to_string());
@@ -292,7 +301,7 @@ pub fn find_offers(term: &str, addons: &Addons) -> Result<Vec<Offer>, String> {
         .timeout_global(Some(Duration::from_secs(25)))
         .build()
         .into();
-    let v = query(&agent, addons, term, 1, 25)?;
+    let v = query(&agent, addons, term, 1, 25, false)?;
     Ok(v["results"]
         .as_array()
         .ok_or("Invalid Mozilla search results.")?
@@ -336,6 +345,9 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
             Some(Ok(page))
         }
         ["search"] => Some((|| {
+            let themes = url
+                .query_pairs()
+                .any(|(key, value)| key == "type" && value == "statictheme");
             let q = url
                 .query_pairs()
                 .find(|(k, _)| k == "q")
@@ -350,11 +362,15 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
                 .and_then(|(_, v)| v.parse::<u32>().ok())
                 .unwrap_or(1)
                 .clamp(1, 1000);
-            let v = query(agent, addons, &q, p, PAGE_SIZE)?;
+            let v = query(agent, addons, &q, p, PAGE_SIZE, themes)?;
             row(
                 &mut page,
                 if q.is_empty() {
-                    "Popular Firefox extensions".into()
+                    if themes {
+                        "Popular Firefox themes".into()
+                    } else {
+                        "Popular Firefox extensions".into()
+                    }
                 } else {
                     format!("Search results for “{}”", clean(&q, 100))
                 },
@@ -385,14 +401,14 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
                 row(
                     &mut page,
                     "Previous results",
-                    Style::Link(Arc::new(search_url(&q, p - 1))),
+                    Style::Link(Arc::new(search_url_for(&q, p - 1, themes))),
                 )
             }
             if !v["next"].is_null() && p < 1000 {
                 row(
                     &mut page,
                     "Next results",
-                    Style::Link(Arc::new(search_url(&q, p + 1))),
+                    Style::Link(Arc::new(search_url_for(&q, p + 1, themes))),
                 )
             }
             Ok(page)

@@ -1,11 +1,31 @@
 use crate::{chrome, icons::Icon, packages::Entry};
 use native_windows_gui as nwg;
-use std::{cell::Cell, mem::zeroed};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    mem::zeroed,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 const HEADER: i32 = 107;
 const ROW: i32 = 66;
+pub const SWITCH_TIMER: usize = 0xC071;
+const SLIDE: Duration = Duration::from_millis(165);
+struct Motion {
+    start: Instant,
+    from: f32,
+    to: f32,
+}
+impl Motion {
+    fn position(&self) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+        self.from + (self.to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+}
 pub struct Panel {
+    pub search_host: nwg::ExternCanvas,
+    pub search_clip: nwg::ExternCanvas,
     pub search: nwg::TextInput,
     pub submit: nwg::Button,
     pub add: nwg::Button,
@@ -21,6 +41,7 @@ pub struct Panel {
     pub status: std::cell::RefCell<String>,
     pub first: Cell<usize>,
     amount: Cell<usize>,
+    motions: RefCell<HashMap<String, Motion>>,
 }
 fn inset(w: i32) -> i32 {
     sidebar(w) + 12 + (w - 1080).max(0) / 2
@@ -35,13 +56,23 @@ fn sidebar(w: i32) -> i32 {
 impl Panel {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
         let mut search = Default::default();
+        let mut search_host = Default::default();
+        let mut search_clip = Default::default();
+        nwg::ExternCanvas::builder()
+            .parent(Some(w))
+            .title("Add-on search field")
+            .build(&mut search_host)?;
+        nwg::ExternCanvas::builder()
+            .parent(Some(&search_host))
+            .title("Add-on search text")
+            .build(&mut search_clip)?;
         nwg::TextInput::builder()
-            .parent(w)
+            .parent(&search_clip)
             .limit(100)
             .placeholder_text(Some("Search addons.mozilla.org"))
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
-        chrome::style_edit(&search, 11);
+        chrome::style_edit(&search, 1);
         let mut switches = Vec::new();
         let mut more = Vec::new();
         for _ in 0..6 {
@@ -50,6 +81,8 @@ impl Panel {
         }
         Ok(Self {
             search,
+            search_host,
+            search_clip,
             submit: chrome::button(w, "Search")?,
             add: chrome::button(w, "Add to Cove")?,
             browse: chrome::button(w, "Browse extensions")?,
@@ -62,6 +95,7 @@ impl Panel {
             first: Cell::new(0),
             status: Default::default(),
             amount: Cell::new(1),
+            motions: Default::default(),
         })
     }
     pub fn layout(
@@ -81,7 +115,7 @@ impl Panel {
             16
         };
         let per = (((h as i32 - HEADER - 220) / ROW).clamp(1, self.switches.len() as i32)) as usize;
-        self.search.set_visible(open || catalog);
+        self.search_host.set_visible(open || catalog);
         self.submit.set_visible(open || catalog);
         self.add.set_visible(catalog && offer.is_some());
         if open || catalog {
@@ -95,18 +129,13 @@ impl Panel {
                     end -= 152;
                 }
             }
-            self.search.set_position(start, HEADER + 12);
-            self.search.set_size((end - start - 85).max(58) as u32, 30);
-            unsafe {
-                let hwnd = self.search.handle.hwnd().unwrap() as isize;
-                let mut r: RECT = zeroed();
-                GetClientRect(hwnd, &mut r);
-                let region =
-                    CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, r.bottom, r.bottom);
-                if SetWindowRgn(hwnd, region, 0) == 0 {
-                    DeleteObject(region);
-                }
-            }
+            let width = (end - start - 85).max(58) as u32;
+            self.search_host.set_position(start, HEADER + 12);
+            self.search_host.set_size(width, 30);
+            self.search_clip.set_position(13, 8);
+            self.search_clip.set_size(width - 26, 20);
+            self.search.set_position(-5, -4);
+            self.search.set_size(width - 16, 28);
             self.submit.set_position(end - 78, HEADER + 12);
             self.submit.set_size(78, 30);
         }
@@ -165,14 +194,88 @@ impl Panel {
             self.first.get().saturating_sub(self.amount.get())
         });
     }
+    pub fn animate(&self, hwnd: isize, old: &[Entry], new: &[Entry]) {
+        let mut motions = self.motions.borrow_mut();
+        for row in new {
+            if old
+                .iter()
+                .any(|previous| previous.key == row.key && previous.enabled != row.enabled)
+            {
+                let to = u8::from(row.enabled) as f32;
+                let from = motions.get(&row.key).map_or(1.0 - to, Motion::position);
+                motions.insert(
+                    row.key.clone(),
+                    Motion {
+                        start: Instant::now(),
+                        from,
+                        to,
+                    },
+                );
+            }
+        }
+        if !motions.is_empty() {
+            unsafe {
+                SetTimer(hwnd, SWITCH_TIMER, 15, None);
+            }
+        }
+    }
+    pub fn slide_position(&self, row: &Entry) -> f32 {
+        self.motions
+            .borrow()
+            .get(&row.key)
+            .map_or(u8::from(row.enabled) as f32, Motion::position)
+    }
+    pub fn tick(&self, hwnd: isize) {
+        let mut motions = self.motions.borrow_mut();
+        motions.retain(|_, motion| motion.start.elapsed() < SLIDE);
+        for switch in &self.switches {
+            unsafe {
+                InvalidateRect(switch.handle.hwnd().unwrap() as _, std::ptr::null(), 0);
+            }
+        }
+        if motions.is_empty() {
+            unsafe {
+                KillTimer(hwnd, SWITCH_TIMER);
+            }
+        }
+    }
+    pub fn update_switches(&self, entries: &[Entry], busy: bool, private: bool) {
+        for (index, button) in self.switches.iter().enumerate() {
+            if let Some(row) = entries.get(self.first.get() + index) {
+                let label = format!(
+                    "Turn {} {} ({})",
+                    if row.enabled { "off" } else { "on" },
+                    row.name,
+                    row.status
+                );
+                if button.text() != label {
+                    button.set_text(&label);
+                }
+                let enabled = !busy
+                    && !row.status.ends_with(" queued")
+                    && !(private && (row.key.starts_with("engine:") || row.key == "web:ubo"));
+                if button.enabled() != enabled {
+                    button.set_enabled(enabled);
+                }
+            }
+        }
+    }
     pub unsafe fn paint(&self, hwnd: isize, logical_width: u32, entries: &[Entry]) {
         let mut ps: PAINTSTRUCT = zeroed();
-        let dc = BeginPaint(hwnd, &mut ps);
-        if dc == 0 {
+        let screen = BeginPaint(hwnd, &mut ps);
+        if screen == 0 {
             return;
         }
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
+        let buffer = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, r.right, r.bottom);
+        let previous = if buffer != 0 && bitmap != 0 {
+            SelectObject(buffer, bitmap)
+        } else {
+            0
+        };
+        let dc = if previous == 0 { screen } else { buffer };
         let palette = crate::theme::current();
         chrome::fill(dc, &r, palette.panel);
         let saved = SaveDC(dc);
@@ -343,6 +446,16 @@ impl Panel {
             );
         }
         RestoreDC(dc, saved);
+        if previous != 0 {
+            BitBlt(screen, 0, 0, r.right, r.bottom, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, previous);
+        }
+        if bitmap != 0 {
+            DeleteObject(bitmap);
+        }
+        if buffer != 0 {
+            DeleteDC(buffer);
+        }
         EndPaint(hwnd, &ps);
     }
 }

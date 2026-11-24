@@ -68,7 +68,11 @@ enum Destination {
 }
 struct InstallPreview {
     offer: Arc<cove_native::catalog::Offer>,
-    selection: variant::Selection,
+    selection: AddonSelection,
+}
+enum AddonSelection {
+    Extension(variant::Selection),
+    Theme(tempfile::NamedTempFile),
 }
 type InstallReply = (u64, Url, Result<InstallPreview, String>);
 struct Tab {
@@ -78,6 +82,14 @@ struct Tab {
     button: nwg::Button,
     state: TabState,
     manager: bool,
+}
+struct ClosedTab {
+    state: TabState,
+    screen: Screen,
+    label: String,
+    manager: bool,
+    index: usize,
+    address: Option<Url>,
 }
 use windows_sys::Win32::{
     Foundation::RECT, Graphics::Gdi::InvalidateRect, UI::WindowsAndMessaging::*,
@@ -120,6 +132,7 @@ struct Browser {
     bookmarks_menu: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     tabs: RefCell<Vec<Tab>>,
+    closed_tabs: RefCell<Vec<ClosedTab>>,
     opening: Cell<Option<u64>>,
     token: Cell<u64>,
     active: Cell<usize>,
@@ -229,7 +242,7 @@ impl Browser {
             nwg::modal_info_message(&window, "Settings", &e.to_string());
             Prefs::default()
         });
-        theme::apply(prefs.palette());
+        theme::apply(&prefs);
         let surface = surface::Surface::new(&window)?;
         let completion =
             autocomplete::Completion::new(address.handle.hwnd().unwrap() as isize).ok();
@@ -279,6 +292,7 @@ impl Browser {
             bookmarks_menu,
             bookmarks: Default::default(),
             tabs: RefCell::new(vec![first]),
+            closed_tabs: Default::default(),
             active: Cell::new(0),
             opening: Cell::new(None),
             token: Cell::new(0),
@@ -405,7 +419,7 @@ impl Browser {
         let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
         self.address_host.set_position(address_x, 51);
         self.address_host.set_size(width, 22);
-        self.address.set_position(-5, -5);
+        self.address.set_position(-5, -4);
         self.address.set_size(width + 10, 31);
         self.go.set_position(address_x + width as i32 + 9, 50);
         self.go.set_size(24, 24);
@@ -487,17 +501,7 @@ impl Browser {
             &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
-        for (i, button) in self.panel.switches.iter().enumerate() {
-            let rows = self.extension_rows.borrow();
-            if let Some(row) = rows.get(self.panel.first.get() + i) {
-                button.set_enabled(
-                    !self.installing.get()
-                        && !row.status.ends_with(" queued")
-                        && !(private_window()
-                            && (row.key.starts_with("engine:") || row.key == "web:ubo")),
-                );
-            }
-        }
+        self.update_extension_switches();
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
             RedrawWindow(
@@ -528,6 +532,14 @@ impl Browser {
                 palette.frame
             } else {
                 palette.inactive
+            },
+        );
+        theme::paint_header(
+            dc,
+            hwnd,
+            RECT {
+                bottom: bounds.bottom + 5,
+                ..rect
             },
         );
         GetWindowRect(
@@ -785,7 +797,7 @@ impl Browser {
             | Event::Changed(i)
             | Event::Fullscreen(i, _)
             | Event::Popup(i, ..)
-            | Event::Key(i, _) => *i,
+            | Event::Key(i, _, _) => *i,
         };
         let index = self
             .tabs
@@ -867,12 +879,13 @@ impl Browser {
                     self.toggle_fullscreen()
                 }
             }
-            Event::Key(_, key) if active => match key {
+            Event::Key(_, key, shift) if active => match key {
                 0x7a => self.toggle_fullscreen(),
                 0x4c => {
                     self.address.set_focus();
                     self.address.set_selection(0..u32::MAX)
                 }
+                0x54 if shift => self.reopen_tab(),
                 0x54 => self.add_tab(),
                 0x57 => self.close_active_tab(),
                 _ => {}
@@ -933,6 +946,13 @@ impl Browser {
                 let offer = page.offer.ok_or_else(|| {
                     "Mozilla did not offer a compatible download for this listing.".to_string()
                 })?;
+                if offer.is_theme {
+                    let archive = cove_native::catalog::download(&offer, &addons)?;
+                    return Ok(InstallPreview {
+                        offer,
+                        selection: AddonSelection::Theme(archive),
+                    });
+                }
                 if webpackages::entries().iter().any(|e| e.id == offer.guid) {
                     return Err(format!(
                         "{} is already installed in Cove web tabs.",
@@ -950,7 +970,10 @@ impl Browser {
                     return Err("uBlock Origin is already installed in Cove web tabs.".into());
                 }
                 let selection = variant::select(&offer, &addons, &runtime)?;
-                Ok(InstallPreview { offer, selection })
+                Ok(InstallPreview {
+                    offer,
+                    selection: AddonSelection::Extension(selection),
+                })
             })();
             if tx.send((id, listing, result)).is_ok() {
                 notice.notice()
@@ -984,16 +1007,29 @@ impl Browser {
             }
         };
         let appearance = self.prefs.borrow().appearance;
+        let (build, permissions) = match &preview.selection {
+            AddonSelection::Theme(_) => ("Firefox theme", &[][..]),
+            AddonSelection::Extension(selection) => {
+                (selection.build, selection.permissions.as_slice())
+            }
+        };
         match dialogs::install(
             &self.window,
             &preview.offer.name,
-            preview.selection.build,
-            &preview.selection.permissions,
+            build,
+            permissions,
             appearance,
         ) {
             Ok(false) => {}
             Err(e) => self.extension_status(&e.to_string()),
             Ok(true) => {
+                let selection = match preview.selection {
+                    AddonSelection::Theme(archive) => {
+                        self.apply_theme_file(archive.path());
+                        return;
+                    }
+                    AddonSelection::Extension(selection) => selection,
+                };
                 self.installing.set(true);
                 let record = webpackages::Installed {
                     id: String::new(),
@@ -1003,8 +1039,7 @@ impl Browser {
                     enabled: false,
                     folder: String::new(),
                 };
-                let result =
-                    web.install_package(preview.selection.folder, record, self.web_events.clone());
+                let result = web.install_package(selection.folder, record, self.web_events.clone());
                 if let Err(e) = result {
                     self.installing.set(false);
                     self.extension_status(&e)
@@ -1152,7 +1187,13 @@ impl Browser {
     }
     fn extension_status(&self, msg: &str) {
         self.panel.status.replace(msg.to_owned());
-        self.open_extensions();
+        if self.is_manager() {
+            let count = self.extension_rows.borrow().len();
+            self.refresh_rows();
+            self.repaint_addons(count);
+        } else {
+            self.open_extensions();
+        }
     }
     fn enter(&self, assets: bool) {
         if matches!(
@@ -1318,7 +1359,7 @@ impl Browser {
         let r = std::env::current_exe().and_then(|p| Prefs::update(p.parent().unwrap(), change));
         match r {
             Ok(p) => {
-                theme::apply(p.palette());
+                theme::apply(&p);
                 self.prefs.replace(p);
                 self.update_completion();
                 for t in self.tabs.borrow().iter() {
@@ -1335,6 +1376,43 @@ impl Browser {
         }
     }
     fn choose_setting(&self, i: usize) {
+        if i == personalize::REMOVE_THEME {
+            let yes = unsafe {
+                MessageBoxW(
+                    self.window.handle.hwnd().unwrap() as _,
+                    chrome::wide("Remove this theme from Cove?").as_ptr(),
+                    chrome::wide("Remove theme").as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                )
+            } == IDYES;
+            if yes {
+                self.edit_pref(Prefs::remove_active_theme);
+            }
+            return;
+        }
+        if i == personalize::BROWSE_THEMES {
+            match dialogs::text_entry(
+                &self.window,
+                "Search Firefox Themes",
+                "Search themes",
+                "",
+                "Search",
+                |text| Ok(text.chars().take(100).collect::<String>()),
+            ) {
+                Ok(Some(query)) => {
+                    self.open_catalog(cove_native::catalog::theme_search_url(&query))
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    nwg::modal_info_message(
+                        &self.window,
+                        "Search Firefox Themes",
+                        &error.to_string(),
+                    );
+                }
+            }
+            return;
+        }
         if i == personalize::IMPORT_THEME {
             self.import_theme();
             return;
@@ -1402,18 +1480,16 @@ impl Browser {
         if let Err(error) = result {
             nwg::modal_info_message(&self.window, "Import Firefox theme", &error.to_string());
         } else if file.run(Some(&self.window)) {
-            match file
-                .get_selected_item()
-                .map_err(|error| error.to_string())
-                .and_then(|path| theme::import(Path::new(&path)))
-            {
-                Ok(imported) => self.edit_pref(|prefs| {
-                    prefs.imported_theme = Some(imported);
-                    prefs.toolbar_theme = 3;
-                }),
-                Err(error) => {
-                    nwg::modal_info_message(&self.window, "Import Firefox theme", &error);
-                }
+            if let Ok(path) = file.get_selected_item() {
+                self.apply_theme_file(Path::new(&path));
+            }
+        }
+    }
+    fn apply_theme_file(&self, path: &Path) {
+        match theme::install(path) {
+            Ok(imported) => self.edit_pref(|prefs| prefs.add_theme(imported)),
+            Err(error) => {
+                nwg::modal_info_message(&self.window, "Import Firefox theme", &error);
             }
         }
     }
@@ -1509,15 +1585,14 @@ impl Browser {
     }
     fn import_bookmarks(&self) {
         let mut sources = bookmarks::firefox_profiles();
+        sources.extend(bookmarks::chrome_profiles());
         if !sources.is_empty() {
-            sources.push((
-                "Choose an exported HTML file or another places.sqlite…".into(),
-                String::new(),
-            ));
-            match dialogs::library(
+            sources.push(("Choose a bookmarks file…".into(), String::new()));
+            match dialogs::choose(
                 &self.window,
-                "Import Data from Firefox — Select a source",
+                "Import Browser Data — Bookmarks",
                 sources,
+                "Import",
             ) {
                 Ok(Some(path)) if !path.is_empty() => {
                     self.import_source(Path::new(&path));
@@ -1533,9 +1608,9 @@ impl Browser {
         }
         let mut file = nwg::FileDialog::default();
         let mut builder = nwg::FileDialog::builder()
-            .title("Import Firefox bookmarks — choose places.sqlite or exported HTML")
+            .title("Import Bookmarks — Choose a File")
             .action(nwg::FileDialogAction::Open)
-            .filters("Firefox bookmarks (places.sqlite;*.html;*.htm)|All files (*.*)");
+            .filters("Bookmarks (places.sqlite;Bookmarks;*.html;*.htm;*.json)|All files (*.*)");
         if let Some(dir) = std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)
             .map(|d| d.join("Mozilla/Firefox/Profiles"))
@@ -1632,7 +1707,7 @@ impl Browser {
             self.close_active_tab()
         } else {
             self.update_tab_strip(|| {
-                self.tabs.borrow_mut().remove(index);
+                self.record_closed_tab(index);
                 if index < self.active.get() {
                     self.active.set(self.active.get() - 1);
                 }
@@ -1642,7 +1717,11 @@ impl Browser {
     }
     fn show_bookmarks(&self, entries: Vec<bookmarks::Bookmark>) -> Result<(), nwg::NwgError> {
         let mut buttons = Vec::new();
-        for item in entries.iter().take(24) {
+        for item in entries
+            .iter()
+            .filter(|bookmark| bookmark.on_toolbar())
+            .take(24)
+        {
             let Ok(url) = Url::parse(&item.url) else {
                 continue;
             };
@@ -1690,8 +1769,105 @@ impl Browser {
         let Some(url) = self.history.borrow().get(self.position.get()).cloned() else {
             return;
         };
-        let result =
-            std::env::current_exe().and_then(|exe| bookmarks::toggle(exe.parent().unwrap(), &url));
+        let saved = self.saved.borrow();
+        let old = saved.iter().find(|item| item.url == url.as_str()).cloned();
+        let mut locations = vec![vec![], vec!["Other Bookmarks".into()]];
+        for item in saved.iter() {
+            if !item.on_toolbar() && !locations.contains(&item.folders) {
+                locations.push(item.folders.clone());
+            }
+        }
+        drop(saved);
+        let mut bookmark = old
+            .clone()
+            .unwrap_or_else(|| bookmarks::Bookmark::from_url(&url));
+        if old.is_none() {
+            if let Some(title) = self
+                .current_web()
+                .map(|web| web.state().1)
+                .filter(|title| !title.trim().is_empty())
+            {
+                bookmark.title = title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
+            }
+        }
+        let items = locations
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                (
+                    if folder.is_empty() {
+                        "Bookmarks Toolbar".into()
+                    } else {
+                        folder.join(" › ")
+                    },
+                    index.to_string(),
+                )
+            })
+            .chain(std::iter::once(("New Folder…".into(), "new".into())))
+            .chain(
+                old.iter()
+                    .map(|_| ("Remove Bookmark".into(), "remove".into())),
+            )
+            .collect();
+        let choice = match dialogs::choose(
+            &self.window,
+            "Save Bookmark — Choose a Folder",
+            items,
+            "Save",
+        ) {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(error) => {
+                nwg::modal_info_message(&self.window, "Bookmark", &error.to_string());
+                return;
+            }
+        };
+        let new = if choice == "remove" {
+            None
+        } else if choice == "new" {
+            let name = dialogs::text_entry(
+                &self.window,
+                "New Bookmark Folder",
+                "Folder name",
+                "",
+                "Save",
+                |name| {
+                    let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+                    if name.is_empty() {
+                        Err("Enter a folder name.")
+                    } else {
+                        Ok(name)
+                    }
+                },
+            );
+            match name {
+                Ok(Some(name)) => {
+                    bookmark.folders = vec![name];
+                    Some(bookmark)
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    nwg::modal_info_message(&self.window, "Bookmark", &error.to_string());
+                    return;
+                }
+            }
+        } else {
+            let Some(folders) = choice
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| locations.get(index))
+            else {
+                return;
+            };
+            bookmark.folders = folders.clone();
+            Some(bookmark)
+        };
+        let result = std::env::current_exe()
+            .and_then(|exe| bookmarks::change(exe.parent().unwrap(), old.as_ref(), new));
         match result {
             Ok(urls) => match self.show_bookmarks(urls) {
                 Ok(()) => self.resize(),
@@ -1714,7 +1890,7 @@ impl Browser {
             items.push((i + 2, u.as_str().replace('&', "&&"), !self.busy.get()));
         }
         items.push((1000, "Show all bookmarks…".into(), true));
-        items.push((1001, "Import Firefox bookmarks…".into(), true));
+        items.push((1001, "Import browser data…".into(), true));
         let id = unsafe {
             chrome::menu(
                 self.bookmarks_menu.handle.hwnd().unwrap() as isize,
@@ -1875,11 +2051,64 @@ impl Browser {
         }
         self.update_tab_strip(|| {
             self.select_tab(if index == 0 { 1 } else { index - 1 });
-            self.tabs.borrow_mut().remove(index);
+            self.record_closed_tab(index);
             if index < self.active.get() {
                 self.active.set(self.active.get() - 1);
             }
             self.resize();
+        });
+    }
+    fn record_closed_tab(&self, index: usize) {
+        let tab = self.tabs.borrow_mut().remove(index);
+        let address = tab
+            .web
+            .as_ref()
+            .and_then(|web| url_drop::parse(&web.state().0))
+            .or_else(|| match tab.pending {
+                Some((_, Destination::Address(url))) => Some(url),
+                _ => None,
+            });
+        let mut closed = self.closed_tabs.borrow_mut();
+        if closed.len() >= 20 {
+            closed.remove(0);
+        }
+        closed.push(ClosedTab {
+            state: tab.state,
+            screen: tab.screen,
+            label: tab.button.text(),
+            manager: tab.manager,
+            index,
+            address,
+        });
+    }
+    fn reopen_tab(&self) {
+        if self.busy.get() || self.closed_tabs.borrow().is_empty() {
+            return;
+        }
+        self.update_tab_strip(|| {
+            let Ok(end) = self.append_tab(Screen::Home) else {
+                return;
+            };
+            let Some(saved) = self.closed_tabs.borrow_mut().pop() else {
+                return;
+            };
+            let index = saved.index.min(end);
+            {
+                let mut tabs = self.tabs.borrow_mut();
+                let mut tab = tabs.pop().unwrap();
+                tab.screen = saved.screen;
+                tab.manager = saved.manager;
+                tab.state = saved.state;
+                tab.button.set_text(&saved.label);
+                tabs.insert(index, tab);
+            }
+            if index <= self.active.get() {
+                self.active.set(self.active.get() + 1);
+            }
+            self.select_tab(index);
+            if let Some(url) = saved.address {
+                self.navigate(url, None, false);
+            }
         });
     }
     fn open_menu(&self) {
@@ -1887,13 +2116,18 @@ impl Browser {
         let mut items = vec![
             (1, "New tab".into(), ready),
             (2, "Close tab".into(), ready),
+            (
+                27,
+                "Reopen closed tab    Ctrl+Shift+T".into(),
+                ready && !self.closed_tabs.borrow().is_empty(),
+            ),
             (0, String::new(), false),
             (7, "New window".into(), true),
             (22, "New private window".into(), true),
             (0, String::new(), false),
             (8, "History".into(), ready),
             (9, "Bookmarks".into(), ready),
-            (10, "Import Firefox bookmarks…".into(), true),
+            (10, "Import browser data…".into(), true),
             (11, "Downloads".into(), self.current_web().is_some()),
             (0, String::new(), false),
             (12, "Zoom in".into(), self.current_web().is_some()),
@@ -1947,6 +2181,7 @@ impl Browser {
         match id {
             1 => self.add_tab(),
             2 => self.close_active_tab(),
+            27 => self.reopen_tab(),
             7 | 22 => {
                 if let Ok(exe) = std::env::current_exe() {
                     let mut command = std::process::Command::new(exe);
@@ -2036,7 +2271,19 @@ impl Browser {
                 rows.extend(webpackages::entries());
             }
         }
+        self.panel.animate(
+            self.window.handle.hwnd().unwrap() as _,
+            &self.extension_rows.borrow(),
+            &rows,
+        );
         self.extension_rows.replace(rows);
+    }
+    fn update_extension_switches(&self) {
+        self.panel.update_switches(
+            &self.extension_rows.borrow(),
+            self.installing.get(),
+            private_window(),
+        );
     }
     fn open_extensions(&self) {
         if self.busy.get() {
@@ -2065,7 +2312,7 @@ impl Browser {
         if private_window() || self.installing.replace(true) {
             return;
         }
-        self.resize();
+        self.update_extension_switches();
         let web = self.tabs.borrow().iter().find_map(|t| t.web.clone());
         let result = if let Some(web) = web {
             web.change_package(id, on, self.web_events.clone())
@@ -2183,6 +2430,7 @@ impl Browser {
         }
     }
     fn package_result(&self, result: Result<Addons, String>) {
+        let count = self.extension_rows.borrow().len();
         match result {
             Ok(engine) => {
                 self.addons.replace(engine);
@@ -2192,8 +2440,15 @@ impl Browser {
                 self.panel.status.replace(error);
             }
         }
-        self.resize();
-        self.redraw();
+        self.repaint_addons(count);
+    }
+    fn repaint_addons(&self, previous_count: usize) {
+        if previous_count == self.extension_rows.borrow().len() {
+            self.update_extension_switches();
+            self.redraw();
+        } else {
+            self.resize();
+        }
     }
 }
 struct BrowserWindow {
@@ -2202,13 +2457,21 @@ struct BrowserWindow {
     paint: nwg::RawEventHandler,
     toolbar: nwg::RawEventHandler,
     edit_frame: nwg::RawEventHandler,
+    addon_search_frame: nwg::RawEventHandler,
+    addon_search_clip: nwg::RawEventHandler,
     drop_registration: Option<url_drop::Registration>,
 }
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
         self.drop_registration.take();
         nwg::unbind_event_handler(&self.events);
-        for handler in [&self.paint, &self.toolbar, &self.edit_frame] {
+        for handler in [
+            &self.paint,
+            &self.toolbar,
+            &self.edit_frame,
+            &self.addon_search_frame,
+            &self.addon_search_clip,
+        ] {
             let _ = nwg::unbind_raw_event_handler(handler);
         }
     }
@@ -2216,6 +2479,52 @@ impl Drop for BrowserWindow {
 fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
     let app = Rc::new(Browser::new(source)?);
     let drop_registration = url_drop::register(&app);
+    let addon_search_clip = nwg::bind_raw_event_handler(
+        &app.panel.search_clip.handle,
+        0x10005,
+        |raw, msg, w, _| unsafe {
+            match msg {
+                WM_ERASEBKGND => {
+                    let mut rect: RECT = zeroed();
+                    GetClientRect(raw as _, &mut rect);
+                    chrome::fill(w as isize, &rect, theme::current().field);
+                    Some(1)
+                }
+                WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
+                _ => None,
+            }
+        },
+    )?;
+    let addon_search_frame = nwg::bind_raw_event_handler(
+        &app.panel.search_host.handle,
+        0x10004,
+        move |raw, msg, w, _| unsafe {
+            use windows_sys::Win32::Graphics::Gdi::*;
+            match msg {
+                WM_ERASEBKGND => Some(1),
+                WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
+                WM_PAINT | WM_PRINTCLIENT => {
+                    let hwnd = raw as isize;
+                    let mut paint = zeroed();
+                    let dc = if msg == WM_PAINT {
+                        BeginPaint(hwnd, &mut paint)
+                    } else {
+                        w as isize
+                    };
+                    let mut rect = zeroed();
+                    GetClientRect(hwnd, &mut rect);
+                    let palette = theme::current();
+                    chrome::fill(dc, &rect, palette.panel);
+                    chrome::capsule(dc, 0, 0, rect.right, rect.bottom, palette.field);
+                    if msg == WM_PAINT {
+                        EndPaint(hwnd, &paint);
+                    }
+                    Some(0)
+                }
+                _ => None,
+            }
+        },
+    )?;
     let a = app.clone();
     let edit_frame =
         nwg::bind_raw_event_handler(&app.address_host.handle, 0x10003, move |_, msg, w, _| {
@@ -2240,6 +2549,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
             unsafe {
                 match msg {
+                    WM_TIMER if w == manager::SWITCH_TIMER => {
+                        a.panel.tick(raw as _);
+                        Some(0)
+                    }
                     url_drop::DROPPED_URL => {
                         let pending = a.dropped_url.borrow_mut().take();
                         if let Some((target, url)) = pending {
@@ -2436,7 +2749,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         let add_label = a.panel.add.text();
                         for (b, face) in [
                             (&a.panel.add, chrome::Face::Action(&add_label)),
-                            (&a.panel.submit, chrome::Face::Action("Search")),
+                            (&a.panel.submit, chrome::Face::Search),
                             (
                                 &a.panel.installed,
                                 chrome::Face::AddonCategory("My extensions", true),
@@ -2465,7 +2778,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         {
                             if let Ok(rows) = a.extension_rows.try_borrow() {
                                 if let Some(row) = rows.get(a.panel.first.get() + i) {
-                                    chrome::draw_switch(item, row.enabled);
+                                    chrome::draw_switch(item, a.panel.slide_position(row));
                                 }
                             }
                             return Some(1);
@@ -2816,6 +3129,8 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         paint,
         toolbar,
         edit_frame,
+        addon_search_frame,
+        addon_search_clip,
         drop_registration,
     })
 }
@@ -3025,6 +3340,10 @@ fn run() -> Result<(), nwg::NwgError> {
                         app.open_extensions();
                         continue;
                     }
+                    if key == 0x41 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
+                        SendMessageW(msg.hwnd, 0x00b1, 0, -1); // EM_SETSEL
+                        continue;
+                    }
                     match key {
                         0x44 => {
                             app.toggle_bookmark();
@@ -3036,7 +3355,13 @@ fn run() -> Result<(), nwg::NwgError> {
                             continue;
                         }
                         0x54 => {
-                            app.add_tab();
+                            if GetKeyState(0x10) < 0 {
+                                if msg.lParam & (1 << 30) == 0 {
+                                    app.reopen_tab();
+                                }
+                            } else {
+                                app.add_tab();
+                            }
                             continue;
                         }
                         0x57 => {

@@ -112,6 +112,34 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         SendMessageW(addr, 0x00d3, 3, (margin | (margin << 16)) as _); // EM_SETMARGINS
+        SetWindowSubclass(addr, Some(flat_edit), 2, 0);
+    }
+}
+unsafe extern "system" fn flat_edit(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_CHAR if w == 1 => {
+            SendMessageW(hwnd, 0x00b1, 0, -1); // EM_SETSEL
+            0
+        }
+        WM_NCCALCSIZE | WM_NCPAINT => 0,
+        WM_ERASEBKGND => {
+            let mut area: RECT = zeroed();
+            GetClientRect(hwnd, &mut area);
+            fill(w as isize, &area, crate::theme::current().field);
+            1
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(flat_edit), id);
+            DefSubclassProc(hwnd, message, w, l)
+        }
+        _ => DefSubclassProc(hwnd, message, w, l),
     }
 }
 pub enum Face<'a> {
@@ -128,13 +156,14 @@ pub enum Face<'a> {
     FieldGlyph(&'a str),
     Caption(&'a str, bool),
     More,
+    Search,
 }
 pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let b = CreateSolidBrush(color);
     FillRect(dc, r, b);
     DeleteObject(b);
 }
-pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, on: bool) {
+pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
     let dc = item.hDC;
     let palette = crate::theme::current();
     let saved = SaveDC(dc);
@@ -148,14 +177,12 @@ pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, on: bool) {
     let width = height * 2;
     let left = (r.right + r.left - width) / 2;
     let top = (r.top + r.bottom - height) / 2;
-    let track = if item.itemState & ODS_DISABLED != 0 {
-        0x0055514e
-    } else if on {
-        palette.accent
-    } else {
-        0x00706864
-    };
-    let x = if on { left + width - height } else { left };
+    let track = crate::theme::mix(
+        0x00706864,
+        palette.accent,
+        (position * 100.0).round() as u32,
+    );
+    let x = left + ((width - height) as f32 * position).round() as i32;
     capsule(dc, left, top, width, height, track);
     let pad = (height / 8).max(2);
     capsule(
@@ -216,7 +243,10 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
     } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
         crate::theme::mix(palette.panel, palette.panel_ink, 5)
-    } else if matches!(face, Face::Action(_) | Face::Tile(_) | Face::Preference(_)) {
+    } else if matches!(
+        face,
+        Face::Action(_) | Face::Tile(_) | Face::Preference(_) | Face::Search
+    ) {
         palette.panel
     } else if strip {
         if GetForegroundWindow() == GetAncestor(item.hwndItem, GA_ROOT) {
@@ -230,6 +260,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         palette.toolbar
     };
     fill(dc, &r, base);
+    let artwork = strip && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
         Face::Action(s) => (s, true, true),
@@ -241,6 +272,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Bookmark(s) => (s, true, false),
         Face::Caption(s, _) => (s, false, false),
         Face::More => ("", false, false),
+        Face::Search => ("Search", true, true),
     };
     let mut point: POINT = zeroed();
     GetCursorPos(&mut point);
@@ -280,7 +312,9 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             (_, _, true) => crate::theme::mix(base, palette.tab_ink, 17),
             _ => base,
         };
-        fill(dc, &r, shade);
+        if !artwork || pressed || hover {
+            fill(dc, &r, shade);
+        }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(
             dc,
@@ -343,10 +377,14 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         24
     };
-    RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
+    if !artwork || selected || hover || item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
+        RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
+    }
     let font = CreateFontW(
         if matches!(face, Face::AddonCategory(..)) {
             -16
+        } else if matches!(face, Face::Search) {
+            -14
         } else if label {
             -13
         } else {
@@ -527,11 +565,11 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         content.top = badge.bottom + 2;
         SetTextColor(dc, 0x00eee9e6);
     }
-    if label && !matches!(face, Face::Tile(_)) {
+    if label && !matches!(face, Face::Tile(_) | Face::Search) {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
-    let align = if label && !matches!(face, Face::Tile(_)) {
+    let align = if label && !matches!(face, Face::Tile(_) | Face::Search) {
         DT_LEFT
     } else {
         DT_CENTER
