@@ -42,11 +42,14 @@ use std::{
     ptr,
     rc::Rc,
     sync::mpsc,
+    time::Instant,
 };
 use url::Url;
 use view::View;
 type MediaResult = (Arc<AtomicBool>, Result<(), String>);
 const LOADING: &str = "Loading...";
+const LOADING_TIMER: usize = 0xC073;
+const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
 #[derive(Default)]
 struct TabState {
@@ -150,6 +153,7 @@ struct Browser {
     position: Cell<usize>,
     canvas: nwg::ExternCanvas,
     web_staging: nwg::ExternCanvas,
+    outgoing_web: RefCell<Option<Rc<engine::Tab>>>,
     notice: nwg::Notice,
     view: RefCell<View>,
     panel: manager::Panel,
@@ -260,8 +264,11 @@ impl Browser {
         address.set_placeholder_text(Some(&prefs.search_hint()));
         theme::apply(&prefs);
         let surface = surface::Surface::new(&window)?;
-        let completion =
-            autocomplete::Completion::new(address.handle.hwnd().unwrap() as isize).ok();
+        let completion = autocomplete::Completion::new(
+            window.handle.hwnd().unwrap() as _,
+            address_host.handle.hwnd().unwrap() as _,
+            address.handle.hwnd().unwrap() as _,
+        );
         let app = Self {
             closing: Cell::new(false),
             dropped_url: Default::default(),
@@ -316,6 +323,7 @@ impl Browser {
             position: Cell::new(0),
             canvas,
             web_staging,
+            outgoing_web: Default::default(),
             notice,
             view: RefCell::new(View::new()),
             addons: source.map(|s| s.addons.clone()).unwrap_or_default(),
@@ -516,6 +524,9 @@ impl Browser {
         self.extensions.set_size(36, 36);
         self.menu.set_position(w as i32 - 41, 44);
         self.menu.set_size(33, 32);
+        if let Some(completion) = &self.completion {
+            completion.reposition();
+        }
         let show_bar = self.prefs.borrow().bookmarks_bar;
         unsafe {
             theme::set_toolbar_edge(
@@ -752,6 +763,27 @@ impl Browser {
         self.view.borrow_mut().replace(Page::message(text));
         self.redraw();
     }
+    fn show_loading(&self) {
+        self.view.borrow_mut().replace(Page::loading());
+        self.redraw();
+    }
+    fn displays_loader(&self) -> bool {
+        self.surface.screen.get() == Screen::Web
+            && !self.is_minimized()
+            && self.view.try_borrow().is_ok_and(|view| view.page.loading)
+            && self.tabs.try_borrow().is_ok_and(|tabs| {
+                let tab = &tabs[self.active.get()];
+                !tab.manager && tab.web.as_ref().is_none_or(|web| !web.is_presentable())
+            })
+    }
+    fn has_presented_web(&self) -> bool {
+        self.tabs.try_borrow().is_ok_and(|tabs| {
+            tabs[self.active.get()]
+                .web
+                .as_ref()
+                .is_some_and(|web| web.is_presentable())
+        })
+    }
     fn navigate(&self, url: Url, target: Option<usize>, assets: bool) {
         self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
         if assets || target.is_some() {
@@ -795,7 +827,7 @@ impl Browser {
         tab.button.set_text(LOADING);
         drop(tabs);
         if index == self.active.get() {
-            self.message(LOADING);
+            self.show_loading();
             self.resize();
         }
         self.start_pending();
@@ -1046,7 +1078,7 @@ impl Browser {
         self.back.set_enabled(false);
         self.returning.set(target);
         self.address.set_text(url.as_str());
-        self.message(LOADING);
+        self.show_loading();
         self.resize();
         self.window.set_text(&format!("{LOADING} — Cove Native"));
         let addons = self.addons.borrow().clone();
@@ -1381,6 +1413,20 @@ impl Browser {
         }
     }
     fn enter(&self, assets: bool) {
+        let picked = self.completion.as_ref().and_then(|completion| {
+            let choice = completion.selected();
+            completion.hide();
+            choice
+        });
+        match picked {
+            Some(autocomplete::Choice::Search(query)) => {
+                let url = self.prefs.borrow().query(&query);
+                self.navigate(url, None, assets);
+                return;
+            }
+            Some(autocomplete::Choice::Site(url)) => self.address.set_text(&url),
+            None => {}
+        }
         if matches!(
             self.address.text().trim(),
             "about:preferences" | "cove:settings"
@@ -1397,7 +1443,17 @@ impl Browser {
         }
         let address = self.resolve(&self.address.text());
         match address {
-            Ok(url) => self.navigate(url, None, assets),
+            Ok(url) => {
+                let input = self.address.text();
+                let input = input.trim();
+                if input.contains(['.', ':', '/'])
+                    && !input.contains(char::is_whitespace)
+                    && cove_native::destination(input, None).is_ok_and(|typed| typed == url)
+                {
+                    self.remember_address_selection(&url);
+                }
+                self.navigate(url, None, assets);
+            }
             Err(e) => {
                 dialogs::info(&self.window, "Address", &e);
             }
@@ -1633,28 +1689,99 @@ impl Browser {
         self.update_completion();
     }
     fn update_completion(&self) {
-        if let Some(c) = &self.completion {
+        if let Some(completion) = &self.completion {
             let prefs = self.prefs.borrow();
-            let mut words = vec![];
+            let saved = self.saved.borrow();
+            let choices = if private_window() {
+                &[][..]
+            } else {
+                prefs.address_choices.as_slice()
+            };
+            let mut entries = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for url in self
                 .recent
                 .borrow()
                 .iter()
                 .map(Url::as_str)
-                .chain(self.saved.borrow().iter().map(|b| b.url.as_str()))
-                .chain(prefs.shortcuts.iter().map(|s| s.url.as_str()))
+                .chain(saved.iter().map(|bookmark| bookmark.url.as_str()))
+                .chain(prefs.shortcuts.iter().map(|shortcut| shortcut.url.as_str()))
+                .chain(choices.iter().map(|(url, _)| url.as_str()))
                 .take(4096)
             {
-                let short = url.strip_prefix("https://").unwrap_or(url);
-                for word in [short.strip_prefix("www.").unwrap_or(short), short, url] {
-                    if seen.insert(word.to_owned()) {
-                        words.push(word.to_owned())
-                    }
+                let Ok(address) = cove_native::destination(url, None) else {
+                    continue;
+                };
+                if !seen.insert(address.to_string()) {
+                    continue;
                 }
+                let title = saved
+                    .iter()
+                    .find(|item| item.url == url)
+                    .map(|item| item.title.as_str())
+                    .or_else(|| {
+                        prefs
+                            .shortcuts
+                            .iter()
+                            .find(|item| item.url == url)
+                            .map(|item| item.name.as_str())
+                    })
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| {
+                        address
+                            .host_str()
+                            .map(|host| host.strip_prefix("www.").unwrap_or(host))
+                    })
+                    .unwrap_or(url)
+                    .to_owned();
+                let count = choices
+                    .iter()
+                    .find(|(key, _)| key == address.as_str())
+                    .map_or(0, |(_, count)| *count);
+                entries.push(autocomplete::Entry {
+                    url: address.into(),
+                    title,
+                    choices: count,
+                });
             }
-            c.update(words, prefs.suggestions, prefs.inline_completion);
+            completion.update(entries, prefs.suggestions);
         }
+    }
+    fn refresh_address_suggestions(&self, allow_inline: bool) {
+        let Some(completion) = &self.completion else {
+            return;
+        };
+        let input = self.address.text();
+        let prefix_len = input.encode_utf16().count() as u32;
+        let selection = self.address.selection();
+        let prefs = self.prefs.borrow();
+        let fill = completion.suggest(
+            &input,
+            prefs.search_name(),
+            prefs.suggestions,
+            allow_inline && prefs.inline_completion && selection == (prefix_len..prefix_len),
+        );
+        if let Some(fill) = fill {
+            self.address.set_text(&fill);
+            self.address
+                .set_selection(prefix_len..fill.encode_utf16().count() as u32);
+        }
+    }
+    fn remember_address_selection(&self, url: &Url) {
+        if private_window() {
+            return;
+        }
+        self.prefs
+            .borrow_mut()
+            .remember_address_choice(url.as_str());
+        if let Ok(saved) = std::env::current_exe().and_then(|p| {
+            Prefs::update(p.parent().unwrap(), |prefs| {
+                prefs.remember_address_choice(url.as_str())
+            })
+        }) {
+            self.prefs.borrow_mut().address_choices = saved.address_choices;
+        }
+        self.update_completion();
     }
     fn resolve(&self, text: &str) -> Result<Url, String> {
         let s = text.trim();
@@ -2245,11 +2372,45 @@ impl Browser {
             std::mem::take(&mut tabs[index].state)
         };
         self.restore_tab_state(next);
+        self.finish_web_handoff();
         if let Some(web) = previous {
-            web.visible(false);
+            // The incoming page and the native canvas both present asynchronously.
+            // Keep the current WebView around until the new surface can composite.
+            let defer = !self.is_minimized()
+                && unsafe {
+                    SetTimer(
+                        self.window.handle.hwnd().unwrap() as _,
+                        WEB_HANDOFF_TIMER,
+                        64,
+                        None,
+                    ) != 0
+                };
+            if defer {
+                self.outgoing_web.replace(Some(web));
+            } else {
+                web.visible(false);
+            }
+        }
+    }
+    fn finish_web_handoff(&self) {
+        let outgoing = self.outgoing_web.borrow_mut().take();
+        if let Some(web) = outgoing {
+            unsafe {
+                KillTimer(self.window.handle.hwnd().unwrap() as _, WEB_HANDOFF_TIMER);
+            }
+            if self.current_web().is_none_or(|active| active.id != web.id) {
+                web.visible(false);
+            }
         }
     }
     fn restore_tab_state(&self, next: TabState) {
+        if let Some(completion) = &self.completion {
+            completion.hide();
+        }
+        let live = self.current_web().filter(|web| web.is_presentable());
+        if let Some(web) = &live {
+            web.visible(!self.is_minimized());
+        }
         if let Some(form) = &next.page.form {
             self.panel.search.set_text(&form.value);
         }
@@ -2264,12 +2425,13 @@ impl Browser {
         }
         self.resize();
         self.nav_buttons();
-        // Paint the new canvas before taking the old page off screen.
-        unsafe {
-            windows_sys::Win32::Graphics::Gdi::UpdateWindow(self.canvas.handle.hwnd().unwrap() as _);
-        }
-        if let Some(web) = self.current_web() {
-            web.visible(!self.is_minimized());
+        if live.is_none() {
+            // Native pages can be fully painted before the old WebView is hidden.
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::UpdateWindow(
+                    self.canvas.handle.hwnd().unwrap() as _
+                );
+            }
         }
     }
     fn add_tab(&self) {
@@ -2328,11 +2490,11 @@ impl Browser {
             close,
             state: TabState {
                 title: "Cove Native".into(),
-                page: Page::message(if screen == Screen::Web {
-                    LOADING
+                page: if screen == Screen::Web {
+                    Page::loading()
                 } else {
-                    "Enter an HTTPS address to browse."
-                }),
+                    Page::message("Enter an HTTPS address to browse.")
+                },
                 ..Default::default()
             },
         });
@@ -2849,6 +3011,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.panel.tick(raw as _);
                         Some(0)
                     }
+                    WM_TIMER if w == WEB_HANDOFF_TIMER => {
+                        a.finish_web_handoff();
+                        Some(0)
+                    }
+                    autocomplete::ACCEPT => {
+                        a.enter(false);
+                        Some(0)
+                    }
                     WM_TIMER if w == theme::ARTWORK_TIMER => {
                         let hwnd = raw as isize;
                         let stamp = theme::animation_stamp();
@@ -2984,6 +3154,11 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
                         let returned = match msg {
                             WM_ACTIVATE => {
+                                if w as u16 == WA_INACTIVE as u16 {
+                                    if let Some(completion) = &a.completion {
+                                        completion.hide();
+                                    }
+                                }
                                 a.address_brush.borrow_mut().take();
                                 RedrawWindow(
                                     raw as _,
@@ -3263,6 +3438,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             }
         })?;
     let a = app.clone();
+    let loading_since = Cell::new(None);
     let paint = nwg::bind_raw_event_handler(&app.canvas.handle, 0x10001, move |raw, msg, w, l| {
         let hwnd = raw as isize;
         match msg {
@@ -3278,11 +3454,46 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     };
                     return Some(0);
                 }
+                if a.has_presented_web() {
+                    // The native canvas is only the WebView's backdrop once a
+                    // document is visible. Painting it here can obscure the page.
+                    unsafe {
+                        windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
+                    }
+                    return Some(0);
+                }
+                let loading = a.displays_loader();
                 if let Ok(mut v) = a.view.try_borrow_mut() {
-                    unsafe { v.paint(hwnd) };
+                    unsafe {
+                        if loading {
+                            let since = loading_since.get().unwrap_or_else(|| {
+                                let now = Instant::now();
+                                if SetTimer(hwnd, LOADING_TIMER, view::LOADING_STEP_MS, None) != 0 {
+                                    loading_since.set(Some(now));
+                                }
+                                now
+                            });
+                            let step =
+                                since.elapsed().as_millis() / u128::from(view::LOADING_STEP_MS);
+                            v.paint_loading(hwnd, (step % 4) as i32);
+                        } else {
+                            v.paint(hwnd);
+                        }
+                    };
                     return Some(0);
                 }
                 None
+            }
+            WM_TIMER if w == LOADING_TIMER => {
+                unsafe {
+                    if a.displays_loader() {
+                        InvalidateRect(hwnd, &view::loading_area(hwnd), 0);
+                    } else {
+                        KillTimer(hwnd, LOADING_TIMER);
+                        loading_since.set(None);
+                    }
+                }
+                Some(0)
             }
             WM_ERASEBKGND => Some(1),
             WM_MOUSEWHEEL | WM_VSCROLL => {
@@ -3623,6 +3834,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 DispatchMessageW(&msg);
                 continue;
             };
+            let address_edit = msg.hwnd == app.address.handle.hwnd().unwrap() as isize;
             let address_padding = msg.hwnd == root
                 && msg.message == WM_LBUTTONDOWN
                 && windows_sys::Win32::Graphics::Gdi::PtInRect(
@@ -3634,6 +3846,17 @@ fn run() -> Result<(), nwg::NwgError> {
                 ) != 0;
             if !address_padding {
                 chrome::blur_text_on_click(root, &msg);
+                if !address_edit
+                    && msg.hwnd != app.go.handle.hwnd().unwrap() as isize
+                    && matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+                    )
+                {
+                    if let Some(completion) = &app.completion {
+                        completion.hide();
+                    }
+                }
             }
             if address_drag.handle(&app, &msg) || drag.handle(&app, &msg, &mut windows) {
                 continue;
@@ -3760,13 +3983,25 @@ fn run() -> Result<(), nwg::NwgError> {
                     app.search_catalog();
                     continue;
                 }
-                if key == 13 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
-                    if let Some(selected) = app.completion.as_ref().and_then(|list| list.selected())
-                    {
-                        app.address.set_text(&selected);
-                    }
+                if key == 13 && address_edit {
                     app.enter(false);
                     continue;
+                }
+                if address_edit && msg.message == WM_KEYDOWN {
+                    if let Some(completion) = &app.completion {
+                        if key == 0x1b && completion.hide() {
+                            continue;
+                        }
+                        if matches!(key, 0x26 | 0x28) && GetKeyState(VK_CONTROL as i32) >= 0 {
+                            if completion.step(key == 0x28) {
+                                continue;
+                            }
+                            app.refresh_address_suggestions(false);
+                            if completion.step(key == 0x28) {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if (key == 0x7a || (key == 0x1b && app.fullscreen.get().is_some()))
                     && (msg.lParam & (1 << 30)) == 0
@@ -3827,6 +4062,15 @@ fn run() -> Result<(), nwg::NwgError> {
             if IsDialogMessageW(root, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if address_edit
+                && (matches!(
+                    msg.message,
+                    WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO
+                ) || msg.message == WM_KEYDOWN && msg.wParam == 0x2e
+                    || msg.message == WM_IME_COMPOSITION && msg.lParam & 0x800 != 0)
+            {
+                app.refresh_address_suggestions(msg.message == WM_CHAR && msg.wParam >= 0x20);
             }
         }
     }

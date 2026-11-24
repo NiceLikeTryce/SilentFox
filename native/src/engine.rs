@@ -890,6 +890,9 @@ impl Tab {
         }
         self.visible(show);
     }
+    pub fn is_presentable(&self) -> bool {
+        self.presentable.get()
+    }
     pub fn visible(&self, show: bool) {
         unsafe {
             let _ = self.controller.SetIsVisible(show && self.presentable.get());

@@ -21,6 +21,7 @@ pub struct Block {
 }
 #[derive(Default)]
 pub struct Page {
+    pub loading: bool,
     pub background: Option<u32>,
     pub form: Option<crate::sites::SearchForm>,
     pub main_start: Option<usize>,
@@ -32,17 +33,17 @@ pub struct Page {
 impl Page {
     pub fn message(text: &str) -> Self {
         Self {
-            background: None,
-            form: None,
-            main_start: None,
-            catalog: false,
-            offer: None,
-            border: None,
             blocks: vec![Block {
                 text: text.into(),
-                style: Style::Text,
                 ..Default::default()
             }],
+            ..Default::default()
+        }
+    }
+    pub fn loading() -> Self {
+        Self {
+            loading: true,
+            ..Default::default()
         }
     }
 }

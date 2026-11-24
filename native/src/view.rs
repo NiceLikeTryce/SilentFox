@@ -2,12 +2,24 @@ use cove_native::document::{Page, Style};
 use cove_native::styling::Alignment;
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, RECT, SIZE},
     Graphics::Gdi::*,
     UI::{Controls::SetScrollInfo, WindowsAndMessaging::*},
 };
 
 const FLAGS: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+pub const LOADING_STEP_MS: u32 = 240;
+
+pub unsafe fn loading_area(hwnd: HWND) -> RECT {
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    RECT {
+        left: (client.right / 2 - 112).max(0),
+        top: (client.bottom / 2 - 24).max(0),
+        right: (client.right / 2 + 112).min(client.right),
+        bottom: (client.bottom / 2 + 24).min(client.bottom),
+    }
+}
 struct Row {
     text: Vec<u16>,
     top: i32,
@@ -104,6 +116,36 @@ impl View {
         } else {
             20
         }
+    }
+    pub unsafe fn paint_loading(&self, hwnd: HWND, dots: i32) {
+        let mut paint: PAINTSTRUCT = zeroed();
+        let dc = BeginPaint(hwnd, &mut paint);
+        if dc != 0 {
+            let area = loading_area(hwnd);
+            let colors = crate::theme::current();
+            let caption = windows_sys::w!("Loading...");
+            crate::chrome::buffered(dc, paint.rcPaint, |buffer| {
+                crate::chrome::fill(buffer, &paint.rcPaint, colors.panel);
+                SelectObject(buffer, self.regular);
+                SetTextColor(buffer, colors.panel_ink);
+                SetBkMode(buffer, TRANSPARENT as i32);
+                let mut width: SIZE = zeroed();
+                GetTextExtentPoint32W(buffer, caption, 10, &mut width);
+                let mut label = RECT {
+                    left: (area.left + area.right - width.cx) / 2,
+                    ..area
+                };
+                // Reserve the full string's width so the word stays in place.
+                DrawTextW(
+                    buffer,
+                    caption,
+                    7 + dots,
+                    &mut label,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            });
+        }
+        EndPaint(hwnd, &paint);
     }
     pub unsafe fn paint(&mut self, hwnd: HWND) {
         let mut ps: PAINTSTRUCT = zeroed();

@@ -12,6 +12,7 @@ pub struct Prefs {
     pub window_state: Option<crate::window_state::WindowState>,
     pub suggestions: bool,
     pub inline_completion: bool,
+    pub address_choices: Vec<(String, u32)>,
     pub shortcut_rows: usize,
     pub bookmarks_bar: bool,
     pub toolbar_folders: Vec<String>,
@@ -51,6 +52,7 @@ impl Default for Prefs {
             window_state: None,
             suggestions: true,
             inline_completion: true,
+            address_choices: Vec::new(),
             shortcut_rows: 2,
             bookmarks_bar: true,
             toolbar_folders: Vec::new(),
@@ -132,7 +134,17 @@ impl Prefs {
         Ok(p)
     }
     pub fn search_hint(&self) -> String {
-        format!("Search with {} or enter address", ENGINES[self.search].0)
+        format!("Search with {} or enter address", self.search_name())
+    }
+    pub fn search_name(&self) -> &'static str {
+        ENGINES[self.search].0
+    }
+    pub fn remember_address_choice(&mut self, url: &str) {
+        let previous = self.address_choices.iter().position(|(key, _)| key == url);
+        let count = previous.map_or(0, |index| self.address_choices.remove(index).1);
+        self.address_choices
+            .insert(0, (url.to_owned(), count.saturating_add(1)));
+        self.address_choices.truncate(512);
     }
     pub fn palette(&self) -> crate::theme::Palette {
         use crate::theme::*;

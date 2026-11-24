@@ -1445,6 +1445,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             let mut bounds = r;
             if matches!(face, Face::NewTab) {
                 InflateRect(&mut bounds, -3, -6);
+            } else if matches!(face, Face::CloseTab(..)) {
+                OffsetRect(&mut bounds, -2, 0);
             } else if matches!(face, Face::Customize) {
                 InflateRect(&mut bounds, -3, -5);
             }
