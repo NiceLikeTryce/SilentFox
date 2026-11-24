@@ -315,7 +315,7 @@ unsafe fn fill_edit(hwnd: HWND, dc: HDC, rect: &RECT) {
         FillRect(dc, rect, brush);
     }
 }
-unsafe fn centered_edit_client(hwnd: HWND, area: &mut RECT) {
+unsafe fn centered_edit_client(hwnd: HWND, area: &mut RECT, blended: bool) {
     let dc = GetDC(hwnd);
     if dc == 0 {
         return;
@@ -324,7 +324,15 @@ unsafe fn centered_edit_client(hwnd: HWND, area: &mut RECT) {
     let old = if font != 0 { SelectObject(dc, font) } else { 0 };
     let mut metrics: TEXTMETRICW = zeroed();
     if GetTextMetricsW(dc, &mut metrics) != 0 {
-        let extra = (area.bottom - area.top - metrics.tmHeight).max(0);
+        let mut height = metrics.tmHeight;
+        if blended {
+            // The stock EDIT paints focus lines on its client edges even during
+            // incremental typing. Give those lines a row outside the viewport.
+            let mut clip: RECT = zeroed();
+            GetClientRect(GetParent(hwnd), &mut clip);
+            height = height.max(clip.bottom - clip.top + 2);
+        }
+        let extra = (area.bottom - area.top - height).max(0);
         let top = (extra + 1) / 2;
         area.top += top;
         area.bottom -= extra - top;
@@ -483,7 +491,7 @@ unsafe extern "system" fn flat_edit(
         }
         WM_NCCALCSIZE if l != 0 => {
             // Both forms of WM_NCCALCSIZE start with the proposed client RECT.
-            centered_edit_client(hwnd, &mut *(l as *mut RECT));
+            centered_edit_client(hwnd, &mut *(l as *mut RECT), blended);
             0
         }
         WM_NCPAINT => {
@@ -521,28 +529,6 @@ unsafe extern "system" fn flat_edit(
             }
             0
         }
-        WM_PRINTCLIENT if blended && w != 0 => {
-            if draw_edit_text(hwnd, message, w, style) {
-                return 0;
-            }
-            let result = DefSubclassProc(hwnd, message, w, l);
-            let mut rect: RECT = zeroed();
-            GetClientRect(hwnd, &mut rect);
-            // The system paints a focus line in the first and last client rows.
-            // Restore the address-pill background there without clipping the text.
-            for y in [rect.top, rect.bottom - 1] {
-                fill_edit(
-                    hwnd,
-                    w as isize,
-                    &RECT {
-                        top: y,
-                        bottom: y + 1,
-                        ..rect
-                    },
-                );
-            }
-            result
-        }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
         WM_SETTEXT if blended => {
             let result = DefSubclassProc(hwnd, message, w, l);
@@ -576,6 +562,9 @@ unsafe extern "system" fn flat_edit(
         _ => DefSubclassProc(hwnd, message, w, l),
     }
 }
+const TAB_TOP_PADDING: u32 = 6;
+pub const TAB_CONTROL_HEIGHT: u32 = 36 + TAB_TOP_PADDING;
+
 pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
@@ -975,6 +964,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.x < r.right
         && point.y >= r.top
         && point.y < r.bottom;
+    let hit_top = r.top;
+    let r = if matches!(face, Face::Tab(..) | Face::CloseTab(..) | Face::NewTab) {
+        let padding = ((r.bottom - r.top) * TAB_TOP_PADDING as i32 + TAB_CONTROL_HEIGHT as i32 / 2)
+            / TAB_CONTROL_HEIGHT as i32;
+        RECT {
+            top: r.top + padding,
+            ..r
+        }
+    } else {
+        r
+    };
     let tab = match face {
         Face::Tab(_, _, peer) | Face::CloseTab(_, peer) => {
             let mut other: RECT = zeroed();
@@ -1110,7 +1110,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else if let Some(tab) = tab {
         let width = tab.right - tab.left;
         let height = tab.bottom - tab.top - 4;
-        let tab_hover = PtInRect(&tab, point) != 0;
+        let tab_hover = PtInRect(
+            &RECT {
+                top: hit_top,
+                ..tab
+            },
+            point,
+        ) != 0;
         if tab_hover {
             SetPropW(item.hwndItem, TAB_HIGHLIGHTED, 1);
         } else {
@@ -1137,7 +1143,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 bounds,
                 Some(height as f32),
                 surface,
-                if artwork { 204 } else { 255 },
+                if selected {
+                    128
+                } else if artwork {
+                    204
+                } else {
+                    255
+                },
             );
             if selected {
                 tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));

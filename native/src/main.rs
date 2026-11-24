@@ -407,14 +407,15 @@ impl Browser {
             t.close.set_visible(shown);
             if shown {
                 t.button.set_position(x, 0);
-                t.button.set_size((width - 27) as u32, 36);
+                t.button
+                    .set_size((width - 27) as u32, chrome::TAB_CONTROL_HEIGHT);
                 t.close.set_position(x + width - 27, 0);
-                t.close.set_size(27, 36);
+                t.close.set_size(27, chrome::TAB_CONTROL_HEIGHT);
                 x += width + 2;
             }
         }
         self.new_tab.set_position(x, 0);
-        self.new_tab.set_size(30, 36);
+        self.new_tab.set_size(30, chrome::TAB_CONTROL_HEIGHT);
         for (i, b) in [&self.minimize, &self.maximize, &self.quit]
             .iter()
             .enumerate()
@@ -582,7 +583,7 @@ impl Browser {
             chrome::fill(
                 buffer,
                 &RECT {
-                    bottom: bounds.bottom + 5,
+                    bottom: bounds.bottom + 2,
                     ..rect
                 },
                 if GetForegroundWindow() == hwnd {
