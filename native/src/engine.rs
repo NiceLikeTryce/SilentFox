@@ -691,10 +691,13 @@ impl Tab {
         unsafe { text(|p| self.env.BrowserVersionString(p)) }
     }
     pub fn move_to_window(&self, parent: isize, events: &Events) -> Result<(), String> {
-        result(unsafe { self.controller.SetParentWindow(HWND(parent as _)) })?;
+        self.set_parent(parent)?;
         self.events.replace(events.clone());
         self.restore_surface(parent);
         Ok(())
+    }
+    pub fn set_parent(&self, parent: isize) -> Result<(), String> {
+        result(unsafe { self.controller.SetParentWindow(HWND(parent as _)) })
     }
     pub fn listing_progress(&self, listing: &Url, busy: bool) {
         let detail = serde_json::json!({"path": listing.path(), "busy": busy});

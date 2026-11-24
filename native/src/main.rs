@@ -149,6 +149,7 @@ struct Browser {
     active: Cell<usize>,
     position: Cell<usize>,
     canvas: nwg::ExternCanvas,
+    web_staging: nwg::ExternCanvas,
     notice: nwg::Notice,
     view: RefCell<View>,
     panel: manager::Panel,
@@ -206,6 +207,11 @@ impl Browser {
         nwg::ExternCanvas::builder()
             .parent(Some(&window))
             .build(&mut canvas)?;
+        let mut web_staging = Default::default();
+        nwg::ExternCanvas::builder()
+            .parent(Some(&window))
+            .flags(nwg::ExternCanvasFlags::NONE)
+            .build(&mut web_staging)?;
         let mut notice = Default::default();
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
         let (send, receive) = mpsc::channel();
@@ -309,6 +315,7 @@ impl Browser {
             token: Cell::new(0),
             position: Cell::new(0),
             canvas,
+            web_staging,
             notice,
             view: RefCell::new(View::new()),
             addons: source.map(|s| s.addons.clone()).unwrap_or_default(),
@@ -389,11 +396,7 @@ impl Browser {
             }
         }
     }
-    fn resize(&self) {
-        if self.is_minimized() {
-            return;
-        }
-        let (w, h) = self.window.size();
+    fn layout_tabs(&self, w: u32) {
         let tabs = self.tabs.borrow();
         let visible = tabs
             .len()
@@ -403,8 +406,6 @@ impl Browser {
         let mut x = 8;
         for (i, t) in tabs.iter().enumerate() {
             let shown = (first..first + visible).contains(&i);
-            t.button.set_visible(shown);
-            t.close.set_visible(shown);
             if shown {
                 t.button.set_position(x, 0);
                 t.button
@@ -413,9 +414,19 @@ impl Browser {
                 t.close.set_size(27, chrome::TAB_CONTROL_HEIGHT);
                 x += width + 2;
             }
+            t.button.set_visible(shown);
+            t.close.set_visible(shown);
         }
         self.new_tab.set_position(x, 0);
         self.new_tab.set_size(30, chrome::TAB_CONTROL_HEIGHT);
+    }
+    fn resize(&self) {
+        if self.is_minimized() {
+            return;
+        }
+        let (w, h) = self.window.size();
+        self.layout_tabs(w);
+        let tabs = self.tabs.borrow();
         for (i, b) in [&self.minimize, &self.maximize, &self.quit]
             .iter()
             .enumerate()
@@ -728,8 +739,8 @@ impl Browser {
         drop(tabs);
         if index == self.active.get() {
             self.message(LOADING);
+            self.resize();
         }
-        self.resize();
         self.start_pending();
     }
     fn prime_runtime(&self) {
@@ -775,7 +786,7 @@ impl Browser {
         match std::env::current_exe() {
             Ok(p) => engine::Tab::start(
                 id,
-                self.canvas.handle.hwnd().unwrap() as _,
+                self.web_staging.handle.hwnd().unwrap() as _,
                 &p.with_file_name("cove-web-profile"),
                 shared,
                 self.addons.clone(),
@@ -796,9 +807,11 @@ impl Browser {
         if let Some((i, target)) = pending {
             let active = i == self.active.get();
             let result = result.and_then(|web| {
+                let parent = self.canvas.handle.hwnd().unwrap() as isize;
+                web.set_parent(parent)?;
                 web.apply_prefs(&self.prefs.borrow());
                 self.tabs.borrow_mut()[i].web = Some(web.clone());
-                web.resize(self.canvas.handle.hwnd().unwrap() as _);
+                web.resize(parent);
                 web.visible(active && !self.is_minimized());
                 match target {
                     Destination::Address(u) => web.navigate(&u),
@@ -933,8 +946,7 @@ impl Browser {
             }
             Event::Popup(_, args, deferral) => {
                 if index.is_some() && !self.busy.get() {
-                    self.add_tab();
-                    self.queue_web(Destination::Popup(PopupTarget(args, deferral)));
+                    self.open_web_tab(Destination::Popup(PopupTarget(args, deferral)), false);
                 } else {
                     let _ = unsafe { deferral.Complete() };
                 }
@@ -2238,19 +2250,45 @@ impl Browser {
         }
     }
     fn open_link_tab(&self, url: Url, activate: bool) {
+        self.open_web_tab(Destination::Address(url), activate);
+    }
+    fn open_web_tab(&self, target: Destination, activate: bool) {
         if self.busy.get() {
             return;
         }
-        self.update_tab_strip(|| match self.append_tab(Screen::Web) {
-            Ok(index) => {
-                self.tabs.borrow_mut()[index].state.address = url.to_string();
-                if activate {
-                    self.select_tab(index);
-                }
-                self.queue_web_at(index, Destination::Address(url));
+        let index = match self.append_tab(Screen::Web) {
+            Ok(index) => index,
+            Err(error) => {
+                self.message(&error.to_string());
+                return;
             }
-            Err(error) => self.message(&error.to_string()),
-        });
+        };
+        if let Destination::Address(url) = &target {
+            self.tabs.borrow_mut()[index].state.address = url.to_string();
+        }
+        if activate {
+            self.switch_tab(index);
+        } else {
+            // A background tab should touch the strip only. Relaying out the
+            // active WebView would briefly expose the canvas underneath it.
+            use windows_sys::Win32::Graphics::Gdi::*;
+            let (w, _) = self.window.size();
+            self.layout_tabs(w);
+            unsafe {
+                RedrawWindow(
+                    self.window.handle.hwnd().unwrap() as isize,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: chrome::TAB_CONTROL_HEIGHT as i32,
+                    },
+                    0,
+                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+        self.queue_web_at(index, target);
     }
     fn new_tab(&self, screen: Screen) {
         if self.busy.get() {
@@ -2262,8 +2300,8 @@ impl Browser {
         });
     }
     fn append_tab(&self, screen: Screen) -> Result<usize, nwg::NwgError> {
-        let button = chrome::button(&self.window, "Start page")?;
-        let close = chrome::button(&self.window, "Close tab")?;
+        let button = chrome::hidden_button(&self.window, "Start page")?;
+        let close = chrome::hidden_button(&self.window, "Close tab")?;
         chrome::pair_hover(&button, &close);
         let mut tabs = self.tabs.borrow_mut();
         tabs.push(Tab {
@@ -3574,7 +3612,18 @@ fn run() -> Result<(), nwg::NwgError> {
                 DispatchMessageW(&msg);
                 continue;
             };
-            chrome::blur_text_on_click(root, &msg);
+            let address_padding = msg.hwnd == root
+                && msg.message == WM_LBUTTONDOWN
+                && windows_sys::Win32::Graphics::Gdi::PtInRect(
+                    &app.address_pill_bounds(root),
+                    windows_sys::Win32::Foundation::POINT {
+                        x: msg.lParam as i16 as i32,
+                        y: (msg.lParam >> 16) as i16 as i32,
+                    },
+                ) != 0;
+            if !address_padding {
+                chrome::blur_text_on_click(root, &msg);
+            }
             if address_drag.handle(&app, &msg) || drag.handle(&app, &msg, &mut windows) {
                 continue;
             }

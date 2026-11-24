@@ -52,10 +52,25 @@ pub unsafe fn blur_text_on_click(window: HWND, msg: &MSG) {
     }
 }
 pub fn button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
+    build_button(
+        window,
+        name,
+        nwg::ButtonFlags::VISIBLE | nwg::ButtonFlags::TAB_STOP,
+    )
+}
+pub fn hidden_button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
+    build_button(window, name, nwg::ButtonFlags::TAB_STOP)
+}
+fn build_button(
+    window: &nwg::Window,
+    name: &str,
+    flags: nwg::ButtonFlags,
+) -> Result<nwg::Button, nwg::NwgError> {
     let mut b = nwg::Button::default();
     nwg::Button::builder()
         .parent(window)
         .text(name)
+        .flags(flags)
         .build(&mut b)?;
     unsafe {
         let h = b.handle.hwnd().unwrap() as isize;
@@ -473,19 +488,16 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
     SendMessageW(hwnd, 0x00b2, 0, (&mut formatting as *mut RECT) as _); // EM_GETRECT
     rect.left = formatting.left;
     rect.right = formatting.right;
+    let address_hint = length == 0 && style == EditStyle::Blended as usize;
+    if address_hint {
+        OffsetRect(&mut rect, 0, 2);
+    }
     let saved = SaveDC(dc);
     let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
     if font != 0 {
         SelectObject(dc, font);
     }
-    SetTextColor(
-        dc,
-        if length == 0 && style == EditStyle::Blended as usize {
-            0x00c1bfbc
-        } else {
-            0x00ffffff
-        },
-    );
+    SetTextColor(dc, if address_hint { 0x00c1bfbc } else { 0x00ffffff });
     SetBkMode(dc, TRANSPARENT as i32);
     DrawTextW(
         dc,
@@ -620,6 +632,28 @@ unsafe extern "system" fn flat_edit(
             0
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
+            if blended && (message != WM_MOUSEMOVE || w & 1 != 0) && IsWindowVisible(hwnd) != 0 =>
+        {
+            // An empty EDIT has nothing to select. Running its mouse handler
+            // would paint over Cove's cue before the next buffered frame.
+            let result = if GetWindowTextLengthW(hwnd) == 0 {
+                if message == WM_LBUTTONDOWN {
+                    SetFocus(hwnd);
+                }
+                0
+            } else {
+                DefSubclassProc(hwnd, message, w, l)
+            };
+            restart_address_caret(hwnd);
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                0,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+            );
+            result
+        }
         WM_CHAR | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_PASTE
         | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_COMPOSITION | WM_SETTEXT | EM_SETSEL
         | EM_REPLACESEL => {
