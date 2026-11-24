@@ -1514,13 +1514,15 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         ink
     };
+    let mut glyph_bounds = r;
     if closing {
+        OffsetRect(&mut glyph_bounds, -2, 0);
         SetPropW(item.hwndItem, CLOSE_HOVER_STATE, if hover { 2 } else { 1 });
     }
     if closing && (hover || item.itemState & ODS_SELECTED != 0) {
         let side = (r.right - r.left - 7).clamp(12, 22) as f32;
-        let x = ((r.left + r.right) as f32 - side) / 2.;
-        let y = ((r.top + r.bottom) as f32 - side) / 2.;
+        let x = ((glyph_bounds.left + glyph_bounds.right) as f32 - side) / 2.;
+        let y = ((glyph_bounds.top + glyph_bounds.bottom) as f32 - side) / 2.;
         let highlight = crate::theme::mix(palette.selected, palette.selected_ink, 35);
         rounded_fill(
             dc,
@@ -1532,7 +1534,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ink = 0x00ffffff;
     }
     SetTextColor(dc, ink);
-    let mut content = r;
+    let mut content = glyph_bounds;
     use crate::icons::Icon;
     let icon = match face {
         Face::Glyph("←") => Some(Icon::Back),
@@ -1568,11 +1570,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     };
     let drawn = favicon
         || icon.is_some_and(|shape| {
-            let mut bounds = r;
+            let mut bounds = glyph_bounds;
             if matches!(face, Face::NewTab) {
                 InflateRect(&mut bounds, -3, -6);
-            } else if matches!(face, Face::CloseTab(..)) {
-                OffsetRect(&mut bounds, -2, 0);
             } else if matches!(face, Face::Customize) {
                 InflateRect(&mut bounds, -3, -5);
             }
