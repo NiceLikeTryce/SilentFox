@@ -65,7 +65,7 @@ impl Browser {
                     web.set_muted(!muted);
                 }
             }
-            action @ (4 | 5) => self.update_tab_strip(|| {
+            action @ (4 | 5) => {
                 let to = if action == 4 { 0 } else { count - 1 };
                 let active = self.active.get();
                 let mut tabs = self.tabs.borrow_mut();
@@ -81,10 +81,10 @@ impl Browser {
                     active
                 });
                 drop(tabs);
-                self.resize();
-            }),
+                self.refresh_tab_strip();
+            }
             6 => self.close_at(index),
-            7 => self.update_tab_strip(|| {
+            7 => {
                 if self.active.get() != index {
                     self.select_tab(index);
                 }
@@ -92,8 +92,8 @@ impl Browser {
                     self.record_closed_tab(tab);
                 }
                 self.active.set(0);
-                self.resize();
-            }),
+                self.refresh_tab_strip();
+            }
             8 => self.reopen_tab(),
             _ => {}
         }

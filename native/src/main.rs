@@ -397,28 +397,77 @@ impl Browser {
         }
     }
     fn layout_tabs(&self, w: u32) {
+        use windows_sys::Win32::Graphics::Gdi::*;
         let tabs = self.tabs.borrow();
         let visible = tabs
             .len()
             .min((w.saturating_sub(196) / 100).max(1) as usize);
         let width = ((w.saturating_sub(196) / visible as u32).clamp(46, 219)) as i32;
         let first = (self.active.get() + 1).saturating_sub(visible);
+        let scale = nwg::scale_factor();
+        let px = |n: i32| (n as f64 * scale).round() as i32;
+        let height = px(chrome::TAB_CONTROL_HEIGHT as i32);
+        let mut positions = Vec::with_capacity(tabs.len() * 2 + 1);
         let mut x = 8;
         for (i, t) in tabs.iter().enumerate() {
             let shown = (first..first + visible).contains(&i);
+            let flags = if shown {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE
+            };
+            for (button, left, size) in [(&t.button, x, width - 27), (&t.close, x + width - 27, 27)]
+            {
+                positions.push((
+                    button.handle.hwnd().unwrap() as isize,
+                    px(left),
+                    px(size),
+                    flags,
+                ));
+            }
             if shown {
-                t.button.set_position(x, 0);
-                t.button
-                    .set_size((width - 27) as u32, chrome::TAB_CONTROL_HEIGHT);
-                t.close.set_position(x + width - 27, 0);
-                t.close.set_size(27, chrome::TAB_CONTROL_HEIGHT);
                 x += width + 2;
             }
-            t.button.set_visible(shown);
-            t.close.set_visible(shown);
         }
-        self.new_tab.set_position(x, 0);
-        self.new_tab.set_size(30, chrome::TAB_CONTROL_HEIGHT);
+        positions.push((
+            self.new_tab.handle.hwnd().unwrap() as isize,
+            px(x),
+            px(30),
+            0,
+        ));
+        drop(tabs);
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW;
+        unsafe {
+            let mut batch = BeginDeferWindowPos(positions.len() as i32);
+            for &(hwnd, x, width, visibility) in &positions {
+                if batch == 0 {
+                    break;
+                }
+                batch = DeferWindowPos(batch, hwnd, 0, x, 0, width, height, flags | visibility);
+            }
+            if batch == 0 || EndDeferWindowPos(batch) == 0 {
+                for (hwnd, x, width, visibility) in positions {
+                    SetWindowPos(hwnd, 0, x, 0, width, height, flags | visibility);
+                }
+            }
+            // Repaint the finalized tab strip without hiding the browser or touching its page.
+            RedrawWindow(
+                self.window.handle.hwnd().unwrap() as isize,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: px(w as i32),
+                    bottom: height,
+                },
+                0,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+    fn refresh_tab_strip(&self) {
+        if !self.is_minimized() {
+            self.layout_tabs(self.window.size().0);
+        }
     }
     fn resize(&self) {
         if self.is_minimized() {
@@ -515,18 +564,26 @@ impl Browser {
         };
         // Move the canvas first so the Start page controls sample the final wallpaper position.
         unsafe {
-            SetWindowPos(
-                self.canvas.handle.hwnd().unwrap() as _,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
-            );
+            let canvas = self.canvas.handle.hwnd().unwrap() as isize;
+            if GetWindow(canvas, GW_HWNDNEXT) != 0 {
+                SetWindowPos(
+                    canvas,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+                );
+            }
         }
-        self.canvas.set_position(0, top);
-        self.canvas.set_size(w, h.saturating_sub(top as u32));
+        if self.canvas.position() != (0, top) {
+            self.canvas.set_position(0, top);
+        }
+        let canvas_size = (w, h.saturating_sub(top as u32));
+        if self.canvas.size() != canvas_size {
+            self.canvas.set_size(canvas_size.0, canvas_size.1);
+        }
         let tiles = if tabs[self.active.get()].screen == Screen::Home {
             self.tiles()
         } else {
@@ -1965,13 +2022,11 @@ impl Browser {
         if index == self.active.get() {
             self.close_active_tab()
         } else {
-            self.update_tab_strip(|| {
-                self.record_closed_tab(index);
-                if index < self.active.get() {
-                    self.active.set(self.active.get() - 1);
-                }
-                self.resize();
-            });
+            self.record_closed_tab(index);
+            if index < self.active.get() {
+                self.active.set(self.active.get() - 1);
+            }
+            self.refresh_tab_strip();
         }
     }
     fn show_bookmarks(&self, entries: Vec<bookmarks::Bookmark>) -> Result<(), nwg::NwgError> {
@@ -2170,13 +2225,11 @@ impl Browser {
         if index >= self.tabs.borrow().len() {
             return;
         }
-        self.update_tab_strip(|| self.select_tab(index));
+        self.select_tab(index);
     }
     fn select_tab(&self, index: usize) {
         self.stop_video();
-        if let Some(web) = self.current_web() {
-            web.visible(false);
-        }
+        let previous = self.current_web();
         let next = {
             let mut tabs = self.tabs.borrow_mut();
             let mut view = self.view.borrow_mut();
@@ -2192,29 +2245,8 @@ impl Browser {
             std::mem::take(&mut tabs[index].state)
         };
         self.restore_tab_state(next);
-    }
-    fn update_tab_strip(&self, update: impl FnOnce()) {
-        use windows_sys::Win32::Graphics::Gdi::*;
-        let hwnd = self.window.handle.hwnd().unwrap() as isize;
-        // WM_SETREDRAW clears WS_VISIBLE until painting resumes, including when
-        // a tab change occurs inside an add or close operation.
-        let visible = unsafe { IsWindowVisible(hwnd) != 0 };
-        if visible {
-            unsafe {
-                SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
-            }
-        }
-        update();
-        if visible {
-            unsafe {
-                SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
-                RedrawWindow(
-                    hwnd,
-                    ptr::null(),
-                    0,
-                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                );
-            }
+        if let Some(web) = previous {
+            web.visible(false);
         }
     }
     fn restore_tab_state(&self, next: TabState) {
@@ -2231,13 +2263,13 @@ impl Browser {
             view.restore_offset(next.offset);
         }
         self.resize();
+        self.nav_buttons();
+        // Paint the new canvas before taking the old page off screen.
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(self.canvas.handle.hwnd().unwrap() as _);
+        }
         if let Some(web) = self.current_web() {
             web.visible(!self.is_minimized());
-        }
-        self.nav_buttons();
-        self.redraw();
-        unsafe {
-            InvalidateRect(self.window.handle.hwnd().unwrap() as isize, ptr::null(), 0);
         }
     }
     fn add_tab(&self) {
@@ -2269,24 +2301,7 @@ impl Browser {
         if activate {
             self.switch_tab(index);
         } else {
-            // A background tab should touch the strip only. Relaying out the
-            // active WebView would briefly expose the canvas underneath it.
-            use windows_sys::Win32::Graphics::Gdi::*;
-            let (w, _) = self.window.size();
-            self.layout_tabs(w);
-            unsafe {
-                RedrawWindow(
-                    self.window.handle.hwnd().unwrap() as isize,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: w as i32,
-                        bottom: chrome::TAB_CONTROL_HEIGHT as i32,
-                    },
-                    0,
-                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
-                );
-            }
+            self.refresh_tab_strip();
         }
         self.queue_web_at(index, target);
     }
@@ -2294,10 +2309,10 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        self.update_tab_strip(|| match self.append_tab(screen) {
+        match self.append_tab(screen) {
             Ok(index) => self.select_tab(index),
             Err(err) => self.message(&err.to_string()),
-        });
+        }
     }
     fn append_tab(&self, screen: Screen) -> Result<usize, nwg::NwgError> {
         let button = chrome::hidden_button(&self.window, "Start page")?;
@@ -2334,14 +2349,12 @@ impl Browser {
             }
             return;
         }
-        self.update_tab_strip(|| {
-            self.select_tab(if index == 0 { 1 } else { index - 1 });
-            self.record_closed_tab(index);
-            if index < self.active.get() {
-                self.active.set(self.active.get() - 1);
-            }
-            self.resize();
-        });
+        self.select_tab(if index == 0 { 1 } else { index - 1 });
+        self.record_closed_tab(index);
+        if index < self.active.get() {
+            self.active.set(self.active.get() - 1);
+        }
+        self.refresh_tab_strip();
     }
     fn record_closed_tab(&self, index: usize) {
         let tab = self.tabs.borrow_mut().remove(index);
@@ -2370,31 +2383,29 @@ impl Browser {
         if self.busy.get() || self.closed_tabs.borrow().is_empty() {
             return;
         }
-        self.update_tab_strip(|| {
-            let Ok(end) = self.append_tab(Screen::Home) else {
-                return;
-            };
-            let Some(saved) = self.closed_tabs.borrow_mut().pop() else {
-                return;
-            };
-            let index = saved.index.min(end);
-            {
-                let mut tabs = self.tabs.borrow_mut();
-                let mut tab = tabs.pop().unwrap();
-                tab.screen = saved.screen;
-                tab.manager = saved.manager;
-                tab.state = saved.state;
-                tab.button.set_text(&saved.label);
-                tabs.insert(index, tab);
-            }
-            if index <= self.active.get() {
-                self.active.set(self.active.get() + 1);
-            }
-            self.select_tab(index);
-            if let Some(url) = saved.address {
-                self.navigate(url, None, false);
-            }
-        });
+        let Ok(end) = self.append_tab(Screen::Home) else {
+            return;
+        };
+        let Some(saved) = self.closed_tabs.borrow_mut().pop() else {
+            return;
+        };
+        let index = saved.index.min(end);
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let mut tab = tabs.pop().unwrap();
+            tab.screen = saved.screen;
+            tab.manager = saved.manager;
+            tab.state = saved.state;
+            tab.button.set_text(&saved.label);
+            tabs.insert(index, tab);
+        }
+        if index <= self.active.get() {
+            self.active.set(self.active.get() + 1);
+        }
+        self.select_tab(index);
+        if let Some(url) = saved.address {
+            self.navigate(url, None, false);
+        }
     }
     fn open_menu(&self) {
         let ready = !self.busy.get();
