@@ -1313,11 +1313,14 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         DeleteObject(font);
         return;
     }
-    let shade = if item.itemState & ODS_SELECTED != 0 {
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    // Mouse clicks leave the native button focused after the tab strip moves it.
+    let focused = !matches!(face, Face::NewTab) && item.itemState & ODS_FOCUS != 0;
+    let shade = if pressed {
         crate::theme::mix(base, palette.accent, 24)
     } else if selected {
         palette.selected
-    } else if !matches!(face, Face::Category(..)) && item.itemState & ODS_FOCUS != 0 {
+    } else if !matches!(face, Face::Category(..)) && focused {
         crate::theme::mix(base, palette.ink, 17)
     } else {
         crate::theme::mix(base, palette.ink, 17 * hover_fade / 100)
@@ -1326,8 +1329,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     SelectObject(dc, brush);
     let outline = CreatePen(PS_SOLID, 1, if selected { 0x004e3e31 } else { shade });
     SelectObject(dc, outline);
-    let focus_fill = item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
-    let interacted = hover_fade != 0 || focus_fill;
+    let interacted = hover_fade != 0 || pressed || focused;
     if over_home {
         if !matches!(face, Face::Tile(..)) {
             capsule_alpha(
