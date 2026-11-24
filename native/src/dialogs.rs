@@ -310,6 +310,39 @@ pub fn shortcut(
     let value = result.borrow_mut().take();
     Ok(value)
 }
+pub fn homepage(owner: &nwg::Window, current: &str) -> Result<Option<url::Url>, nwg::NwgError> {
+    let w = window(owner, "Homepage URL", (490, 144))?;
+    let mut input = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(&w)
+        .position((16, 18))
+        .size((448, 30))
+        .placeholder_text(Some("https://"))
+        .text(current)
+        .build(&mut input)?;
+    let save = button(&w, "Save", 376, 66)?;
+    let cancel = button(&w, "Cancel", 276, 66)?;
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+    let finished = done.clone();
+    let output = result.clone();
+    let handler = nwg::full_bind_event_handler(&w.handle, move |event, _, control| match event {
+        nwg::Event::OnWindowClose => finished.set(true),
+        nwg::Event::OnButtonClick if control == cancel => finished.set(true),
+        nwg::Event::OnButtonClick if control == save => {
+            if let Some(url) = crate::url_drop::parse(&input.text()) {
+                output.replace(Some(url));
+                finished.set(true);
+            } else {
+                nwg::error_message("Homepage", "Enter a valid HTTPS URL.");
+            }
+        }
+        _ => {}
+    });
+    modal(owner, &w, &done);
+    nwg::unbind_event_handler(&handler);
+    Ok(result.take())
+}
 pub fn library(
     owner: &nwg::Window,
     title: &str,

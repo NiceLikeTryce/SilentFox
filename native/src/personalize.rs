@@ -10,6 +10,7 @@ pub struct Shortcut {
 #[serde(default)]
 pub struct Prefs {
     pub suggestions: bool,
+    pub inline_completion: bool,
     pub shortcut_rows: usize,
     pub bookmarks_bar: bool,
     pub search: usize,
@@ -20,6 +21,9 @@ pub struct Prefs {
     pub passwords: bool,
     pub recent_tiles: bool,
     pub home_search: bool,
+    pub home_url: Option<String>,
+    pub toolbar_theme: usize,
+    pub imported_theme: Option<crate::theme::Imported>,
     pub pinch_zoom: bool,
     pub swipe_navigation: bool,
     pub blocked_permissions: [bool; 4],
@@ -39,6 +43,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             suggestions: true,
+            inline_completion: true,
             shortcut_rows: 2,
             bookmarks_bar: true,
             search: 0,
@@ -49,6 +54,9 @@ impl Default for Prefs {
             passwords: false,
             recent_tiles: true,
             home_search: true,
+            home_url: None,
+            toolbar_theme: 0,
+            imported_theme: None,
             pinch_zoom: true,
             swipe_navigation: true,
             blocked_permissions: [false; 4],
@@ -77,8 +85,12 @@ impl Prefs {
                     || p.zoom >= ZOOMS.len()
                     || p.appearance >= 3
                     || p.tracking >= 3
+                    || p.toolbar_theme > 3
                     || p.shortcut_rows > 4
                     || p.shortcuts.len() > 64
+                    || p.home_url
+                        .as_deref()
+                        .is_some_and(|url| crate::url_drop::parse(url).is_none())
                     || p.shortcuts
                         .iter()
                         .any(|s| cove_native::destination(&s.url, None).is_err())
@@ -109,6 +121,18 @@ impl Prefs {
     pub fn search_hint(&self) -> String {
         format!("Search {}", ENGINES[self.search].0)
     }
+    pub fn palette(&self) -> crate::theme::Palette {
+        use crate::theme::*;
+        match self.toolbar_theme {
+            1 => DARK,
+            2 => LIGHT,
+            3 => self
+                .imported_theme
+                .as_ref()
+                .map_or(COVE, |theme| theme.palette),
+            _ => COVE,
+        }
+    }
     pub fn query(&self, term: &str) -> Url {
         let (_, endpoint, parameter) = ENGINES[self.search];
         let mut url = Url::parse(endpoint).unwrap();
@@ -116,15 +140,18 @@ impl Prefs {
         url
     }
 }
-pub const CATEGORIES: [&str; 4] = ["General", "Home", "Search", "Privacy & Security"];
-pub const LABELS: [&str; 17] = [
+pub const CATEGORIES: [&str; 5] = ["General", "Home", "Search", "Privacy & Security", "Themes"];
+pub const THEME: usize = 17;
+pub const IMPORT_THEME: usize = 18;
+pub const HOME_PAGE: usize = 19;
+pub const LABELS: [&str; 21] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
     "Shortcut rows",
     "Recent sites in shortcuts",
     "Default search engine",
-    "Address bar autocomplete",
+    "Address bar suggestions",
     "Tracking prevention",
     "Form autofill",
     "Offer to save passwords",
@@ -135,8 +162,34 @@ pub const LABELS: [&str; 17] = [
     "Camera requests",
     "Microphone requests",
     "Notification requests",
+    "Browser theme",
+    "Import Firefox theme…",
+    "Homepage",
+    "Inline address autocomplete",
 ];
-pub const GROUP: [usize; 17] = [0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3];
+pub const GROUP: [usize; 21] = [
+    0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2,
+];
+pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
+    let mut themes = ["Cove", "Dark", "Light"].map(String::from).to_vec();
+    if let Some(theme) = &prefs.imported_theme {
+        themes.push(theme.name.clone());
+    }
+    themes
+}
+pub fn field_caption(prefs: &Prefs, field: usize) -> String {
+    let label = LABELS[field];
+    let value = match field {
+        THEME => theme_choices(prefs)
+            .get(prefs.toolbar_theme)
+            .cloned()
+            .unwrap_or_else(|| "Cove".into()),
+        IMPORT_THEME => return label.into(),
+        HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "Cove Home".into()),
+        _ => choices(field)[index(prefs, field)].clone(),
+    };
+    format!("{label}   ·   {value}")
+}
 pub fn choices(i: usize) -> Vec<String> {
     match i {
         0 => ZOOMS.iter().map(|n| format!("{n}%")).collect(),
@@ -168,6 +221,7 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         10 => p.home_search as usize,
         11 => p.pinch_zoom as usize,
         12 => p.swipe_navigation as usize,
+        20 => p.inline_completion as usize,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -186,6 +240,7 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         10 => p.home_search = v != 0,
         11 => p.pinch_zoom = v != 0,
         12 => p.swipe_navigation = v != 0,
+        20 => p.inline_completion = v != 0,
         _ => p.blocked_permissions[i - 13] = v != 0,
     }
 }

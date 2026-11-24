@@ -4,14 +4,15 @@ use std::{
     rc::Rc,
 };
 use windows::{
-    core::{implement, GUID, HRESULT, PCWSTR, PWSTR},
+    core::{implement, Interface, GUID, HRESULT, PCWSTR, PWSTR},
     Win32::{
         Foundation::{E_OUTOFMEMORY, E_POINTER, HWND, S_FALSE, S_OK},
         System::Com::{
-            CoCreateInstance, CoTaskMemAlloc, IEnumString, IEnumString_Impl, CLSCTX_INPROC_SERVER,
+            CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IEnumString, IEnumString_Impl,
+            CLSCTX_INPROC_SERVER,
         },
         UI::Shell::{
-            IAutoComplete2, ACO_AUTOAPPEND, ACO_AUTOSUGGEST, ACO_FILTERPREFIXES,
+            IAutoComplete2, IAutoCompleteDropDown, ACDD_VISIBLE, ACO_AUTOAPPEND, ACO_AUTOSUGGEST,
             ACO_UPDOWNKEYDROPSLIST,
         },
     },
@@ -97,17 +98,42 @@ impl Completion {
                 index: Cell::new(0),
             }
             .into();
-            shell.SetOptions(
-                (ACO_AUTOSUGGEST.0
-                    | ACO_AUTOAPPEND.0
-                    | ACO_FILTERPREFIXES.0
-                    | ACO_UPDOWNKEYDROPSLIST.0) as u32,
-            )?;
             shell.Init(HWND(hwnd as _), &words, PCWSTR::null(), PCWSTR::null())?;
             Ok(Self { shell, source })
         }
     }
-    pub fn enable(&self, on: bool) {
-        let _ = unsafe { self.shell.Enable(on) };
+    pub fn update(&self, words: Vec<String>, suggestions: bool, inline: bool) {
+        self.source.replace(words);
+        let mut options = 0;
+        if suggestions {
+            options |= ACO_AUTOSUGGEST.0 | ACO_UPDOWNKEYDROPSLIST.0;
+        }
+        if inline {
+            options |= ACO_AUTOAPPEND.0;
+        }
+        unsafe {
+            let _ = self.shell.SetOptions(options as u32);
+            let _ = self.shell.Enable(suggestions || inline);
+            if let Ok(list) = self.shell.cast::<IAutoCompleteDropDown>() {
+                let _ = list.ResetEnumerator();
+            }
+        }
+    }
+    pub fn selected(&self) -> Option<String> {
+        let dropdown = self.shell.cast::<IAutoCompleteDropDown>().ok()?;
+        let mut flags = 0;
+        let mut value = PWSTR::null();
+        unsafe {
+            let status = dropdown.GetDropDownStatus(&mut flags, &mut value);
+            if value.is_null() {
+                return None;
+            }
+            let selection = (status.is_ok() && flags & ACDD_VISIBLE != 0)
+                .then(|| value.to_string().ok())
+                .flatten()
+                .filter(|value| !value.is_empty());
+            CoTaskMemFree(Some(value.0.cast()));
+            selection
+        }
     }
 }

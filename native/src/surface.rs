@@ -185,7 +185,7 @@ impl Surface {
             }
             b.set_visible(on);
             if on {
-                b.set_text(&format!("{}   ·   {}", LABELS[i], choices(i)[index(p, i)]));
+                b.set_text(&field_caption(p, i));
                 b.set_position(nav + 16, top + 62 + row * 41);
                 b.set_size((right - nav - 16).max(90) as _, 35);
                 row += 1;
@@ -206,7 +206,8 @@ impl Surface {
         }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        chrome::fill(dc, &r, 0x001a1715);
+        let palette = crate::theme::current();
+        chrome::fill(dc, &r, palette.panel);
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let saved = SaveDC(dc);
@@ -228,7 +229,7 @@ impl Surface {
                 chrome::wide("Segoe UI").as_ptr(),
             );
             let old = SelectObject(dc, f);
-            SetTextColor(dc, 0xf4efeb);
+            SetTextColor(dc, palette.panel_ink);
             SetBkMode(dc, TRANSPARENT as i32);
             DrawTextW(
                 dc,
@@ -253,7 +254,7 @@ impl Surface {
                     right: px(nav),
                     ..r
                 },
-                0x00241f1c,
+                crate::theme::mix(palette.panel, palette.panel_ink, 5),
             );
             title("Settings", 16, nav);
             title(

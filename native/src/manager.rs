@@ -11,6 +11,7 @@ pub struct Panel {
     pub add: nwg::Button,
     pub browse: nwg::Button,
     pub installed: nwg::Button,
+    pub themes: nwg::Button,
 
     pub previous: nwg::Button,
     pub next: nwg::Button,
@@ -22,10 +23,13 @@ pub struct Panel {
     amount: Cell<usize>,
 }
 fn inset(w: i32) -> i32 {
+    sidebar(w) + 12 + (w - 1080).max(0) / 2
+}
+fn sidebar(w: i32) -> i32 {
     if w >= 760 {
-        194 + (w - 1020).max(0) / 2
+        221
     } else {
-        144
+        159
     }
 }
 impl Panel {
@@ -37,6 +41,7 @@ impl Panel {
             .placeholder_text(Some("Search addons.mozilla.org"))
             .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
+        chrome::style_edit(&search, 11);
         let mut switches = Vec::new();
         let mut more = Vec::new();
         for _ in 0..6 {
@@ -49,6 +54,7 @@ impl Panel {
             add: chrome::button(w, "Add to Cove")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
+            themes: chrome::button(w, "Themes")?,
             previous: chrome::button(w, "Previous extensions")?,
             next: chrome::button(w, "Next extensions")?,
             switches,
@@ -89,17 +95,31 @@ impl Panel {
                     end -= 152;
                 }
             }
-            self.search.set_position(start, HEADER + 16);
-            self.search.set_size((end - start - 85).max(80) as u32, 23);
+            self.search.set_position(start, HEADER + 12);
+            self.search.set_size((end - start - 85).max(58) as u32, 30);
+            unsafe {
+                let hwnd = self.search.handle.hwnd().unwrap() as isize;
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+                let region =
+                    CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, r.bottom, r.bottom);
+                if SetWindowRgn(hwnd, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+            }
             self.submit.set_position(end - 78, HEADER + 12);
             self.submit.set_size(78, 30);
         }
         self.installed.set_visible(open);
         self.browse.set_visible(open);
+        self.themes.set_visible(open);
         if open {
-            for (i, button) in [&self.installed, &self.browse].iter().enumerate() {
-                button.set_position(8, HEADER + 61 + i as i32 * 39);
-                button.set_size(if w >= 760 { 166 } else { 128 }, 34);
+            for (i, button) in [&self.installed, &self.browse, &self.themes]
+                .iter()
+                .enumerate()
+            {
+                button.set_position(8, HEADER + 61 + i as i32 * 49);
+                button.set_size((sidebar(w) - 16) as _, 42);
             }
         }
         self.amount.set(per);
@@ -113,10 +133,11 @@ impl Panel {
             more.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                more.set_position(right - 48, HEADER + 194 + i as i32 * ROW);
+                let top = HEADER + if w < 555 { 209 } else { 198 } + i as i32 * ROW;
+                more.set_position(right - 48, top);
                 more.set_size(40, 32);
                 more.set_text(&format!("More options for {} ({})", row.name, row.status));
-                switch.set_position(right - 109, HEADER + 194 + i as i32 * ROW);
+                switch.set_position(right - 109, top);
                 switch.set_size(54, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
@@ -152,7 +173,8 @@ impl Panel {
         }
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
-        chrome::fill(dc, &r, 0x001a1715);
+        let palette = crate::theme::current();
+        chrome::fill(dc, &r, palette.panel);
         let saved = SaveDC(dc);
         let scale = r.right as f32 / logical_width.max(1) as f32;
         let px = |n: i32| (n as f32 * scale).round() as i32;
@@ -163,6 +185,7 @@ impl Panel {
             bottom: px(y2),
         };
         let left = inset(logical_width as i32);
+        let narrow = logical_width < 555;
         let right = logical_width as i32
             - if logical_width >= 760 {
                 (logical_width as i32 - 1020).max(0) / 2 + 20
@@ -205,14 +228,23 @@ impl Panel {
                 &rect(
                     0,
                     0,
-                    if logical_width >= 760 { 183 } else { 139 },
+                    sidebar(logical_width as i32),
                     (r.bottom as f32 / scale) as i32,
                 ),
-                0x00241f1c,
+                crate::theme::mix(palette.panel, palette.panel_ink, 5),
             );
-            text("Add-ons Manager", 17, 12, 179, 49, 18, 600, 0x00f4efeb);
+            text(
+                "Add-ons Manager",
+                13,
+                12,
+                sidebar(logical_width as i32) - 8,
+                49,
+                if logical_width >= 760 { 20 } else { 16 },
+                600,
+                palette.panel_ink,
+            );
         }
-        Icon::Extensions.paint(dc, rect(left, 58, left + 36, 96), chrome::CYAN);
+        Icon::Extensions.paint(dc, rect(left, 58, left + 36, 96), palette.accent);
         text(
             if logical_width >= 760 {
                 "Manage your extensions"
@@ -225,11 +257,11 @@ impl Panel {
             99,
             22,
             600,
-            0x00f4efeb,
+            palette.panel_ink,
         );
         let status = self.status.borrow();
         if !status.is_empty() {
-            text(&status, left, 99, right, 145, 13, 400, chrome::CYAN);
+            text(&status, left, 99, right, 145, 13, 400, palette.accent);
         }
         text(
             "Installed extensions",
@@ -239,7 +271,7 @@ impl Panel {
             178,
             16,
             600,
-            0x00f4efeb,
+            palette.panel_ink,
         );
         if entries.is_empty() {
             text(
@@ -250,7 +282,7 @@ impl Panel {
                 233,
                 14,
                 400,
-                0x00b9afaa,
+                crate::theme::mix(palette.panel, palette.panel_ink, 76),
             );
         }
         for (i, e) in entries
@@ -260,16 +292,20 @@ impl Panel {
             .enumerate()
         {
             let y = 185 + i as i32 * ROW;
-            chrome::fill(dc, &rect(left, y, right, y + 59), 0x002c2724);
+            chrome::fill(
+                dc,
+                &rect(left, y, right, y + 59),
+                crate::theme::mix(palette.panel, palette.panel_ink, 8),
+            );
             text(
                 &e.name,
                 left + 14,
                 y + 3,
-                right - 180,
+                if narrow { right - 10 } else { right - 184 },
                 y + 31,
                 16,
                 600,
-                0x00f4efeb,
+                palette.panel_ink,
             );
             let state = if e.status.ends_with(" queued") {
                 "Pending"
@@ -282,24 +318,28 @@ impl Panel {
             };
             text(
                 state,
-                right - 178,
-                y + 3,
+                right - 180,
+                if narrow { y + 24 } else { y + 13 },
                 right - 112,
-                y + 31,
+                if narrow { y + 56 } else { y + 45 },
                 13,
                 500,
-                chrome::CYAN,
+                match state {
+                    "Enabled" => 0x008cdda0,
+                    "Disabled" => 0x008080ff,
+                    _ => 0x007cc8ef,
+                },
             );
             let detail = format!("{}   ·   {}", e.version, e.status);
             text(
                 &detail,
                 left + 14,
                 y + 29,
-                right - 66,
+                if narrow { right - 182 } else { right - 180 },
                 y + 55,
                 12,
                 400,
-                0x00c4bab5,
+                crate::theme::mix(palette.panel, palette.panel_ink, 80),
             );
         }
         RestoreDC(dc, saved);

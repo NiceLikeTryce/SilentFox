@@ -8,7 +8,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = {version="1",features=["derive"]}
 windows-core = "0.62"
 webview2-com = "0.39.1"
-windows = {version="0.62", features=["Win32_Foundation","Win32_System_Com","Win32_System_WinRT","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+windows = {version="0.62", features=["Win32_Foundation","Win32_Graphics_Gdi","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_SystemServices","Win32_System_WinRT","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
 image = {version="0.25",default-features=false,features=["jpeg","png","webp"]}
 encoding_rs = "0.8"
 sha2 = "0.10"
@@ -20,7 +20,7 @@ url = "2.5"
 scraper = { version = "0.24", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 native-windows-gui = { version = "1.0", default-features = false, features = ["extern-canvas", "notice", "file-dialog","listbox","textbox"] }
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 ego-tree = "0.10"
 serde_json = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }

@@ -1,20 +1,20 @@
 use native_windows_gui as nwg;
 use std::{mem::zeroed, ptr};
 use windows_sys::Win32::{
-    Foundation::{POINT, RECT},
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*, GdiPlus::*},
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_MENU,
+            SetWindowTheme, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS,
+            ODS_SELECTED, ODT_MENU,
         },
+        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
 
-pub const BAR: u32 = 0x00121110;
-pub const FIELD: u32 = 0x00232220;
 pub const CYAN: u32 = 0x00fac03c;
-const ACTIVE: u32 = 0x00151210;
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -27,18 +27,52 @@ pub fn button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgE
     unsafe {
         let h = b.handle.hwnd().unwrap() as isize;
         SendMessageW(h, BM_SETSTYLE, BS_OWNERDRAW as usize, 1);
+        SetWindowSubclass(h, Some(hover_button), 1, 0);
     }
-    Ok(b)
+    Result::Ok(b)
+}
+unsafe extern "system" fn hover_button(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEMOVE => {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut event);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        0x02A3 => {
+            // WM_MOUSELEAVE
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        WM_ERASEBKGND => return 1,
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(hover_button), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, w, l)
 }
 pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
     unsafe {
         let h = window.handle.hwnd().unwrap() as isize;
         let on = 1i32;
         DwmSetWindowAttribute(h, 20, &on as *const _ as _, 4);
+        // Cove draws its own frame. Keep DWM's non-client theme off this window.
+        DwmSetWindowAttribute(h, 2, &on as *const _ as _, 4); // DWMNCRP_DISABLED
         SetWindowLongW(
             h,
             GWL_STYLE,
-            GetWindowLongW(h, GWL_STYLE) & !(WS_CAPTION as i32),
+            (GetWindowLongW(h, GWL_STYLE) & !(WS_CAPTION as i32)) | WS_CLIPCHILDREN as i32,
         );
         SetWindowPos(
             h,
@@ -49,11 +83,19 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
-        let addr = address.handle.hwnd().unwrap() as isize;
+    }
+    style_edit(address, 10);
+}
+pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
+    unsafe {
+        let addr = edit.handle.hwnd().unwrap() as isize;
+        let unthemed = [0u16];
+        let _ = SetWindowTheme(addr, unthemed.as_ptr(), unthemed.as_ptr());
         SetWindowLongW(
             addr,
             GWL_EXSTYLE,
-            GetWindowLongW(addr, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE as i32),
+            GetWindowLongW(addr, GWL_EXSTYLE)
+                & !((WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32),
         );
         SetWindowLongW(
             addr,
@@ -69,12 +111,13 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
-        SendMessageW(addr, 0x00d3, 3, 10 | (10 << 16)); // EM_SETMARGINS
+        SendMessageW(addr, 0x00d3, 3, (margin | (margin << 16)) as _); // EM_SETMARGINS
     }
 }
 pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
+    AddonCategory(&'a str, bool),
     Tile(&'a str),
     Action(&'a str),
     Tab(&'a str, bool),
@@ -83,6 +126,8 @@ pub enum Face<'a> {
     CloseTab,
     Bookmark(&'a str),
     FieldGlyph(&'a str),
+    Caption(&'a str, bool),
+    More,
 }
 pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
     let b = CreateSolidBrush(color);
@@ -91,28 +136,36 @@ pub unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
 }
 pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, on: bool) {
     let dc = item.hDC;
+    let palette = crate::theme::current();
     let saved = SaveDC(dc);
     let r = item.rcItem;
-    fill(dc, &r, 0x002c2724);
+    fill(
+        dc,
+        &r,
+        crate::theme::mix(palette.panel, palette.panel_ink, 8),
+    );
     let height = (r.bottom - r.top) * 5 / 8;
     let width = height * 2;
     let left = (r.right + r.left - width) / 2;
     let top = (r.top + r.bottom - height) / 2;
-    let track = CreateSolidBrush(if item.itemState & ODS_DISABLED != 0 {
+    let track = if item.itemState & ODS_DISABLED != 0 {
         0x0055514e
     } else if on {
-        CYAN
+        palette.accent
     } else {
         0x00706864
-    });
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SelectObject(dc, track);
-    RoundRect(dc, left, top, left + width, top + height, height, height);
-    let knob = CreateSolidBrush(if on { 0x00251a11 } else { 0x00f6f4f2 });
-    SelectObject(dc, knob);
+    };
     let x = if on { left + width - height } else { left };
-    let pad = (height / 7).max(2);
-    Ellipse(dc, x + pad, top + pad, x + height - pad, top + height - pad);
+    capsule(dc, left, top, width, height, track);
+    let pad = (height / 8).max(2);
+    capsule(
+        dc,
+        x + pad,
+        top + pad,
+        height - 2 * pad,
+        height - 2 * pad,
+        0x00f6f4f2,
+    );
     if item.itemState & ODS_FOCUS != 0 {
         let ring = RECT {
             left: left - 2,
@@ -123,36 +176,71 @@ pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, on: bool) {
         DrawFocusRect(dc, &ring);
     }
     RestoreDC(dc, saved);
-    DeleteObject(knob);
-    DeleteObject(track);
+}
+pub unsafe fn capsule(dc: HDC, x: i32, y: i32, width: i32, height: i32, color: u32) {
+    let mut graphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
+    let mut brush = ptr::null_mut();
+    if GdipCreateSolidFill(argb, &mut brush) == 0 {
+        if width <= height {
+            GdipFillEllipseI(graphics, brush, x, y, width, height);
+        } else {
+            let mut path = ptr::null_mut();
+            if GdipCreatePath(FillModeWinding, &mut path) == 0 {
+                GdipAddPathArcI(path, x, y, height, height, 90., 180.);
+                GdipAddPathArcI(path, x + width - height, y, height, height, 270., 180.);
+                GdipClosePathFigure(path);
+                GdipFillPath(graphics, brush, path);
+                GdipDeletePath(path);
+            }
+        }
+        GdipDeleteBrush(brush);
+    }
+    GdipDeleteGraphics(graphics);
 }
 pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let dc = item.hDC;
+    let palette = crate::theme::current();
     let saved = SaveDC(dc);
     let r = item.rcItem;
-    let strip = matches!(face, Face::Tab(..) | Face::Strip(_) | Face::CloseTab);
+    let strip = matches!(
+        face,
+        Face::Tab(..) | Face::Strip(_) | Face::CloseTab | Face::Caption(..)
+    );
     let closing = matches!(face, Face::CloseTab);
-    let base = if matches!(face, Face::Category(..)) {
-        0x00241f1c
+    let base = if matches!(face, Face::More) {
+        crate::theme::mix(palette.panel, palette.panel_ink, 8)
+    } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
+        crate::theme::mix(palette.panel, palette.panel_ink, 5)
     } else if matches!(face, Face::Action(_) | Face::Tile(_) | Face::Preference(_)) {
-        0x001a1715
+        palette.panel
     } else if strip {
-        0
+        if GetForegroundWindow() == GetAncestor(item.hwndItem, GA_ROOT) {
+            palette.frame
+        } else {
+            palette.inactive
+        }
     } else if matches!(face, Face::FieldGlyph(_)) {
-        FIELD
+        palette.field
     } else {
-        BAR
+        palette.toolbar
     };
     fill(dc, &r, base);
     let (text, label, selected) = match face {
         Face::Tab(s, a) => (s, true, a),
         Face::Action(s) => (s, true, true),
         Face::Preference(s) => (s, true, false),
-        Face::Category(s, active) => (s, true, active),
+        Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
         Face::Tile(s) => (s, true, false),
         Face::Glyph(s) | Face::Strip(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::CloseTab => ("×", false, true),
         Face::Bookmark(s) => (s, true, false),
+        Face::Caption(s, _) => (s, false, false),
+        Face::More => ("", false, false),
     };
     let mut point: POINT = zeroed();
     GetCursorPos(&mut point);
@@ -163,12 +251,79 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         && point.x < r.right
         && point.y >= r.top
         && point.y < r.bottom;
+    if matches!(face, Face::More) {
+        let x = (r.left + r.right) / 2 - 1;
+        let y = (r.top + r.bottom) / 2 - 1;
+        for offset in [-5, 0, 5] {
+            capsule(
+                dc,
+                x,
+                y + offset,
+                3,
+                3,
+                if hover {
+                    palette.accent
+                } else {
+                    palette.panel_ink
+                },
+            );
+        }
+        RestoreDC(dc, saved);
+        return;
+    }
+    if let Face::Caption(glyph, close) = face {
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let shade = match (close, pressed, hover) {
+            (true, true, _) => 0x001122a9,
+            (true, _, true) => 0x001623e8,
+            (_, true, _) => crate::theme::mix(base, palette.tab_ink, 30),
+            (_, _, true) => crate::theme::mix(base, palette.tab_ink, 17),
+            _ => base,
+        };
+        fill(dc, &r, shade);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(
+            dc,
+            if close && (pressed || hover) {
+                0x00ffffff
+            } else {
+                palette.tab_ink
+            },
+        );
+        let font = CreateFontW(
+            -15,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        SelectObject(dc, font);
+        DrawTextW(
+            dc,
+            wide(glyph).as_ptr(),
+            -1,
+            &mut r.clone(),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        RestoreDC(dc, saved);
+        DeleteObject(font);
+        return;
+    }
     let shade = if item.itemState & ODS_SELECTED != 0 {
         0x003b3028
     } else if selected {
-        ACTIVE
+        palette.selected
     } else if hover || item.itemState & ODS_FOCUS != 0 {
-        FIELD
+        crate::theme::mix(base, palette.ink, 17)
     } else {
         base
     };
@@ -190,7 +345,13 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     };
     RoundRect(dc, left, r.top + 1, right, r.bottom - 1, radius, radius);
     let font = CreateFontW(
-        if label { -13 } else { -19 },
+        if matches!(face, Face::AddonCategory(..)) {
+            -16
+        } else if label {
+            -13
+        } else {
+            -19
+        },
         0,
         0,
         0,
@@ -207,12 +368,32 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     );
     SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, if disabled { 0x005c4830 } else { CYAN });
+    let ink = if selected && strip {
+        palette.selected_ink
+    } else if strip {
+        palette.tab_ink
+    } else if matches!(face, Face::FieldGlyph(_)) {
+        palette.field_ink
+    } else if matches!(
+        face,
+        Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(_)
+    ) {
+        palette.panel_ink
+    } else {
+        palette.ink
+    };
+    let ink = if disabled {
+        crate::theme::mix(base, ink, 44)
+    } else {
+        ink
+    };
+    SetTextColor(dc, ink);
     let mut content = r;
     use crate::icons::Icon;
     let icon = match face {
         Face::Glyph("←") => Some(Icon::Back),
         Face::Glyph("→") => Some(Icon::Forward),
+        Face::FieldGlyph("→") => Some(Icon::Forward),
         Face::Glyph("↻") => Some(Icon::Reload),
         Face::Glyph("⌂") => Some(Icon::Home),
         Face::Glyph("⊞") => Some(Icon::Extensions),
@@ -222,7 +403,6 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Bookmark("▱  Bookmarks") => Some(Icon::Folder),
         _ => None,
     };
-    let ink = if disabled { 0x00ae9174 } else { CYAN };
     let drawn = icon.is_some_and(|shape| shape.paint(dc, r, ink));
     let mut text = text;
     if let Face::Preference(s) = face {
@@ -234,7 +414,11 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             value_rect.right -= 3;
             value_rect.top += 2;
             value_rect.bottom -= 2;
-            let surface = CreateSolidBrush(if hover { 0x00463d38 } else { 0x00352e2a });
+            let surface = CreateSolidBrush(crate::theme::mix(
+                palette.panel,
+                palette.panel_ink,
+                if hover { 20 } else { 12 },
+            ));
             let prev = SelectObject(dc, surface);
             SelectObject(dc, GetStockObject(NULL_PEN));
             RoundRect(
@@ -251,7 +435,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             content.right = value_rect.left - 3;
             value_rect.left += 9;
             value_rect.right -= 7;
-            SetTextColor(dc, 0x00ebe6e2);
+            SetTextColor(dc, palette.panel_ink);
             DrawTextW(
                 dc,
                 wide(value).as_ptr(),
@@ -390,18 +574,23 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
     );
     let saved = SaveDC(item.hDC);
     let selected = item.itemState & ODS_SELECTED != 0;
+    let palette = crate::theme::current();
     fill(
         item.hDC,
         &item.rcItem,
-        if selected { 0x00443a35 } else { 0x002a2522 },
+        crate::theme::mix(
+            palette.panel,
+            palette.panel_ink,
+            if selected { 17 } else { 8 },
+        ),
     );
     SetBkMode(item.hDC, TRANSPARENT as i32);
     SetTextColor(
         item.hDC,
         if item.itemState & ODS_DISABLED != 0 {
-            0x00948f8b
+            crate::theme::mix(palette.panel, palette.panel_ink, 50)
         } else {
-            0x00f4efeb
+            palette.panel_ink
         },
     );
     let mut r = item.rcItem;
@@ -433,7 +622,8 @@ unsafe fn popup(
     if m == 0 {
         return 0;
     }
-    let background = CreateSolidBrush(0x002a2522);
+    let palette = crate::theme::current();
+    let background = CreateSolidBrush(crate::theme::mix(palette.panel, palette.panel_ink, 8));
     let info = MENUINFO {
         cbSize: std::mem::size_of::<MENUINFO>() as _,
         fMask: MIM_BACKGROUND,

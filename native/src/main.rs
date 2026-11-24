@@ -5,6 +5,8 @@ mod dialogs;
 mod personalize;
 mod surface;
 mod tab_drag;
+mod theme;
+mod url_drop;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
 mod chrome;
@@ -89,6 +91,7 @@ enum RuntimeState {
 }
 struct Browser {
     closing: Cell<bool>,
+    dropped_url: RefCell<Option<(url_drop::Destination, Url)>>,
     runtime: Cell<RuntimeState>,
     prime_tx: mpsc::Sender<Result<(), String>>,
     prime_rx: mpsc::Receiver<Result<(), String>>,
@@ -162,7 +165,6 @@ impl Browser {
             .flags(nwg::WindowFlags::MAIN_WINDOW)
             .size((920, 650))
             .title("Cove Native")
-            .ex_flags(WS_EX_DLGMODALFRAME)
             .build(&mut window)?;
         let mut address_host = Default::default();
         nwg::ExternCanvas::builder()
@@ -227,11 +229,13 @@ impl Browser {
             nwg::modal_info_message(&window, "Settings", &e.to_string());
             Prefs::default()
         });
+        theme::apply(prefs.palette());
         let surface = surface::Surface::new(&window)?;
         let completion =
             autocomplete::Completion::new(address.handle.hwnd().unwrap() as isize).ok();
         let app = Self {
             closing: Cell::new(false),
+            dropped_url: Default::default(),
             runtime: Cell::new(RuntimeState::Cold),
             prime_tx,
             prime_rx,
@@ -389,7 +393,7 @@ impl Browser {
         self.reload.set_size(32, 32);
         self.home.set_visible(!narrow);
         let gutter = (w.saturating_sub(900) / 5).min(210) as i32;
-        self.home.set_position(left + 36 + gutter / 2, 43);
+        self.home.set_position(left + 36 + gutter / 2, 47);
         self.home.set_size(30, 30);
         let address_x = if narrow {
             left + 42
@@ -399,14 +403,14 @@ impl Browser {
         // The native EDIT may be re-themed by Windows. Its non-client edge lies
         // outside this clipping parent so it cannot draw a rectangle on the pill.
         let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
-        self.address_host.set_position(address_x, 52);
-        self.address_host.set_size(width, 21);
+        self.address_host.set_position(address_x, 51);
+        self.address_host.set_size(width, 22);
         self.address.set_position(-5, -5);
         self.address.set_size(width + 10, 31);
-        self.go.set_position(w as i32 - 132 - gutter, 49);
-        self.go.set_size(28, 26);
-        self.star.set_position(w as i32 - 104 - gutter, 49);
-        self.star.set_size(28, 26);
+        self.go.set_position(address_x + width as i32 + 9, 50);
+        self.go.set_size(24, 24);
+        self.star.set_position(address_x + width as i32 + 37, 50);
+        self.star.set_size(24, 24);
         self.extensions.set_position(w as i32 - 71, 43);
         self.extensions.set_size(30, 30);
         self.menu.set_position(w as i32 - 41, 44);
@@ -500,16 +504,17 @@ impl Browser {
                 self.window.handle.hwnd().unwrap() as isize,
                 ptr::null(),
                 0,
-                RDW_ERASE | RDW_INVALIDATE | RDW_NOCHILDREN,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN,
             );
             InvalidateRect(self.canvas.handle.hwnd().unwrap() as _, ptr::null(), 0);
         }
     }
-    unsafe fn paint_frame(&self, hwnd: isize, dc: isize, field: isize) {
+    unsafe fn paint_frame(&self, hwnd: isize, dc: isize) {
         use windows_sys::Win32::Graphics::Gdi::*;
         let mut rect = zeroed();
         GetClientRect(hwnd, &mut rect);
-        chrome::fill(dc, &rect, chrome::BAR);
+        let palette = theme::current();
+        chrome::fill(dc, &rect, palette.toolbar);
         let mut bounds: RECT = zeroed();
         GetWindowRect(self.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
         MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
@@ -519,7 +524,11 @@ impl Browser {
                 bottom: bounds.bottom + 5,
                 ..rect
             },
-            0,
+            if GetForegroundWindow() == hwnd {
+                palette.frame
+            } else {
+                palette.inactive
+            },
         );
         GetWindowRect(
             self.address_host.handle.hwnd().unwrap() as isize,
@@ -527,19 +536,14 @@ impl Browser {
         );
         MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
 
-        let saved = SaveDC(dc);
-        SelectObject(dc, field);
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(
+        chrome::capsule(
             dc,
             bounds.left - 8,
             bounds.top - 5,
-            bounds.right + 74,
-            bounds.bottom + 5,
-            30,
-            30,
+            bounds.right - bounds.left + 76,
+            bounds.bottom - bounds.top + 10,
+            palette.field,
         );
-        RestoreDC(dc, saved);
     }
     fn redraw(&self) {
         unsafe {
@@ -1271,7 +1275,7 @@ impl Browser {
     }
     fn update_completion(&self) {
         if let Some(c) = &self.completion {
-            c.enable(self.prefs.borrow().suggestions);
+            let prefs = self.prefs.borrow();
             let mut words = vec![];
             let mut seen = std::collections::HashSet::new();
             for url in self
@@ -1280,17 +1284,17 @@ impl Browser {
                 .iter()
                 .map(Url::as_str)
                 .chain(self.saved.borrow().iter().map(|b| b.url.as_str()))
-                .chain(self.prefs.borrow().shortcuts.iter().map(|s| s.url.as_str()))
+                .chain(prefs.shortcuts.iter().map(|s| s.url.as_str()))
                 .take(4096)
             {
                 let short = url.strip_prefix("https://").unwrap_or(url);
-                for word in [short, url] {
+                for word in [short.strip_prefix("www.").unwrap_or(short), short, url] {
                     if seen.insert(word.to_owned()) {
                         words.push(word.to_owned())
                     }
                 }
             }
-            c.source.replace(words);
+            c.update(words, prefs.suggestions, prefs.inline_completion);
         }
     }
     fn resolve(&self, text: &str) -> Result<Url, String> {
@@ -1314,6 +1318,7 @@ impl Browser {
         let r = std::env::current_exe().and_then(|p| Prefs::update(p.parent().unwrap(), change));
         match r {
             Ok(p) => {
+                theme::apply(p.palette());
                 self.prefs.replace(p);
                 self.update_completion();
                 for t in self.tabs.borrow().iter() {
@@ -1330,8 +1335,21 @@ impl Browser {
         }
     }
     fn choose_setting(&self, i: usize) {
-        let options = personalize::choices(i);
-        let current = personalize::index(&self.prefs.borrow(), i);
+        if i == personalize::IMPORT_THEME {
+            self.import_theme();
+            return;
+        }
+        let (options, current) = {
+            let prefs = self.prefs.borrow();
+            match i {
+                personalize::THEME => (personalize::theme_choices(&prefs), prefs.toolbar_theme),
+                personalize::HOME_PAGE => (
+                    vec!["Cove Home".into(), "Custom URL…".into()],
+                    usize::from(prefs.home_url.is_some()),
+                ),
+                _ => (personalize::choices(i), personalize::index(&prefs, i)),
+            }
+        };
         let items: Vec<_> = options
             .iter()
             .enumerate()
@@ -1355,7 +1373,48 @@ impl Browser {
             )
         };
         if choice > 0 {
-            self.edit_pref(|p| personalize::set(p, i, choice - 1));
+            match i {
+                personalize::THEME => self.edit_pref(|p| p.toolbar_theme = choice - 1),
+                personalize::HOME_PAGE if choice == 1 => self.edit_pref(|p| p.home_url = None),
+                personalize::HOME_PAGE => {
+                    let current = self.prefs.borrow().home_url.clone().unwrap_or_default();
+                    match dialogs::homepage(&self.window, &current) {
+                        Ok(Some(url)) => {
+                            self.edit_pref(|prefs| prefs.home_url = Some(url.to_string()))
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            nwg::modal_info_message(&self.window, "Homepage", &error.to_string());
+                        }
+                    }
+                }
+                _ => self.edit_pref(|p| personalize::set(p, i, choice - 1)),
+            }
+        }
+    }
+    fn import_theme(&self) {
+        let mut file = nwg::FileDialog::default();
+        let result = nwg::FileDialog::builder()
+            .title("Import Firefox theme")
+            .action(nwg::FileDialogAction::Open)
+            .filters("Firefox theme (*.xpi;*.zip)")
+            .build(&mut file);
+        if let Err(error) = result {
+            nwg::modal_info_message(&self.window, "Import Firefox theme", &error.to_string());
+        } else if file.run(Some(&self.window)) {
+            match file
+                .get_selected_item()
+                .map_err(|error| error.to_string())
+                .and_then(|path| theme::import(Path::new(&path)))
+            {
+                Ok(imported) => self.edit_pref(|prefs| {
+                    prefs.imported_theme = Some(imported);
+                    prefs.toolbar_theme = 3;
+                }),
+                Err(error) => {
+                    nwg::modal_info_message(&self.window, "Import Firefox theme", &error);
+                }
+            }
         }
     }
     fn open_settings(&self) {
@@ -1572,11 +1631,13 @@ impl Browser {
         if index == self.active.get() {
             self.close_active_tab()
         } else {
-            self.tabs.borrow_mut().remove(index);
-            if index < self.active.get() {
-                self.active.set(self.active.get() - 1);
-            }
-            self.resize();
+            self.update_tab_strip(|| {
+                self.tabs.borrow_mut().remove(index);
+                if index < self.active.get() {
+                    self.active.set(self.active.get() - 1);
+                }
+                self.resize();
+            });
         }
     }
     fn show_bookmarks(&self, entries: Vec<bookmarks::Bookmark>) -> Result<(), nwg::NwgError> {
@@ -1592,6 +1653,38 @@ impl Browser {
         self.saved.replace(entries);
         self.update_completion();
         Ok(())
+    }
+    fn drop_url(&self, target: url_drop::Destination, url: Url) {
+        match target {
+            url_drop::Destination::Home => {
+                let answer = unsafe {
+                    MessageBoxW(
+                        self.window.handle.hwnd().unwrap() as _,
+                        chrome::wide(&format!("Make this your home page?\n\n{url}")).as_ptr(),
+                        chrome::wide("Set Home Page").as_ptr(),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                if answer == IDYES {
+                    self.edit_pref(|prefs| prefs.home_url = Some(url.to_string()));
+                }
+            }
+            url_drop::Destination::Bookmarks(before) => {
+                let items = std::env::current_exe()
+                    .and_then(|exe| bookmarks::insert(exe.parent().unwrap(), &url, before.as_ref()))
+                    .map_err(|error| error.to_string())
+                    .and_then(|items| {
+                        self.show_bookmarks(items)
+                            .map_err(|error| error.to_string())
+                    });
+                match items {
+                    Ok(()) => self.resize(),
+                    Err(error) => {
+                        nwg::modal_info_message(&self.window, "Add bookmark", &error);
+                    }
+                }
+            }
+        }
     }
     fn toggle_bookmark(&self) {
         let Some(url) = self.history.borrow().get(self.position.get()).cloned() else {
@@ -1662,15 +1755,18 @@ impl Browser {
         if self.busy.get() || index == self.active.get() {
             return;
         }
+        if index >= self.tabs.borrow().len() {
+            return;
+        }
+        self.update_tab_strip(|| self.select_tab(index));
+    }
+    fn select_tab(&self, index: usize) {
         self.stop_video();
         if let Some(web) = self.current_web() {
             web.visible(false);
         }
         let next = {
             let mut tabs = self.tabs.borrow_mut();
-            if index >= tabs.len() {
-                return;
-            }
             let mut view = self.view.borrow_mut();
             tabs[self.active.get()].state = TabState {
                 address: self.address.text(),
@@ -1685,6 +1781,30 @@ impl Browser {
         };
         self.restore_tab_state(next);
         self.address.set_focus();
+    }
+    fn update_tab_strip(&self, update: impl FnOnce()) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let hwnd = self.window.handle.hwnd().unwrap() as isize;
+        // WM_SETREDRAW clears WS_VISIBLE until painting resumes, including when
+        // a tab change occurs inside an add or close operation.
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+        if visible {
+            unsafe {
+                SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+            }
+        }
+        update();
+        if visible {
+            unsafe {
+                SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+                RedrawWindow(
+                    hwnd,
+                    ptr::null(),
+                    0,
+                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+        }
     }
     fn restore_tab_state(&self, next: TabState) {
         if let Some(form) = &next.page.form {
@@ -1706,7 +1826,7 @@ impl Browser {
         self.nav_buttons();
         self.redraw();
         unsafe {
-            InvalidateRect(self.window.handle.hwnd().unwrap() as isize, ptr::null(), 1);
+            InvalidateRect(self.window.handle.hwnd().unwrap() as isize, ptr::null(), 0);
         }
     }
     fn add_tab(&self) {
@@ -1716,10 +1836,10 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        match self.append_tab(screen) {
-            Ok(index) => self.switch_tab(index),
+        self.update_tab_strip(|| match self.append_tab(screen) {
+            Ok(index) => self.select_tab(index),
             Err(err) => self.message(&err.to_string()),
-        }
+        });
     }
     fn append_tab(&self, screen: Screen) -> Result<usize, nwg::NwgError> {
         let button = chrome::button(&self.window, "Start page")?;
@@ -1753,12 +1873,14 @@ impl Browser {
             }
             return;
         }
-        self.switch_tab(if index == 0 { 1 } else { index - 1 });
-        self.tabs.borrow_mut().remove(index);
-        if index < self.active.get() {
-            self.active.set(self.active.get() - 1);
-        }
-        self.resize();
+        self.update_tab_strip(|| {
+            self.select_tab(if index == 0 { 1 } else { index - 1 });
+            self.tabs.borrow_mut().remove(index);
+            if index < self.active.get() {
+                self.active.set(self.active.get() - 1);
+            }
+            self.resize();
+        });
     }
     fn open_menu(&self) {
         let ready = !self.busy.get();
@@ -2080,36 +2202,37 @@ struct BrowserWindow {
     paint: nwg::RawEventHandler,
     toolbar: nwg::RawEventHandler,
     edit_frame: nwg::RawEventHandler,
-    field: isize,
+    drop_registration: Option<url_drop::Registration>,
 }
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
+        self.drop_registration.take();
         nwg::unbind_event_handler(&self.events);
         for handler in [&self.paint, &self.toolbar, &self.edit_frame] {
             let _ = nwg::unbind_raw_event_handler(handler);
-        }
-        unsafe {
-            windows_sys::Win32::Graphics::Gdi::DeleteObject(self.field);
         }
     }
 }
 fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
     let app = Rc::new(Browser::new(source)?);
+    let drop_registration = url_drop::register(&app);
     let a = app.clone();
-    let field = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(chrome::FIELD) };
     let edit_frame =
         nwg::bind_raw_event_handler(&app.address_host.handle, 0x10003, move |_, msg, w, _| {
-            use windows_sys::Win32::Graphics::Gdi::*;
-            if msg == WM_CTLCOLOREDIT {
+            if msg == WM_ERASEBKGND {
+                let mut r: RECT = unsafe { zeroed() };
                 unsafe {
-                    SetTextColor(w as isize, chrome::CYAN);
-                    SetBkColor(w as isize, chrome::FIELD);
+                    GetClientRect(a.address_host.handle.hwnd().unwrap() as _, &mut r);
+                    chrome::fill(w as isize, &r, theme::current().field);
                 }
-                Some(field)
+                Some(1)
+            } else if msg == WM_CTLCOLOREDIT {
+                Some(unsafe { paint_edit(w as isize) })
             } else {
                 None
             }
         })?;
+    let a = app.clone();
     let repaint_pending = Cell::new(false);
     let minimized = Cell::new(false);
     let toolbar =
@@ -2117,79 +2240,79 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
             unsafe {
                 match msg {
+                    url_drop::DROPPED_URL => {
+                        let pending = a.dropped_url.borrow_mut().take();
+                        if let Some((target, url)) = pending {
+                            a.drop_url(target, url);
+                        }
+                        Some(0)
+                    }
                     WM_ERASEBKGND => Some(1),
                     WM_PAINT => {
                         let mut paint = zeroed();
                         let dc = BeginPaint(raw as _, &mut paint);
                         if dc != 0 {
-                            a.paint_frame(raw as _, dc, field);
+                            a.paint_frame(raw as _, dc);
                             EndPaint(raw as _, &paint);
                         }
                         Some(0)
                     }
                     WM_PRINTCLIENT => {
-                        a.paint_frame(raw as _, w as _, field);
+                        a.paint_frame(raw as _, w as _);
                         Some(0)
                     }
                     WM_NCCALCSIZE if a.fullscreen.get().is_some() => Some(0),
                     WM_NCHITTEST if a.fullscreen.get().is_some() => Some(HTCLIENT as isize),
                     WM_NCHITTEST => {
-                        let mut pt_top = windows_sys::Win32::Foundation::POINT {
+                        let point = windows_sys::Win32::Foundation::POINT {
                             x: l as i16 as i32,
                             y: (l >> 16) as i16 as i32,
                         };
-                        ScreenToClient(raw as _, &mut pt_top);
-                        if pt_top.y >= 0
-                            && pt_top.y < 6
-                            && ChildWindowFromPointEx(raw as _, pt_top, CWP_SKIPINVISIBLE)
+                        let mut client = point;
+                        ScreenToClient(raw as _, &mut client);
+                        let mut tab = zeroed();
+                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut tab);
+                        if point.y < tab.bottom + 4
+                            && ChildWindowFromPointEx(raw as _, client, CWP_SKIPINVISIBLE)
                                 != raw as isize
                         {
                             return Some(HTCLIENT as isize);
                         }
-                        let normal = DefWindowProcW(raw as isize, msg, w, l);
-                        if normal != HTCLIENT as isize {
-                            return Some(normal);
-                        }
-                        let mut pt = windows_sys::Win32::Foundation::POINT {
-                            x: l as i16 as i32,
-                            y: (l >> 16) as i16 as i32,
-                        };
-                        let mut tab = zeroed();
-                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut tab);
-                        if pt.y < tab.bottom + 4 {
-                            ScreenToClient(raw as isize, &mut pt);
-                            if ChildWindowFromPointEx(raw as isize, pt, CWP_SKIPINVISIBLE)
-                                == raw as isize
-                            {
-                                return Some(HTCAPTION as isize);
+                        let mut outer: RECT = zeroed();
+                        GetWindowRect(raw as _, &mut outer);
+                        if IsZoomed(raw as _) == 0 {
+                            let grip = GetSystemMetrics(SM_CXSIZEFRAME).max(5);
+                            let left = point.x < outer.left + grip;
+                            let right = point.x >= outer.right - grip;
+                            let top = point.y < outer.top + grip;
+                            let bottom = point.y >= outer.bottom - grip;
+                            let resize = match (left, right, top, bottom) {
+                                (true, _, true, _) => HTTOPLEFT,
+                                (_, true, true, _) => HTTOPRIGHT,
+                                (true, _, _, true) => HTBOTTOMLEFT,
+                                (_, true, _, true) => HTBOTTOMRIGHT,
+                                (true, _, _, _) => HTLEFT,
+                                (_, true, _, _) => HTRIGHT,
+                                (_, _, true, _) => HTTOP,
+                                (_, _, _, true) => HTBOTTOM,
+                                _ => HTCLIENT,
+                            };
+                            if resize != HTCLIENT {
+                                return Some(resize as isize);
                             }
                         }
-                        Some(normal)
+                        if point.y < tab.bottom + 4 {
+                            return Some(HTCAPTION as isize);
+                        }
+                        Some(HTCLIENT as isize)
                     }
                     WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
                         a.maximize_restore();
                         Some(0)
                     }
-                    WM_NCCALCSIZE if l != 0 => {
-                        // WM_GETMINMAXINFO already sizes the maximized frame to the work area.
-                        // On taskbar restore the HWND can still report its previous monitor.
-                        // Use the proposed frame itself, including its screen coordinates.
-                        if IsIconic(raw as _) != 0 {
-                            return None;
-                        }
-                        if IsZoomed(raw as _) != 0 {
-                            return Some(0);
-                        }
-                        let rect = if w != 0 {
-                            &raw mut (*(l as *mut NCCALCSIZE_PARAMS)).rgrc[0]
-                        } else {
-                            l as *mut RECT
-                        };
-                        let top = (*rect).top;
-                        DefWindowProcW(raw as _, msg, w, l);
-                        (*rect).top = top;
-                        Some(0)
-                    }
+                    WM_NCACTIVATE => Some(DefWindowProcW(raw as _, msg, w, -1)),
+                    WM_NCPAINT => Some(0),
+                    WM_NCCALCSIZE if IsIconic(raw as _) == 0 => Some(0),
                     WM_GETMINMAXINFO => {
                         let info = &mut *(l as *mut MINMAXINFO);
                         DefWindowProcW(raw as isize, msg, w, l);
@@ -2212,14 +2335,18 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         info.ptMinTrackSize.y = 230;
                         Some(0)
                     }
-                    WM_CTLCOLOREDIT => {
-                        SetTextColor(w as isize, chrome::CYAN);
-                        SetBkColor(w as isize, chrome::FIELD);
-                        Some(field)
-                    }
+                    WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
                         let returned = match msg {
-                            WM_ACTIVATE => (w as u16) != WA_INACTIVE as u16 && (w >> 16) == 0,
+                            WM_ACTIVATE => {
+                                RedrawWindow(
+                                    raw as _,
+                                    ptr::null(),
+                                    0,
+                                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+                                );
+                                (w as u16) != WA_INACTIVE as u16 && (w >> 16) == 0
+                            }
                             WM_SIZE if w == SIZE_MINIMIZED as usize => {
                                 minimized.set(true);
                                 if let Ok(tabs) = a.tabs.try_borrow() {
@@ -2272,7 +2399,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             .iter()
                             .any(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
                         {
-                            chrome::draw(item, chrome::Face::Glyph("⋯"));
+                            chrome::draw(item, chrome::Face::More);
                             return Some(1);
                         }
                         for b in a.surface.tiles.iter().chain([&a.surface.add]) {
@@ -2312,11 +2439,15 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             (&a.panel.submit, chrome::Face::Action("Search")),
                             (
                                 &a.panel.installed,
-                                chrome::Face::Category("My extensions", true),
+                                chrome::Face::AddonCategory("My extensions", true),
                             ),
                             (
                                 &a.panel.browse,
-                                chrome::Face::Category("Browse extensions", false),
+                                chrome::Face::AddonCategory("Browse extensions", false),
+                            ),
+                            (
+                                &a.panel.themes,
+                                chrome::Face::AddonCategory("Themes", false),
                             ),
                             (&a.panel.previous, chrome::Face::Glyph("←")),
                             (&a.panel.next, chrome::Face::Glyph("→")),
@@ -2362,19 +2493,20 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         for (b, face) in [
                             (&a.new_tab, chrome::Face::Strip("+")),
                             (&a.close_tab, chrome::Face::CloseTab),
-                            (&a.minimize, chrome::Face::Strip("−")),
+                            (&a.minimize, chrome::Face::Caption("−", false)),
                             (
                                 &a.maximize,
-                                chrome::Face::Strip(
+                                chrome::Face::Caption(
                                     if a.fullscreen.get().is_some() || IsZoomed(raw as isize) != 0 {
                                         "❐"
                                     } else {
                                         "□"
                                     },
+                                    false,
                                 ),
                             ),
-                            (&a.quit, chrome::Face::Strip("×")),
-                            (&a.go, chrome::Face::FieldGlyph("›")),
+                            (&a.quit, chrome::Face::Caption("×", true)),
+                            (&a.go, chrome::Face::FieldGlyph("→")),
                             (&a.bookmarks_menu, chrome::Face::Bookmark("▱  Bookmarks")),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
@@ -2544,6 +2676,15 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                 }
                 OnButtonClick if handle == a.panel.installed => a.open_extensions(),
+                OnButtonClick if handle == a.panel.themes => {
+                    a.open_settings();
+                    a.surface
+                        .category
+                        .set(personalize::GROUP[personalize::THEME]);
+                    a.surface.filter.set_text("");
+                    a.surface.settings_offset.set(0);
+                    a.resize();
+                }
                 OnButtonClick if handle == a.panel.browse => {
                     a.open_catalog(cove_native::catalog::home())
                 }
@@ -2553,7 +2694,15 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     a.redraw();
                 }
                 OnButtonClick if handle == a.home => {
-                    if !a.address.text().is_empty() {
+                    let home = a
+                        .prefs
+                        .borrow()
+                        .home_url
+                        .as_deref()
+                        .and_then(url_drop::parse);
+                    if let Some(url) = home {
+                        a.navigate(url, None, false);
+                    } else if !a.address.text().is_empty() {
                         a.add_tab()
                     } else {
                         a.address.set_focus()
@@ -2667,11 +2816,20 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         paint,
         toolbar,
         edit_frame,
-        field,
+        drop_registration,
     })
+}
+unsafe fn paint_edit(dc: isize) -> isize {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let palette = theme::current();
+    SetTextColor(dc, palette.field_ink);
+    SetBkColor(dc, palette.field);
+    SetDCBrushColor(dc, palette.field);
+    GetStockObject(DC_BRUSH)
 }
 fn run() -> Result<(), nwg::NwgError> {
     nwg::init()?;
+    let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
     nwg::Font::set_global_family("Segoe UI")?;
     let first = create_window(None)?;
@@ -2688,6 +2846,7 @@ fn run() -> Result<(), nwg::NwgError> {
         let mut middle_down = 0;
         let mut tile_down = None;
         let mut drag = tab_drag::Gesture::default();
+        let mut address_drag = url_drop::AddressDrag::default();
         let mut msg: MSG = zeroed();
         loop {
             windows.retain(|window| !window.app.closing.get());
@@ -2705,7 +2864,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 DispatchMessageW(&msg);
                 continue;
             };
-            if drag.handle(&app, &msg, &mut windows) {
+            if address_drag.handle(&app, &msg) || drag.handle(&app, &msg, &mut windows) {
                 continue;
             }
             if root == app.window.handle.hwnd().unwrap() as isize
@@ -2815,10 +2974,9 @@ fn run() -> Result<(), nwg::NwgError> {
                             .position(|b| b.handle.hwnd() == Some(msg.hwnd as _) && b.visible())
                             .and_then(|index| app.shortcut_url(index));
                         if let Some(url) = shortcut {
-                            match app.append_tab(Screen::Web) {
+                            app.update_tab_strip(|| match app.append_tab(Screen::Web) {
                                 Ok(index) => {
                                     app.tabs.borrow_mut()[index].state.address = url.to_string();
-                                    app.switch_tab(index);
                                     app.queue_web_at(index, Destination::Address(url));
                                 }
                                 Err(error) => {
@@ -2828,7 +2986,7 @@ fn run() -> Result<(), nwg::NwgError> {
                                         &error.to_string(),
                                     );
                                 }
-                            }
+                            });
                             continue;
                         }
                     }
@@ -2849,6 +3007,10 @@ fn run() -> Result<(), nwg::NwgError> {
                     continue;
                 }
                 if key == 13 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
+                    if let Some(selected) = app.completion.as_ref().and_then(|list| list.selected())
+                    {
+                        app.address.set_text(&selected);
+                    }
                     app.enter(false);
                     continue;
                 }

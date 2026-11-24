@@ -113,6 +113,22 @@ pub fn toggle(folder: &Path, url: &Url) -> io::Result<Vec<Bookmark>> {
         }
     })
 }
+pub fn insert(folder: &Path, url: &Url, before: Option<&Url>) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        if before == Some(url) {
+            return;
+        }
+        let bookmark = items
+            .iter()
+            .position(|item| item.url == url.as_str())
+            .map(|index| items.remove(index))
+            .unwrap_or_else(|| Bookmark::from_url(url));
+        let index = before
+            .and_then(|anchor| items.iter().position(|item| item.url == anchor.as_str()))
+            .unwrap_or(items.len());
+        items.insert(index, bookmark);
+    })
+}
 fn entry(href: &str, title: &str, folders: &[String]) -> Option<Bookmark> {
     let u = Url::parse(href).ok()?;
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
