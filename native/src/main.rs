@@ -14,6 +14,7 @@ use surface::Screen;
 mod chrome;
 mod cookies;
 mod engine;
+mod home_page;
 mod icons;
 mod manager;
 mod packages;
@@ -110,6 +111,7 @@ struct Browser {
     prime_tx: mpsc::Sender<Result<(), String>>,
     prime_rx: mpsc::Receiver<Result<(), String>>,
     surface: surface::Surface,
+    home_data: home_page::PageData,
     prefs: RefCell<Prefs>,
     saved: RefCell<Vec<bookmarks::Bookmark>>,
     recent: RefCell<Vec<Url>>,
@@ -192,7 +194,6 @@ impl Browser {
             .position((72, 10))
             .size((580, 30))
             .placeholder_text(Some("HTTPS address or search keyword"))
-            .background_color(Some([32, 34, 35]))
             .build(&mut address)?;
         let button = |label: &str| chrome::button(&window, label);
         let mut canvas = Default::default();
@@ -241,7 +242,7 @@ impl Browser {
             .unwrap()
             .to_owned();
         let prefs = Prefs::load(&dir).unwrap_or_else(|e| {
-            nwg::modal_info_message(&window, "Settings", &e.to_string());
+            dialogs::info(&window, "Settings", &e.to_string());
             Prefs::default()
         });
         theme::apply(&prefs);
@@ -255,6 +256,7 @@ impl Browser {
             prime_tx,
             prime_rx,
             surface,
+            home_data: Default::default(),
             completion,
             prefs: RefCell::new(prefs),
             saved: Default::default(),
@@ -319,7 +321,7 @@ impl Browser {
             match bookmarks::read(&dir) {
                 Ok(urls) => app.show_bookmarks(urls)?,
                 Err(e) => {
-                    nwg::modal_info_message(&app.window, "Bookmarks", &e.to_string());
+                    dialogs::info(&app.window, "Bookmarks", &e.to_string());
                 }
             }
         }
@@ -476,18 +478,24 @@ impl Browser {
         } else {
             80
         };
+        let tiles = if tabs[self.active.get()].screen == Screen::Home {
+            self.tiles()
+        } else {
+            Vec::new()
+        };
         self.surface.layout(
             tabs[self.active.get()].screen,
             w as i32,
             h as i32,
             top,
             &self.prefs.borrow(),
-            &if tabs[self.active.get()].screen == Screen::Home {
-                self.tiles()
-            } else {
-                Vec::new()
-            },
+            &tiles,
         );
+        if tabs[self.active.get()].screen == Screen::Home {
+            self.home_data
+                .load_icons(&tiles, &self.addons.borrow(), self.notice.sender());
+            self.update_weather();
+        }
         // Visible controls share the canvas rectangle and must receive pointer input first.
         unsafe {
             SetWindowPos(
@@ -1012,20 +1020,13 @@ impl Browser {
                 return;
             }
         };
-        let appearance = self.prefs.borrow().appearance;
         let (build, permissions) = match &preview.selection {
             AddonSelection::Theme(_) => ("Firefox theme", &[][..]),
             AddonSelection::Extension(selection) => {
                 (selection.build, selection.permissions.as_slice())
             }
         };
-        match dialogs::install(
-            &self.window,
-            &preview.offer.name,
-            build,
-            permissions,
-            appearance,
-        ) {
+        match dialogs::install(&self.window, &preview.offer.name, build, permissions) {
             Ok(false) => {}
             Err(e) => self.extension_status(&e.to_string()),
             Ok(true) => {
@@ -1054,6 +1055,50 @@ impl Browser {
         }
     }
     fn arrived(&self) {
+        while let Some(event) = self.home_data.next() {
+            match event {
+                home_page::Event::Icons(icons) => {
+                    self.home_data.store_icons(icons);
+                    for tile in &self.surface.tiles {
+                        unsafe {
+                            InvalidateRect(tile.handle.hwnd().unwrap() as _, ptr::null(), 0);
+                        }
+                    }
+                }
+                home_page::Event::Places(Ok(locations)) if !locations.is_empty() => {
+                    let choices = locations
+                        .iter()
+                        .enumerate()
+                        .map(|(index, place)| (place.name.clone(), index.to_string()))
+                        .collect();
+                    if let Ok(Some(index)) =
+                        dialogs::choose(&self.window, "Weather location", choices, "Select")
+                    {
+                        if let Some(place) = index
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| locations.get(index))
+                        {
+                            self.edit_pref(|prefs| prefs.weather_location = Some(place.clone()));
+                        }
+                    }
+                    self.update_weather();
+                }
+                home_page::Event::Places(result) => {
+                    let message = result
+                        .err()
+                        .unwrap_or_else(|| "No matching locations were found.".into());
+                    dialogs::info(&self.window, "Weather location", &message);
+                    self.update_weather();
+                }
+                home_page::Event::Forecast(location, result) => {
+                    if self.prefs.borrow().weather_location.as_ref() == Some(&location) {
+                        self.home_data.weather.replace(Some((location, result)));
+                        self.update_weather();
+                    }
+                }
+            }
+        }
         if let Ok(result) = self.listing_rx.try_recv() {
             self.finding_listing.set(false);
             if self.is_manager() {
@@ -1220,7 +1265,7 @@ impl Browser {
         match address {
             Ok(url) => self.navigate(url, None, assets),
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Address", &e);
+                dialogs::info(&self.window, "Address", &e);
             }
         }
     }
@@ -1305,6 +1350,150 @@ impl Browser {
     fn shortcut_url(&self, index: usize) -> Option<Url> {
         Url::parse(&self.tiles().get(index)?.url).ok()
     }
+    fn update_weather(&self) {
+        let prefs = self.prefs.borrow();
+        let text = if let Some(place) = prefs.weather_location.as_ref() {
+            if prefs.show_weather && self.surface.screen.get() == Screen::Home {
+                self.home_data.forecast(place, self.notice.sender());
+            }
+            match self
+                .home_data
+                .weather
+                .borrow()
+                .as_ref()
+                .filter(|(old, _)| old == place)
+            {
+                Some((_, Ok(reading))) => reading.label(place, prefs.weather_fahrenheit),
+                Some((_, Err(_))) => "Weather unavailable  ·  Change location".into(),
+                None => "Loading weather…".into(),
+            }
+        } else {
+            "Set weather location".into()
+        };
+        if self.surface.weather.text() != text {
+            self.surface.weather.set_text(&text);
+        }
+    }
+    fn choose_weather_place(&self) {
+        if let Ok(Some(query)) = dialogs::text_entry(
+            &self.window,
+            "Weather location",
+            "City or postal code",
+            "",
+            "Search",
+            |text| {
+                if text.chars().count() < 2 {
+                    Err("Enter a city or postal code.")
+                } else {
+                    Ok(text.chars().take(96).collect::<String>())
+                }
+            },
+        ) {
+            self.surface.weather.set_text("Finding locations…");
+            self.home_data.lookup(query, self.notice.sender());
+        }
+    }
+    fn open_weather(&self) {
+        let prefs = self.prefs.borrow();
+        if prefs.weather_location.is_none() {
+            drop(prefs);
+            self.choose_weather_place();
+            return;
+        }
+        let units = if prefs.weather_fahrenheit {
+            "Switch to Celsius"
+        } else {
+            "Switch to Fahrenheit"
+        };
+        drop(prefs);
+        let choice = unsafe {
+            chrome::menu(
+                self.surface.weather.handle.hwnd().unwrap() as _,
+                self.window.handle.hwnd().unwrap() as _,
+                &[
+                    (1, "Change location…".into(), true),
+                    (2, units.into(), true),
+                    (3, "Hide weather".into(), true),
+                ],
+            )
+        };
+        match choice {
+            1 => self.choose_weather_place(),
+            2 => self.edit_pref(|prefs| prefs.weather_fahrenheit = !prefs.weather_fahrenheit),
+            3 => self.edit_pref(|prefs| prefs.show_weather = false),
+            _ => {}
+        }
+    }
+    fn customize_home(&self) {
+        use home_page::Background;
+        let weather = if self.prefs.borrow().show_weather {
+            "Hide weather"
+        } else {
+            "Show weather"
+        };
+        let choice = unsafe {
+            chrome::menu(
+                self.surface.customize.handle.hwnd().unwrap() as _,
+                self.window.handle.hwnd().unwrap() as _,
+                &[
+                    (1, "Use theme background".into(), true),
+                    (2, "Choose background image…".into(), true),
+                    (3, "Choose background color…".into(), true),
+                    (0, String::new(), false),
+                    (4, weather.into(), true),
+                ],
+            )
+        };
+        match choice {
+            1 => self.edit_pref(|prefs| prefs.home_background = Background::Theme),
+            2 => {
+                let mut picker = nwg::FileDialog::default();
+                let built = nwg::FileDialog::builder()
+                    .title("Choose New Tab Background")
+                    .action(nwg::FileDialogAction::Open)
+                    .filters("Images (*.png;*.jpg;*.jpeg;*.webp;*.gif)")
+                    .build(&mut picker);
+                if let Err(error) = built {
+                    dialogs::info(&self.window, "New Tab background", &error.to_string());
+                } else if picker.run(Some(&self.window)) {
+                    if let Ok(path) = picker.get_selected_item() {
+                        match home_page::save_wallpaper(Path::new(&path)) {
+                            Some(image) => self.edit_pref(|prefs| {
+                                prefs.home_background = Background::Image(image)
+                            }),
+                            None => dialogs::info(
+                                &self.window,
+                                "New Tab background",
+                                "The image could not be loaded or is too large.",
+                            ),
+                        }
+                    }
+                }
+            }
+            3 => {
+                if let Ok(Some(color)) = dialogs::text_entry(
+                    &self.window,
+                    "New Tab background color",
+                    "#123456",
+                    "",
+                    "Apply",
+                    |value| {
+                        let value = value.trim_start_matches('#');
+                        if value.len() != 6 {
+                            return Err("Enter six hexadecimal digits, such as #123456.");
+                        }
+                        let rgb = u32::from_str_radix(value, 16)
+                            .map_err(|_| "Enter a valid hexadecimal color.")?;
+                        Ok(rgb.swap_bytes() >> 8)
+                    },
+                ) {
+                    self.edit_pref(|prefs| prefs.home_background = Background::Color(color));
+                }
+            }
+            4 => self.edit_pref(|prefs| prefs.show_weather = !prefs.show_weather),
+            _ => {}
+        }
+    }
     fn remember(&self, u: &Url) {
         if u.scheme() != "https" {
             return;
@@ -1380,21 +1569,13 @@ impl Browser {
                 self.redraw();
             }
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Settings", &e.to_string());
+                dialogs::info(&self.window, "Settings", &e.to_string());
             }
         }
     }
     fn choose_setting(&self, i: usize) {
         if i == personalize::REMOVE_THEME {
-            let yes = unsafe {
-                MessageBoxW(
-                    self.window.handle.hwnd().unwrap() as _,
-                    chrome::wide("Remove this theme from Cove?").as_ptr(),
-                    chrome::wide("Remove theme").as_ptr(),
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                )
-            } == IDYES;
-            if yes {
+            if dialogs::confirm(&self.window, "Remove theme", "Remove this theme from Cove?") {
                 self.edit_pref(Prefs::remove_active_theme);
             }
             return;
@@ -1406,11 +1587,7 @@ impl Browser {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    nwg::modal_info_message(
-                        &self.window,
-                        "Search Firefox Themes",
-                        &error.to_string(),
-                    );
+                    dialogs::info(&self.window, "Search Firefox Themes", &error.to_string());
                 }
             }
             return;
@@ -1464,7 +1641,7 @@ impl Browser {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            nwg::modal_info_message(&self.window, "Homepage", &error.to_string());
+                            dialogs::info(&self.window, "Homepage", &error.to_string());
                         }
                     }
                 }
@@ -1480,7 +1657,7 @@ impl Browser {
             .filters("Firefox theme (*.xpi;*.zip)")
             .build(&mut file);
         if let Err(error) = result {
-            nwg::modal_info_message(&self.window, "Import Firefox theme", &error.to_string());
+            dialogs::info(&self.window, "Import Firefox theme", &error.to_string());
         } else if file.run(Some(&self.window)) {
             if let Ok(path) = file.get_selected_item() {
                 self.apply_theme_file(Path::new(&path));
@@ -1491,7 +1668,7 @@ impl Browser {
         match theme::install(path) {
             Ok(imported) => self.edit_pref(|prefs| prefs.add_theme(imported)),
             Err(error) => {
-                nwg::modal_info_message(&self.window, "Import Firefox theme", &error);
+                dialogs::info(&self.window, "Import Firefox theme", &error);
             }
         }
     }
@@ -1581,7 +1758,7 @@ impl Browser {
             }),
             Ok(None) => {}
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Shortcut", &e.to_string());
+                dialogs::info(&self.window, "Shortcut", &e.to_string());
             }
         }
     }
@@ -1603,7 +1780,7 @@ impl Browser {
                 Ok(Some(_)) => {}
                 Ok(None) => return,
                 Err(err) => {
-                    nwg::modal_info_message(&self.window, "Import bookmarks", &err.to_string());
+                    dialogs::info(&self.window, "Import bookmarks", &err.to_string());
                     return;
                 }
             }
@@ -1621,7 +1798,7 @@ impl Browser {
             builder = builder.default_folder(dir.to_string_lossy());
         }
         if let Err(e) = builder.build(&mut file) {
-            nwg::modal_info_message(&self.window, "Import bookmarks", &e.to_string());
+            dialogs::info(&self.window, "Import bookmarks", &e.to_string());
             return;
         }
         if file.run(Some(&self.window)) {
@@ -1637,14 +1814,14 @@ impl Browser {
             Ok((entries, n)) => match self.show_bookmarks(entries) {
                 Ok(()) => {
                     self.resize();
-                    nwg::modal_info_message(&self.window,"Import complete",&format!("{n} new HTTPS bookmarks imported. Titles and folder paths are in the Bookmark Library."));
+                    dialogs::info(&self.window,"Import complete",&format!("{n} new HTTPS bookmarks imported. Titles and folder paths are in the Bookmark Library."));
                 }
                 Err(e) => {
-                    nwg::modal_info_message(&self.window, "Bookmarks", &e.to_string());
+                    dialogs::info(&self.window, "Bookmarks", &e.to_string());
                 }
             },
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Import bookmarks", &e.to_string());
+                dialogs::info(&self.window, "Import bookmarks", &e.to_string());
             }
         }
     }
@@ -1681,7 +1858,7 @@ impl Browser {
             }
             Ok(None) => {}
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Library", &e.to_string());
+                dialogs::info(&self.window, "Library", &e.to_string());
             }
         }
     }
@@ -1738,15 +1915,11 @@ impl Browser {
     fn drop_url(&self, target: url_drop::Destination, url: Url) {
         match target {
             url_drop::Destination::Home => {
-                let answer = unsafe {
-                    MessageBoxW(
-                        self.window.handle.hwnd().unwrap() as _,
-                        chrome::wide(&format!("Make this your home page?\n\n{url}")).as_ptr(),
-                        chrome::wide("Set Home Page").as_ptr(),
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    )
-                };
-                if answer == IDYES {
+                if dialogs::confirm(
+                    &self.window,
+                    "Set Home Page",
+                    &format!("Make this your home page?\r\n\r\n{url}"),
+                ) {
                     self.edit_pref(|prefs| prefs.home_url = Some(url.to_string()));
                 }
             }
@@ -1761,7 +1934,7 @@ impl Browser {
                 match items {
                     Ok(()) => self.resize(),
                     Err(error) => {
-                        nwg::modal_info_message(&self.window, "Add bookmark", &error);
+                        dialogs::info(&self.window, "Add bookmark", &error);
                     }
                 }
             }
@@ -1824,7 +1997,7 @@ impl Browser {
             Ok(Some(choice)) => choice,
             Ok(None) => return,
             Err(error) => {
-                nwg::modal_info_message(&self.window, "Bookmark", &error.to_string());
+                dialogs::info(&self.window, "Bookmark", &error.to_string());
                 return;
             }
         };
@@ -1853,7 +2026,7 @@ impl Browser {
                 }
                 Ok(None) => return,
                 Err(error) => {
-                    nwg::modal_info_message(&self.window, "Bookmark", &error.to_string());
+                    dialogs::info(&self.window, "Bookmark", &error.to_string());
                     return;
                 }
             }
@@ -1874,11 +2047,11 @@ impl Browser {
             Ok(urls) => match self.show_bookmarks(urls) {
                 Ok(()) => self.resize(),
                 Err(e) => {
-                    nwg::modal_info_message(&self.window, "Bookmarks", &e.to_string());
+                    dialogs::info(&self.window, "Bookmarks", &e.to_string());
                 }
             },
             Err(e) => {
-                nwg::modal_info_message(&self.window, "Bookmarks", &e.to_string());
+                dialogs::info(&self.window, "Bookmarks", &e.to_string());
             }
         }
     }
@@ -2199,7 +2372,7 @@ impl Browser {
             9 => self.library(false),
             10 => self.import_bookmarks(),
             23 => {
-                nwg::modal_info_message(&self.window, "About Cove",concat!("Cove Native ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
+                dialogs::info(&self.window, "About Cove",concat!("Cove Native ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
             }
             24 => unsafe {
                 PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_CLOSE, 0, 0);
@@ -2207,7 +2380,7 @@ impl Browser {
             11..=15 | 18..=21 => {
                 if let Some(w) = self.current_web() {
                     if let Err(e) = w.menu_action(id) {
-                        nwg::modal_info_message(&self.window, "Browser", &e.to_string());
+                        dialogs::info(&self.window, "Browser", &e.to_string());
                     }
                 }
             }
@@ -2302,7 +2475,7 @@ impl Browser {
             self.tabs.borrow()[i].button.set_text("Extensions");
         }
         if let Err(error) = self.refresh_extensions() {
-            nwg::modal_info_message(&self.window, "Extensions", &error);
+            dialogs::info(&self.window, "Extensions", &error);
         }
         self.address.set_text("about:addons");
         self.window.set_text("Extensions — Cove Native");
@@ -2413,15 +2586,11 @@ impl Browser {
         if private_window() || self.installing.get() {
             return;
         }
-        let yes = unsafe {
-            MessageBoxW(
-                self.window.handle.hwnd().unwrap() as _,
-                chrome::wide(&format!("Remove {} from {}?", row.name, row.status)).as_ptr(),
-                chrome::wide("Remove add-on").as_ptr(),
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-            )
-        } == IDYES;
-        if !yes {
+        if !dialogs::confirm(
+            &self.window,
+            "Remove add-on",
+            &format!("Remove {} from {}?", row.name, row.status),
+        ) {
             return;
         }
         if row.key == "web:ubo" || row.key.starts_with("engine:") {
@@ -2737,9 +2906,27 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             chrome::draw(item, chrome::Face::More);
                             return Some(1);
                         }
-                        for b in a.surface.tiles.iter().chain([&a.surface.add]) {
+                        for (index, b) in a.surface.tiles.iter().chain([&a.surface.add]).enumerate()
+                        {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
-                                chrome::draw(item, chrome::Face::Tile(&b.text()));
+                                let text = b.text();
+                                let tile = if b.handle == a.surface.add.handle {
+                                    None
+                                } else {
+                                    a.tiles().get(index).cloned()
+                                };
+                                a.home_data.with_icon(
+                                    tile.as_ref().map_or("", |tile| tile.url.as_str()),
+                                    |icon| {
+                                        chrome::draw(item, chrome::Face::Tile(&text, icon));
+                                    },
+                                );
+                                return Some(1);
+                            }
+                        }
+                        for b in [&a.surface.weather, &a.surface.customize] {
+                            if b.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                chrome::draw(item, chrome::Face::Action(&b.text()));
                                 return Some(1);
                             }
                         }
@@ -3064,15 +3251,26 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 }
                 OnButtonClick if handle == a.surface.import => a.import_bookmarks(),
                 OnButtonClick if handle == a.surface.add => a.edit_shortcut(None),
+                OnButtonClick if handle == a.surface.customize => a.customize_home(),
+                OnButtonClick if handle == a.surface.weather => a.open_weather(),
                 OnButtonClick => {
                     if let Some(i) = a.surface.categories.iter().position(|b| b.handle == handle) {
-                        a.surface.category.set(i);
+                        let previous = a.surface.category.replace(i);
                         a.surface.settings_offset.set(0);
                         if !a.surface.filter.text().is_empty() {
                             a.surface.filter.set_text("")
                         }
                         a.resize();
                         a.redraw();
+                        for category in [previous, i] {
+                            unsafe {
+                                InvalidateRect(
+                                    a.surface.categories[category].handle.hwnd().unwrap() as _,
+                                    ptr::null(),
+                                    0,
+                                );
+                            }
+                        }
                         return;
                     }
                     if let Some(i) = a.surface.fields.iter().position(|b| b.handle == handle) {

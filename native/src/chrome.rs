@@ -14,7 +14,6 @@ use windows_sys::Win32::{
     },
 };
 
-pub const CYAN: u32 = 0x00fac03c;
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -123,7 +122,33 @@ pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
     }
 }
 pub fn edit_background() -> u32 {
-    let color = crate::theme::current().field;
+    white_text_background(crate::theme::current().field)
+}
+pub fn round_search_edit(edit: &nwg::TextInput) {
+    unsafe {
+        let hwnd = edit.handle.hwnd().unwrap() as isize;
+        let mut rect: RECT = zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let mut current: RECT = zeroed();
+        if GetWindowRgnBox(hwnd, &mut current) != 0
+            && current.right == width
+            && current.bottom == height
+        {
+            return;
+        }
+        let radius = width.min(height);
+        let region = CreateRoundRectRgn(0, 0, width, height, radius, radius);
+        if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+fn white_text_background(color: u32) -> u32 {
     let channel = |shift: u32| {
         let srgb = ((color >> shift) & 255) as f32 / 255.0;
         if srgb <= 0.04045 {
@@ -188,22 +213,60 @@ unsafe fn edit_margins(hwnd: HWND) {
     );
     ReleaseDC(hwnd, dc);
 }
-unsafe fn draw_cue(hwnd: HWND, message: u32, w: WPARAM) -> bool {
-    if GetWindowTextLengthW(hwnd) != 0
-        || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
-    {
+unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
+    let saved = SaveDC(dc);
+    let region = CreateRectRgn(0, 0, 0, 0);
+    if region != 0 {
+        if GetWindowRgn(hwnd, region) != 0 {
+            let mut offset: POINT = zeroed();
+            GetViewportOrgEx(dc, &mut offset);
+            OffsetRgn(region, offset.x, offset.y);
+            ExtSelectClipRgn(dc, region, RGN_AND);
+        }
+        DeleteObject(region);
+    }
+    let mut bounds: RECT = zeroed();
+    GetWindowRect(hwnd, &mut bounds);
+    let outer = RECT {
+        left: 0,
+        top: 0,
+        right: bounds.right - bounds.left,
+        bottom: bounds.bottom - bounds.top,
+    };
+    fill(dc, &outer, edit_background());
+    let mut client: POINT = zeroed();
+    ClientToScreen(hwnd, &mut client);
+    OffsetViewportOrgEx(
+        dc,
+        client.x - bounds.left,
+        client.y - bounds.top,
+        ptr::null_mut(),
+    );
+    SendMessageW(hwnd, WM_PRINTCLIENT, dc as usize, flags);
+    RestoreDC(dc, saved);
+}
+unsafe fn draw_unfocused_edit(hwnd: HWND, message: u32, w: WPARAM) -> bool {
+    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
         return false;
     }
-    let mut cue = [0u16; 256];
-    if SendMessageW(
-        hwnd,
-        windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
-        cue.as_mut_ptr() as _,
-        cue.len() as _,
-    ) == 0
-        || cue[0] == 0
-    {
-        return false;
+    let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
+    let mut text = vec![
+        0u16;
+        if length == 0 {
+            256
+        } else {
+            length as usize + 1
+        }
+    ];
+    if length == 0 {
+        SendMessageW(
+            hwnd,
+            windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
+            text.as_mut_ptr() as _,
+            text.len() as _,
+        );
+    } else {
+        GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
     }
     let mut paint = zeroed();
     let dc = if message == WM_PAINT {
@@ -230,7 +293,7 @@ unsafe fn draw_cue(hwnd: HWND, message: u32, w: WPARAM) -> bool {
     SetBkMode(dc, TRANSPARENT as i32);
     DrawTextW(
         dc,
-        cue.as_ptr(),
+        text.as_ptr(),
         -1,
         &mut rect,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -263,8 +326,18 @@ unsafe extern "system" fn flat_edit(
             edit_margins(hwnd);
             0
         }
+        WM_PRINT if w != 0 => {
+            print_edit(hwnd, w as isize, l);
+            0
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let result = DefSubclassProc(hwnd, message, w, l);
+            edit_margins(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            result
+        }
         WM_NCHITTEST => HTCLIENT as isize,
-        WM_PAINT | WM_PRINTCLIENT if draw_cue(hwnd, message, w) => 0,
+        WM_PAINT | WM_PRINTCLIENT if draw_unfocused_edit(hwnd, message, w) => 0,
         WM_SETFONT => {
             let result = DefSubclassProc(hwnd, message, w, l);
             SetWindowPos(
@@ -295,7 +368,7 @@ pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
     AddonCategory(&'a str, bool),
-    Tile(&'a str),
+    Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
     Tab(&'a str, bool),
     Glyph(&'a str),
@@ -342,15 +415,6 @@ pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
         height - 2 * pad,
         0x00f6f4f2,
     );
-    if item.itemState & ODS_FOCUS != 0 {
-        let ring = RECT {
-            left: left - 2,
-            top: top - 2,
-            right: left + width + 2,
-            bottom: top + height + 2,
-        };
-        DrawFocusRect(dc, &ring);
-    }
     RestoreDC(dc, saved);
 }
 pub unsafe fn capsule(dc: HDC, x: i32, y: i32, width: i32, height: i32, color: u32) {
@@ -431,7 +495,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         crate::theme::mix(palette.panel, palette.panel_ink, 5)
     } else if matches!(
         face,
-        Face::Action(_) | Face::Tile(_) | Face::Preference(_) | Face::Search
+        Face::Action(_) | Face::Tile(..) | Face::Preference(_) | Face::Search
     ) {
         palette.panel
     } else if strip {
@@ -453,7 +517,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         Face::Action(s) => (s, true, true),
         Face::Preference(s) => (s, true, false),
         Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
-        Face::Tile(s) => (s, true, false),
+        Face::Tile(s, _) => (s, true, false),
         Face::Glyph(s) | Face::Strip(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::CloseTab => ("×", false, true),
         Face::Bookmark(s) => (s, true, false),
@@ -500,19 +564,24 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             _ => base,
         };
         if !artwork || pressed || hover {
+            let shade = if pressed || hover {
+                white_text_background(shade)
+            } else {
+                shade
+            };
             fill(dc, &r, shade);
         }
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(
             dc,
-            if close && (pressed || hover) {
+            if pressed || hover {
                 0x00ffffff
             } else {
                 palette.tab_ink
             },
         );
         let font = CreateFontW(
-            -15,
+            if close { -17 } else { -15 },
             0,
             0,
             0,
@@ -543,7 +612,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         0x003b3028
     } else if selected {
         palette.selected
-    } else if hover || item.itemState & ODS_FOCUS != 0 {
+    } else if hover || (!matches!(face, Face::Category(..)) && item.itemState & ODS_FOCUS != 0) {
         crate::theme::mix(base, palette.ink, 17)
     } else {
         base
@@ -559,7 +628,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         r.right - 1
     };
-    let radius = if matches!(face, Face::Tile(_)) {
+    let radius = if matches!(face, Face::Tile(..)) {
         12
     } else {
         24
@@ -581,6 +650,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     let font = CreateFontW(
         if matches!(face, Face::AddonCategory(..)) {
             -16
+        } else if matches!(face, Face::Category(..)) {
+            -15
         } else if matches!(face, Face::Search) {
             -14
         } else if label {
@@ -616,17 +687,25 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
         }
     } else if matches!(
         face,
-        Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(_)
+        Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(..)
     ) {
         palette.panel_ink
     } else {
         palette.ink
     };
-    let ink = if disabled {
+    let mut ink = if disabled {
         crate::theme::mix(base, ink, 44)
     } else {
         ink
     };
+    if closing && (hover || item.itemState & ODS_SELECTED != 0) {
+        let side = (r.right - r.left - 7).clamp(12, 22);
+        let x = (r.left + r.right - side) / 2 - 3;
+        let y = (r.top + r.bottom - side) / 2 + 1;
+        let highlight = crate::theme::mix(palette.selected, palette.selected_ink, 35);
+        capsule(dc, x, y, side, side, white_text_background(highlight));
+        ink = 0x00ffffff;
+    }
     SetTextColor(dc, ink);
     let mut content = r;
     use crate::icons::Icon;
@@ -705,7 +784,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     } else {
         text
     };
-    if let Face::Tile(name) = face {
+    if let Face::Tile(name, icon) = face {
         let side = ((r.bottom - r.top) * 3 / 5).min(r.right - r.left - 6);
         let mid = (r.left + r.right) / 2;
         let mut badge = RECT {
@@ -714,7 +793,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             top: r.top + 3,
             bottom: r.top + 3 + side,
         };
-        let tile_brush = CreateSolidBrush(0x003e3530);
+        let tile_brush = CreateSolidBrush(crate::theme::mix(palette.panel, palette.panel_ink, 14));
         let previous = SelectObject(dc, tile_brush);
         SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, badge.left, badge.top, badge.right, badge.bottom, 11, 11);
@@ -737,22 +816,26 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             wide("Segoe UI").as_ptr(),
         );
         let prev_font = SelectObject(dc, glyph);
-        DrawTextW(
-            dc,
-            wide(&if name == "Add shortcut" {
-                "+".into()
-            } else {
-                name.chars()
-                    .next()
-                    .unwrap_or('+')
-                    .to_uppercase()
-                    .to_string()
-            })
-            .as_ptr(),
-            -1,
-            &mut badge,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-        );
+        let mut picture = badge;
+        InflateRect(&mut picture, -6, -6);
+        if !icon.is_some_and(|image| image.paint(dc, picture, false)) {
+            DrawTextW(
+                dc,
+                wide(&if name == "Add shortcut" {
+                    "+".into()
+                } else {
+                    name.chars()
+                        .next()
+                        .unwrap_or('+')
+                        .to_uppercase()
+                        .to_string()
+                })
+                .as_ptr(),
+                -1,
+                &mut badge,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+            );
+        }
         SelectObject(dc, prev_font);
         DeleteObject(glyph);
         if hover && name != "Add shortcut" {
@@ -771,13 +854,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             );
         }
         content.top = badge.bottom + 2;
-        SetTextColor(dc, 0x00eee9e6);
+        SetTextColor(dc, palette.panel_ink);
     }
-    if label && !matches!(face, Face::Tile(_) | Face::Search) {
+    if label && !matches!(face, Face::Tile(..) | Face::Search) {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
-    let align = if label && !matches!(face, Face::Tile(_) | Face::Search) {
+    let align = if label && !matches!(face, Face::Tile(..) | Face::Search) {
         DT_LEFT
     } else {
         DT_CENTER

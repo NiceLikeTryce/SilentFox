@@ -6,15 +6,17 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-fn modal(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>) {
-    modal_with_entry(owner, win, done, None);
+fn modal(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>, primary: isize) {
+    modal_with_entry(owner, win, done, None, primary);
 }
 fn modal_with_entry(
     owner: &nwg::Window,
     win: &nwg::Window,
     done: &Cell<bool>,
     entry: Option<(isize, isize)>,
+    primary: isize,
 ) {
+    let paint = themed_popup(win, primary).ok();
     unsafe {
         let parent = owner.handle.hwnd().unwrap() as isize;
         let h = win.handle.hwnd().unwrap() as isize;
@@ -52,6 +54,9 @@ fn modal_with_entry(
         win.set_visible(false);
         SetForegroundWindow(parent);
     }
+    if let Some(paint) = paint {
+        let _ = nwg::unbind_raw_event_handler(&paint);
+    }
 }
 fn window(
     owner: &nwg::Window,
@@ -69,33 +74,327 @@ fn window(
     Ok(w)
 }
 fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, nwg::NwgError> {
-    let mut b = Default::default();
-    nwg::Button::builder()
-        .parent(w)
-        .text(label)
-        .size((92, 30))
-        .position((x, y))
-        .build(&mut b)?;
+    let b = crate::chrome::button(w, label)?;
+    b.set_position(x, y);
+    b.set_size(92, 30);
     Ok(b)
+}
+fn themed_popup(win: &nwg::Window, primary: isize) -> Result<nwg::RawEventHandler, nwg::NwgError> {
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+        UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
+    };
+    let hwnd = win.handle.hwnd().unwrap() as isize;
+    unsafe {
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(hwnd, 2, (&disabled as *const i32).cast(), 4);
+        SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            GetWindowLongW(hwnd, GWL_STYLE) | WS_CLIPCHILDREN as i32,
+        );
+    }
+    nwg::bind_raw_event_handler(&win.handle, 0x10010, move |raw, message, w, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        match message {
+            WM_NCPAINT | WM_NCACTIVATE => {
+                let dc = GetWindowDC(hwnd);
+                if dc != 0 {
+                    let mut outer: RECT = std::mem::zeroed();
+                    let mut inner: RECT = std::mem::zeroed();
+                    GetWindowRect(hwnd, &mut outer);
+                    GetClientRect(hwnd, &mut inner);
+                    MapWindowPoints(hwnd, 0, (&mut inner as *mut RECT).cast(), 2);
+                    let width = outer.right - outer.left;
+                    let title_bottom = inner.top - outer.top;
+                    ExcludeClipRect(
+                        dc,
+                        inner.left - outer.left,
+                        title_bottom,
+                        inner.right - outer.left,
+                        inner.bottom - outer.top,
+                    );
+                    chrome::fill(
+                        dc,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: outer.bottom - outer.top,
+                        },
+                        palette.panel,
+                    );
+                    let font = CreateFontW(
+                        -15,
+                        0,
+                        0,
+                        0,
+                        600,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        chrome::wide("Segoe UI").as_ptr(),
+                    );
+                    let old = SelectObject(dc, font);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    SetTextColor(dc, palette.panel_ink);
+                    let mut title = [0u16; 256];
+                    let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                    DrawTextW(
+                        dc,
+                        title.as_ptr(),
+                        length,
+                        &mut RECT {
+                            left: 16,
+                            top: 0,
+                            right: width - 48,
+                            bottom: title_bottom,
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    DrawTextW(
+                        dc,
+                        chrome::wide("×").as_ptr(),
+                        -1,
+                        &mut RECT {
+                            left: width - 42,
+                            top: 0,
+                            right: width,
+                            bottom: title_bottom,
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    SelectObject(dc, old);
+                    DeleteObject(font);
+                    ReleaseDC(hwnd, dc);
+                }
+                Some(if message == WM_NCACTIVATE { 1 } else { 0 })
+            }
+            WM_NCHITTEST => {
+                let mut outer: RECT = std::mem::zeroed();
+                let mut origin: POINT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut outer);
+                ClientToScreen(hwnd, &mut origin);
+                let x = l as i16 as i32;
+                let y = (l >> 16) as i16 as i32;
+                if (outer.top..origin.y).contains(&y)
+                    && ((outer.right - 42)..outer.right).contains(&x)
+                {
+                    Some(HTCLOSE as isize)
+                } else {
+                    None
+                }
+            }
+            WM_NCLBUTTONDOWN if w == HTCLOSE as usize => Some(0),
+            WM_NCLBUTTONUP if w == HTCLOSE as usize => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                Some(0)
+            }
+            WM_ERASEBKGND | WM_PRINTCLIENT => {
+                let mut rect: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rect);
+                chrome::fill(w as isize, &rect, palette.panel);
+                Some(if message == WM_ERASEBKGND { 1 } else { 0 })
+            }
+            WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
+            WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_CTLCOLORDLG => {
+                let dc = w as isize;
+                SetTextColor(dc, palette.panel_ink);
+                SetBkColor(dc, palette.panel);
+                SetDCBrushColor(dc, palette.panel);
+                Some(GetStockObject(DC_BRUSH))
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_BUTTON {
+                    return None;
+                }
+                let dc = item.hDC;
+                let mut rect = item.rcItem;
+                let saved = SaveDC(dc);
+                let mut point: POINT = std::mem::zeroed();
+                GetCursorPos(&mut point);
+                ScreenToClient(item.hwndItem, &mut point);
+                let hover = PtInRect(&rect, point) != 0 || item.itemState & ODS_FOCUS != 0;
+                let pressed = item.itemState & ODS_SELECTED != 0;
+                let primary = item.hwndItem == primary;
+                let strength = if pressed {
+                    34
+                } else if hover {
+                    24
+                } else {
+                    12
+                };
+                let base = if primary {
+                    palette.accent
+                } else {
+                    palette.panel
+                };
+                let surface = theme::mix(
+                    base,
+                    if primary {
+                        palette.panel
+                    } else {
+                        palette.panel_ink
+                    },
+                    strength,
+                );
+                let luminance = (surface & 255) * 3 + ((surface >> 8) & 255) * 6 + (surface >> 16);
+                let ink = if !primary {
+                    palette.panel_ink
+                } else if luminance >= 1450 {
+                    0x00141414
+                } else {
+                    0x00ffffff
+                };
+                chrome::fill(dc, &rect, palette.panel);
+                chrome::capsule(
+                    dc,
+                    rect.left,
+                    rect.top + 1,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top - 2,
+                    surface,
+                );
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, ink);
+                let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+                if font != 0 {
+                    SelectObject(dc, font);
+                }
+                let mut label = [0u16; 96];
+                let length = GetWindowTextW(item.hwndItem, label.as_mut_ptr(), label.len() as i32);
+                DrawTextW(
+                    dc,
+                    label.as_ptr(),
+                    length,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                RestoreDC(dc, saved);
+                Some(1)
+            }
+            _ => None,
+        }
+    })
+}
+
+fn style_rich_text(input: &nwg::TextBox) {
+    #[repr(C)]
+    struct CharFormat {
+        size: u32,
+        mask: u32,
+        effects: u32,
+        height: i32,
+        offset: i32,
+        color: u32,
+        charset: u8,
+        pitch: u8,
+        font: [u16; 32],
+    }
+    let hwnd = input.handle.hwnd().unwrap() as isize;
+    let palette = crate::theme::current();
+    let format = CharFormat {
+        size: std::mem::size_of::<CharFormat>() as u32,
+        mask: 0x40000000, // CFM_COLOR
+        color: palette.panel_ink,
+        effects: 0,
+        height: 0,
+        offset: 0,
+        charset: 0,
+        pitch: 0,
+        font: [0; 32],
+    };
+    unsafe {
+        SendMessageW(hwnd, WM_USER + 67, 0, palette.panel as isize); // EM_SETBKGNDCOLOR
+        SendMessageW(
+            hwnd,
+            WM_USER + 68,
+            4,
+            (&format as *const CharFormat) as isize,
+        ); // EM_SETCHARFORMAT, SCF_ALL
+    }
+}
+pub fn info(owner: &nwg::Window, title: &str, text: &str) {
+    if message(owner, title, text, false).is_err() {
+        nwg::modal_info_message(owner, title, text);
+    }
+}
+pub fn confirm(owner: &nwg::Window, title: &str, text: &str) -> bool {
+    message(owner, title, text, true).unwrap_or(false)
+}
+fn message(
+    owner: &nwg::Window,
+    title: &str,
+    text: &str,
+    confirm: bool,
+) -> Result<bool, nwg::NwgError> {
+    let lines = text
+        .lines()
+        .map(|line| line.chars().count().max(1).div_ceil(66))
+        .sum::<usize>();
+    let body_height = (24 * lines.clamp(2, 9)) as i32;
+    let w = window(owner, title, (495, body_height + 118))?;
+    let mut body = nwg::TextBox::default();
+    nwg::TextBox::builder()
+        .parent(&w)
+        .position((16, 14))
+        .size((447, body_height))
+        .readonly(true)
+        .flags(
+            nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::TAB_STOP,
+        )
+        .text(text)
+        .build(&mut body)?;
+    style_rich_text(&body);
+    let yes = button(
+        &w,
+        if confirm { "Yes" } else { "OK" },
+        371,
+        body_height + 28,
+    )?;
+    let no = if confirm {
+        Some(button(&w, "No", 268, body_height + 28)?)
+    } else {
+        None
+    };
+    let primary = yes.handle.hwnd().unwrap() as isize;
+    let default = no
+        .as_ref()
+        .map_or(primary, |button| button.handle.hwnd().unwrap() as isize);
+    let done = Rc::new(Cell::new(false));
+    let accepted = Rc::new(Cell::new(false));
+    let finished = done.clone();
+    let outcome = accepted.clone();
+    let handler = nwg::full_bind_event_handler(&w.handle, move |event, _, item| match event {
+        nwg::Event::OnWindowClose => finished.set(true),
+        nwg::Event::OnButtonClick if item == yes => {
+            outcome.set(true);
+            finished.set(true);
+        }
+        nwg::Event::OnButtonClick if no.as_ref().is_some_and(|button| item == *button) => {
+            finished.set(true)
+        }
+        _ => {}
+    });
+    modal_with_entry(owner, &w, &done, Some((default, default)), primary);
+    nwg::unbind_event_handler(&handler);
+    Ok(accepted.get())
 }
 pub fn install(
     owner: &nwg::Window,
     name: &str,
     build: &str,
     permissions: &[String],
-    appearance: usize,
 ) -> Result<bool, nwg::NwgError> {
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
-        UI::Controls::DRAWITEMSTRUCT,
-    };
-    let light = appearance == 1;
-    let (bg, fg, button_bg): (u32, u32, u32) = if light {
-        (0xf7f7f7, 0x202020, 0xe7e7e7)
-    } else {
-        (0x001a1715, 0x00eeebe9, 0x003a322c)
-    };
     const WIDTH: u32 = 480;
     const COLLAPSED_HEIGHT: u32 = 146;
     const DETAILS_HEIGHT: u32 = 105;
@@ -132,89 +431,12 @@ pub fn install(
     primary.set_size(130, 30);
     let more = button(&w, "Permissions", 18, 62)?;
     more.set_visible(!permissions.is_empty());
-    let colors = unsafe { CreateSolidBrush(bg) };
     more.set_size(134, 30);
     let height = Cell::new(false);
     let result = Cell::new(false);
     let done = Cell::new(false);
-    let h = w.handle.hwnd().unwrap() as isize;
-    unsafe {
-        let dark = (!light) as i32;
-        DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
-        for b in [&cancel, &primary, &more] {
-            SendMessageW(
-                b.handle.hwnd().unwrap() as _,
-                BM_SETSTYLE,
-                BS_OWNERDRAW as _,
-                1,
-            );
-        }
-    }
     let primary_hwnd = primary.handle.hwnd().unwrap() as isize;
-    let paint = nwg::bind_raw_event_handler(&w.handle, 0x10008, move |hwnd, msg, wp, lp| unsafe {
-        match msg {
-            WM_ERASEBKGND => {
-                let mut r = std::mem::zeroed();
-                GetClientRect(hwnd as _, &mut r);
-                FillRect(wp as _, &r, colors);
-                Some(1)
-            }
-            WM_CTLCOLORSTATIC => {
-                SetTextColor(wp as _, fg);
-                SetBkColor(wp as _, bg);
-                Some(colors)
-            }
-            WM_DRAWITEM if lp != 0 => {
-                let item = &*(lp as *const DRAWITEMSTRUCT);
-                let dc = item.hDC;
-                let saved = SaveDC(dc);
-                FillRect(dc, &item.rcItem, colors);
-                let is_primary = item.hwndItem == primary_hwnd;
-                let shade = CreateSolidBrush(if is_primary {
-                    if item.itemState & 1 != 0 {
-                        0x00cc9c32
-                    } else {
-                        crate::chrome::CYAN
-                    }
-                } else if item.itemState & 1 != 0 {
-                    if light {
-                        0xd7d7d7
-                    } else {
-                        0x004c4139
-                    }
-                } else {
-                    button_bg
-                });
-                SelectObject(dc, shade);
-                SelectObject(dc, GetStockObject(NULL_PEN));
-                let mut r: RECT = item.rcItem;
-                RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
-                let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
-                if font != 0 {
-                    SelectObject(dc, font);
-                }
-                SetBkMode(dc, TRANSPARENT as _);
-                SetTextColor(dc, if is_primary { 0x0020190f } else { fg });
-                let mut label = [0u16; 80];
-                let n = GetWindowTextW(item.hwndItem, label.as_mut_ptr(), 80);
-                DrawTextW(
-                    dc,
-                    label.as_ptr(),
-                    n,
-                    &mut r,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                if item.itemState & 16 != 0 {
-                    InflateRect(&mut r, -4, -4);
-                    DrawFocusRect(dc, &r);
-                }
-                RestoreDC(dc, saved);
-                DeleteObject(shade);
-                Some(1)
-            }
-            _ => None,
-        }
-    })?;
+    style_rich_text(&details);
     let result = Rc::new(result);
     let done = Rc::new(done);
     let outcome = result.clone();
@@ -248,13 +470,8 @@ pub fn install(
             });
         }
     });
-    modal(owner, &w, &done);
+    modal(owner, &w, &done, primary_hwnd);
     nwg::unbind_event_handler(&events);
-    let _ = nwg::unbind_raw_event_handler(&paint);
-    drop(question);
-    unsafe {
-        DeleteObject(colors);
-    }
     Ok(result.get())
 }
 pub fn shortcut(
@@ -298,6 +515,7 @@ pub fn shortcut(
     }
     let ok = button(&w, "Save", 308, 138)?;
     let cancel = button(&w, "Cancel", 208, 138)?;
+    let primary = ok.handle.hwnd().unwrap() as isize;
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let d = done.clone();
@@ -324,7 +542,7 @@ pub fn shortcut(
         },
         _ => {}
     });
-    modal(owner, &w, &done);
+    modal(owner, &w, &done, primary);
     nwg::unbind_event_handler(&h);
     let value = result.borrow_mut().take();
     Ok(value)
@@ -361,38 +579,28 @@ fn text_entry_impl<T: 'static>(
     hint: &str,
     current: &str,
     action: &str,
-    themed: bool,
+    rounded_search: bool,
     validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
 ) -> Result<Option<T>, nwg::NwgError> {
     let w = window(owner, title, (490, 144))?;
     let mut input = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&w)
-        .position((16, if themed { 48 } else { 18 }))
+        .position((16, 18))
         .size((458, 30))
         .placeholder_text(Some(hint))
         .text(current)
         .build(&mut input)?;
-    let make_button = |label, x| {
-        if !themed {
-            return button(&w, label, x, 66);
-        }
-        let b = crate::chrome::button(&w, label)?;
-        b.set_position(x, 96);
-        b.set_size(98, 32);
-        Ok(b)
-    };
-    let save = make_button(action, 376)?;
-    let cancel = make_button("Cancel", 267)?;
+    if rounded_search {
+        crate::chrome::style_edit(&input, 13);
+        crate::chrome::round_search_edit(&input);
+    }
+    let save = button(&w, action, 376, 66)?;
+    let cancel = button(&w, "Cancel", 267, 66)?;
     let controls = (
         input.handle.hwnd().unwrap() as isize,
         save.handle.hwnd().unwrap() as isize,
     );
-    let paint = if themed {
-        Some(style_text_dialog(&w, &input, controls.1, title, action)?)
-    } else {
-        None
-    };
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let finished = done.clone();
@@ -411,169 +619,9 @@ fn text_entry_impl<T: 'static>(
         },
         _ => {}
     });
-    modal_with_entry(owner, &w, &done, Some(controls));
+    modal_with_entry(owner, &w, &done, Some(controls), controls.1);
     nwg::unbind_event_handler(&handler);
-    if let Some(paint) = paint {
-        let _ = nwg::unbind_raw_event_handler(&paint);
-    }
     Ok(result.take())
-}
-fn style_text_dialog(
-    window: &nwg::Window,
-    input: &nwg::TextInput,
-    primary: isize,
-    title: &str,
-    action: &str,
-) -> Result<nwg::RawEventHandler, nwg::NwgError> {
-    use crate::{chrome, theme};
-    use windows_sys::Win32::{
-        Foundation::{POINT, RECT},
-        Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
-        UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
-    };
-    chrome::style_window(window, input);
-    let title = chrome::wide(title);
-    let submit = chrome::wide(action);
-    let cancel = chrome::wide("Cancel");
-    let handle = window.handle.hwnd().unwrap() as isize;
-    let on = 1i32;
-    unsafe {
-        let _ = DwmSetWindowAttribute(handle, 2, (&on as *const i32).cast(), 4);
-    }
-    let painter =
-        nwg::bind_raw_event_handler(&window.handle, 0x10010, move |raw, msg, w, l| unsafe {
-            let hwnd = raw as isize;
-            let palette = theme::current();
-            match msg {
-                WM_NCCALCSIZE | WM_NCPAINT => Some(0),
-                WM_NCACTIVATE => Some(DefWindowProcW(hwnd, msg, w, -1)),
-                WM_ERASEBKGND => Some(1),
-                WM_CTLCOLORDLG | WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
-                WM_PAINT | WM_PRINTCLIENT => {
-                    let mut rect: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rect);
-                    let mut paint = std::mem::zeroed();
-                    let dc = if msg == WM_PAINT {
-                        BeginPaint(hwnd, &mut paint)
-                    } else {
-                        w as _
-                    };
-                    chrome::fill(dc, &rect, palette.panel);
-                    let mut heading = RECT {
-                        left: 16,
-                        top: 9,
-                        right: rect.right - 16,
-                        bottom: 40,
-                    };
-                    let font = CreateFontW(
-                        -20,
-                        0,
-                        0,
-                        0,
-                        600,
-                        0,
-                        0,
-                        0,
-                        1,
-                        0,
-                        0,
-                        5,
-                        0,
-                        chrome::wide("Segoe UI").as_ptr(),
-                    );
-                    let old = SelectObject(dc, font);
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    SetTextColor(dc, palette.panel_ink);
-                    DrawTextW(
-                        dc,
-                        title.as_ptr(),
-                        -1,
-                        &mut heading,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    SelectObject(dc, old);
-                    DeleteObject(font);
-                    if msg == WM_PAINT {
-                        EndPaint(hwnd, &paint);
-                    }
-                    Some(0)
-                }
-                WM_DRAWITEM if l != 0 => {
-                    let item = &*(l as *const DRAWITEMSTRUCT);
-                    let primary = item.hwndItem == primary;
-                    let mut rect = item.rcItem;
-                    let dc = item.hDC;
-                    let mut point: POINT = std::mem::zeroed();
-                    GetCursorPos(&mut point);
-                    ScreenToClient(item.hwndItem, &mut point);
-                    let hover = PtInRect(&rect, point) != 0 || item.itemState & ODS_FOCUS != 0;
-                    let pressed = item.itemState & ODS_SELECTED != 0;
-                    let strength = if pressed {
-                        34
-                    } else if hover {
-                        24
-                    } else {
-                        12
-                    };
-                    let base = if primary {
-                        palette.accent
-                    } else {
-                        palette.panel
-                    };
-                    let ink = if primary {
-                        let light = (base & 255) * 3 + ((base >> 8) & 255) * 6 + (base >> 16);
-                        if light >= 1450 {
-                            0x00141414
-                        } else {
-                            0x00ffffff
-                        }
-                    } else {
-                        palette.panel_ink
-                    };
-                    let saved = SaveDC(dc);
-                    chrome::fill(dc, &rect, palette.panel);
-                    let surface =
-                        theme::mix(base, if primary { palette.panel } else { ink }, strength);
-                    chrome::capsule(
-                        dc,
-                        rect.left,
-                        rect.top + 1,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top - 2,
-                        surface,
-                    );
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    SetTextColor(dc, ink);
-                    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
-                    if font != 0 {
-                        SelectObject(dc, font);
-                    }
-                    let text = if primary { &submit } else { &cancel };
-                    DrawTextW(
-                        dc,
-                        text.as_ptr(),
-                        -1,
-                        &mut rect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    RestoreDC(dc, saved);
-                    Some(1)
-                }
-                _ => None,
-            }
-        })?;
-    unsafe {
-        SetWindowPos(
-            handle,
-            0,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER,
-        );
-    }
-    Ok(painter)
 }
 pub fn library(
     owner: &nwg::Window,
@@ -601,7 +649,8 @@ pub fn choose(
             "Search"
         }))
         .build(&mut search)?;
-    crate::chrome::style_edit(&search, 9);
+    crate::chrome::style_edit(&search, 13);
+    crate::chrome::round_search_edit(&search);
     let search_handle = search.handle.hwnd().unwrap() as isize;
     let paint_search = nwg::bind_raw_event_handler(&w.handle, 0x10011, move |_, msg, w, l| {
         (msg == WM_CTLCOLOREDIT && l == search_handle)
@@ -615,6 +664,7 @@ pub fn choose(
         .collection(items.iter().map(|(label, _)| label.clone()).collect())
         .build(&mut list)?;
     let open = button(&w, action, 590, 411)?;
+    let primary = open.handle.hwnd().unwrap() as isize;
     let cancel = button(&w, "Close", 490, 411)?;
     let indices = RefCell::new((0..items.len()).collect::<Vec<_>>());
     let done = Rc::new(Cell::new(false));
@@ -645,7 +695,7 @@ pub fn choose(
         }
         _ => {}
     });
-    modal(owner, &w, &done);
+    modal(owner, &w, &done, primary);
     nwg::unbind_event_handler(&h);
     let _ = nwg::unbind_raw_event_handler(&paint_search);
     let value = result.borrow_mut().take();

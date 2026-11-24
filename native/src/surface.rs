@@ -1,6 +1,10 @@
-use crate::{chrome, personalize::*};
+use crate::{
+    chrome,
+    home_page::{self, Background, Bitmap},
+    personalize::*,
+};
 use native_windows_gui as nwg;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -17,9 +21,26 @@ pub struct Surface {
     pub max_offset: Cell<usize>,
     pub tiles: Vec<nwg::Button>,
     pub add: nwg::Button,
+    pub customize: nwg::Button,
+    pub weather: nwg::Button,
+    background: RefCell<(Background, Option<Bitmap>)>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
+}
+
+fn settings_column(width: i32, sidebar: i32) -> (i32, i32) {
+    let available = (width - sidebar).max(1);
+    let column = (available - 32).clamp(90, 540);
+    let left = sidebar + ((available - column) / 2).max(8);
+    (left, left + column)
+}
+fn settings_sidebar(width: i32) -> i32 {
+    if width < 600 {
+        139
+    } else {
+        216
+    }
 }
 
 #[cfg(test)]
@@ -76,18 +97,14 @@ fn saved_engine_matches_the_start_page_hint_and_search_destination() {
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
         let mut search = Default::default();
-        nwg::TextInput::builder()
-            .parent(w)
-            .background_color(Some([32, 34, 35]))
-            .build(&mut search)?;
+        nwg::TextInput::builder().parent(w).build(&mut search)?;
         let mut filter = Default::default();
         nwg::TextInput::builder()
             .parent(w)
             .placeholder_text(Some("Find in Settings"))
-            .background_color(Some([32, 34, 35]))
             .build(&mut filter)?;
-        chrome::style_edit(&search, 9);
-        chrome::style_edit(&filter, 9);
+        chrome::style_edit(&search, 13);
+        chrome::style_edit(&filter, 13);
         let buttons = |names: &[&str]| {
             names
                 .iter()
@@ -103,6 +120,9 @@ impl Surface {
             max_offset: Cell::new(0),
             tiles: buttons(&["Shortcut"; 24])?,
             add: chrome::button(w, "Add shortcut")?,
+            customize: chrome::button(w, "Customize")?,
+            weather: chrome::button(w, "Set weather location")?,
+            background: Default::default(),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
             import: chrome::button(w, "Import browser data…")?,
@@ -112,15 +132,32 @@ impl Surface {
         self.screen.set(screen);
         let home = screen == Screen::Home;
         let settings = screen == Screen::Settings;
+        self.customize.set_visible(home);
+        self.weather.set_visible(home && p.show_weather);
+        if home {
+            self.customize.set_position(w - 136, (h - 48).max(top + 2));
+            self.customize.set_size(117, 32);
+            self.weather.set_position(16, top + 13);
+            self.weather.set_size((w - 32).clamp(210, 352) as _, 36);
+            let mut background = self.background.borrow_mut();
+            if background.0 != p.home_background {
+                let image = match &p.home_background {
+                    Background::Image(key) => home_page::wallpaper(key),
+                    _ => None,
+                };
+                *background = (p.home_background.clone(), image);
+            }
+        }
         let columns = ((w - 40) / 110).clamp(2, 6);
         let width = (w - 32).min(columns * 110);
         let left = (w - width) / 2;
-        let y = top + ((h - top) / 5).clamp(25, 128);
+        let y = top + ((h - top) / 5).clamp(if p.show_weather { 58 } else { 25 }, 128);
         self.search.set_visible(home && p.home_search);
         if home {
             self.search.set_placeholder_text(Some(&p.search_hint()));
             self.search.set_position(left, y);
             self.search.set_size(width as _, 36);
+            chrome::round_search_edit(&self.search);
         }
         let cap = (columns as usize * p.shortcut_rows).min(self.tiles.len());
         let n = tiles.len().min(cap);
@@ -145,20 +182,21 @@ impl Surface {
             );
             self.add.set_size((width / columns - 6) as _, 61);
         }
-        let nav = if w < 600 { 114 } else { 174 };
-        let right = w - 16;
+        let nav = settings_sidebar(w);
+        let (left, right) = settings_column(w, nav);
         for (i, b) in self.categories.iter().enumerate() {
             b.set_visible(settings);
             if settings {
-                b.set_position(8, top + 55 + i as i32 * 40);
-                b.set_size((nav - 16) as _, 34);
+                b.set_position(8, top + 55 + i as i32 * 45);
+                b.set_size((nav - 16) as _, 38);
             }
         }
         self.filter.set_visible(settings);
         if settings {
-            let width = (right - nav - 125).clamp(90, 245);
+            let width = (right - left).clamp(90, 245);
             self.filter.set_position(right - width, top + 12);
             self.filter.set_size(width as _, 29);
+            chrome::round_search_edit(&self.filter);
         }
         let term = self.filter.text().trim().to_lowercase();
         let matches = |i: usize| {
@@ -192,15 +230,15 @@ impl Surface {
                 if i == REMOVE_THEME {
                     b.set_enabled(p.active_theme().is_some());
                 }
-                b.set_position(nav + 16, top + 62 + row * 41);
-                b.set_size((right - nav - 16).max(90) as _, 35);
+                b.set_position(left, top + 62 + row * 41);
+                b.set_size((right - left).max(90) as _, 35);
                 row += 1;
             }
         }
         self.import
             .set_visible(import && (offset..offset + available).contains(&position));
         if settings {
-            self.import.set_position(nav + 16, top + 65 + row * 41);
+            self.import.set_position(left, top + 65 + row * 41);
             self.import.set_size(192, 34);
         }
     }
@@ -214,6 +252,15 @@ impl Surface {
         GetClientRect(h, &mut r);
         let palette = crate::theme::current();
         chrome::fill(dc, &r, palette.panel);
+        if self.screen.get() == Screen::Home {
+            let background = self.background.borrow();
+            if let Background::Color(color) = background.0 {
+                chrome::fill(dc, &r, color);
+            }
+            if let Some(image) = background.1.as_ref() {
+                image.paint(dc, r, true);
+            }
+        }
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let saved = SaveDC(dc);
@@ -253,7 +300,7 @@ impl Surface {
             DeleteObject(f);
         };
         if self.screen.get() == Screen::Settings {
-            let nav = if w < 600 { 114 } else { 174 };
+            let nav = settings_sidebar(w as i32);
             chrome::fill(
                 dc,
                 &RECT {
@@ -269,8 +316,8 @@ impl Surface {
                 } else {
                     "Search results"
                 },
-                nav + 16,
-                w as i32 - 8,
+                settings_column(w as i32, nav).0,
+                settings_column(w as i32, nav).1,
             );
         }
         RestoreDC(dc, saved);

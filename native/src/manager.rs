@@ -70,7 +70,6 @@ impl Panel {
             .parent(&search_clip)
             .limit(100)
             .placeholder_text(Some("Search addons.mozilla.org"))
-            .background_color(Some([32, 34, 35]))
             .build(&mut search)?;
         chrome::style_edit(&search, 7);
         let mut switches = Vec::new();

@@ -9,10 +9,11 @@ serde = {version="1",features=["derive"]}
 windows-core = "0.62"
 webview2-com = "0.39.1"
 windows = {version="0.62", features=["Win32_Foundation","Win32_Graphics_Gdi","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_SystemServices","Win32_System_WinRT","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
-image = {version="0.25",default-features=false,features=["gif","jpeg","png","webp"]}
+image = {version="0.25",default-features=false,features=["gif","ico","jpeg","png","webp"]}
 resvg = { version = "=0.50.0", default-features = false }
 csscolorparser = "=0.9.2"
 roxmltree = "=0.21.2"
+kurbo = "=0.13.1"
 encoding_rs = "0.8"
 sha2 = "0.10"
 tempfile = "3"
