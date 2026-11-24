@@ -285,7 +285,7 @@ impl Drop for SearchClip {
         }
     }
 }
-fn white_text_background(color: u32) -> u32 {
+pub(crate) fn relative_luminance(color: u32) -> f32 {
     let channel = |shift: u32| {
         let srgb = ((color >> shift) & 255) as f32 / 255.0;
         if srgb <= 0.04045 {
@@ -294,7 +294,10 @@ fn white_text_background(color: u32) -> u32 {
             ((srgb + 0.055) / 1.055).powf(2.4)
         }
     };
-    let luminance = channel(0) * 0.2126 + channel(8) * 0.7152 + channel(16) * 0.0722;
+    channel(0) * 0.2126 + channel(8) * 0.7152 + channel(16) * 0.0722
+}
+fn white_text_background(color: u32) -> u32 {
+    let luminance = relative_luminance(color);
     if luminance <= 0.179 {
         return color;
     }
@@ -755,20 +758,45 @@ unsafe fn rounded_fill(
                 GdipFillEllipse(graphics, brush, x, y, width, height);
             }
             Some(diameter) => {
-                let d = diameter.min(width).min(height);
-                let mut path = ptr::null_mut();
-                if GdipCreatePath(FillModeWinding, &mut path) == 0 {
-                    GdipAddPathArc(path, x, y, d, d, 180., 90.);
-                    GdipAddPathArc(path, x + width - d, y, d, d, 270., 90.);
-                    GdipAddPathArc(path, x + width - d, y + height - d, d, d, 0., 90.);
-                    GdipAddPathArc(path, x, y + height - d, d, d, 90., 90.);
-                    GdipClosePathFigure(path);
+                let path = rounded_path(x, y, width, height, diameter);
+                if !path.is_null() {
                     GdipFillPath(graphics, brush, path);
                     GdipDeletePath(path);
                 }
             }
         }
         GdipDeleteBrush(brush);
+    }
+    GdipDeleteGraphics(graphics);
+}
+unsafe fn rounded_path(x: f32, y: f32, width: f32, height: f32, diameter: f32) -> *mut GpPath {
+    let d = diameter.min(width).min(height);
+    let mut path = ptr::null_mut();
+    if d <= 0. || GdipCreatePath(FillModeWinding, &mut path) != 0 {
+        return ptr::null_mut();
+    }
+    GdipAddPathArc(path, x, y, d, d, 180., 90.);
+    GdipAddPathArc(path, x + width - d, y, d, d, 270., 90.);
+    GdipAddPathArc(path, x + width - d, y + height - d, d, d, 0., 90.);
+    GdipAddPathArc(path, x, y + height - d, d, d, 90., 90.);
+    GdipClosePathFigure(path);
+    path
+}
+unsafe fn tab_outline(dc: HDC, (x, y, width, height): (f32, f32, f32, f32), color: u32) {
+    let mut graphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let path = rounded_path(x + 0.5, y + 0.5, width - 1., height - 1., height - 1.);
+    if !path.is_null() {
+        let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
+        let mut pen = ptr::null_mut();
+        if GdipCreatePen1(argb, 1., UnitPixel, &mut pen) == 0 {
+            GdipDrawPath(graphics, pen, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
     }
     GdipDeleteGraphics(graphics);
 }
@@ -1064,55 +1092,32 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         } else {
             RemovePropW(item.hwndItem, TAB_HIGHLIGHTED);
         }
-        if artwork {
-            if tab_hover {
-                capsule_alpha(
-                    dc,
-                    tab.left + 1,
-                    tab.top + 2,
-                    width - 2,
-                    height,
-                    palette.tab_ink,
-                    34,
-                    true,
-                );
-            }
-            if selected {
-                let indicator = width.min(38);
-                capsule(
-                    dc,
-                    (tab.left + tab.right - indicator) / 2,
-                    tab.bottom - 4,
-                    indicator,
-                    2,
-                    palette.tab_ink,
-                );
-            }
-        } else if selected {
-            let border = crate::theme::mix(palette.selected, palette.selected_ink, 21);
-            let surface = if tab_hover {
-                crate::theme::mix(palette.selected, palette.selected_ink, 12)
-            } else {
-                palette.selected
+        if selected || tab_hover {
+            let bounds = (
+                (tab.left + 1) as f32,
+                (tab.top + 2) as f32,
+                (width - 2) as f32,
+                height as f32,
+            );
+            let ink = palette.tab_ink;
+            let light_ink =
+                (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
+            let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
+            let surface = match (selected, tab_hover) {
+                (true, true) => crate::theme::mix(palette.selected, neutral, 12),
+                (true, false) => palette.selected,
+                _ => crate::theme::mix(base, neutral, 22),
             };
-            capsule(dc, tab.left + 1, tab.top + 2, width - 2, height, border);
-            capsule(
+            rounded_fill(
                 dc,
-                tab.left + 2,
-                tab.top + 3,
-                width - 4,
-                height - 2,
+                bounds,
+                Some(height as f32),
                 surface,
+                if artwork { 204 } else { 255 },
             );
-        } else if tab_hover {
-            capsule(
-                dc,
-                tab.left + 1,
-                tab.top + 2,
-                width - 2,
-                height,
-                crate::theme::mix(base, palette.tab_ink, 17),
-            );
+            if selected {
+                tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
+            }
         }
     } else if artwork || field_glyph {
         if interacted {

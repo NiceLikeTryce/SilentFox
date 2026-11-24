@@ -443,7 +443,27 @@ impl Surface {
             bottom: y + side,
         };
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, crate::theme::current().panel_ink);
+        let title_top = y + (side - size.cy) / 2;
+        let mut luminance = 0.;
+        let mut samples = 0;
+        // Sample the scaled wallpaper where the glyphs will be painted.
+        for row in 0..3 {
+            for column in 0..7 {
+                let px = label.left + (2 * column + 1) * size.cx / 14;
+                let py = title_top + (2 * row + 1) * size.cy / 6;
+                let pixel = GetPixel(dc, px, py);
+                if pixel != CLR_INVALID {
+                    luminance += chrome::relative_luminance(pixel);
+                    samples += 1;
+                }
+            }
+        }
+        let background = if samples == 0 {
+            chrome::relative_luminance(crate::theme::current().panel)
+        } else {
+            luminance / samples as f32
+        };
+        SetTextColor(dc, if background <= 0.179 { 0x00ffffff } else { 0 });
         DrawTextW(
             dc,
             text.as_ptr(),

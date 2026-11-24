@@ -180,7 +180,9 @@ impl Icon {
                 30.
             } else if self == Self::Extensions {
                 31.
-            } else if matches!(self, Self::Close | Self::CloseWindow) {
+            } else if self == Self::Close {
+                56.
+            } else if self == Self::CloseWindow {
                 46.
             } else {
                 36.
