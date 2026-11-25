@@ -18,7 +18,7 @@ pub enum Screen {
 }
 pub struct Surface {
     pub screen: Cell<Screen>,
-    pub home: nwg::ExternCanvas,
+    pub native_page: nwg::ExternCanvas,
     pub category: Cell<usize>,
     pub filter: nwg::TextInput,
     search_clip: chrome::SearchClip,
@@ -86,13 +86,14 @@ fn saved_engine_matches_the_address_hint_and_search_destination() {
 }
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
-        let mut home = nwg::ExternCanvas::default();
+        let mut native_page = nwg::ExternCanvas::default();
         nwg::ExternCanvas::builder()
             .parent(Some(w))
             .flags(nwg::ExternCanvasFlags::NONE)
             .ex_flags(WS_EX_COMPOSITED | WS_EX_CONTROLPARENT)
-            .build(&mut home)?;
-        let search_clip = chrome::SearchClip::new(w, false)?;
+            .build(&mut native_page)?;
+        let parent = native_page.handle;
+        let search_clip = chrome::SearchClip::new(parent, false)?;
         let mut filter = Default::default();
         nwg::TextInput::builder()
             .parent(search_clip.handle())
@@ -102,7 +103,7 @@ impl Surface {
         let buttons = |names: &[&str]| {
             names
                 .iter()
-                .map(|s| chrome::button(w, s))
+                .map(|s| chrome::button(parent, s))
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(Self {
@@ -113,38 +114,40 @@ impl Surface {
             settings_offset: Cell::new(0),
             max_offset: Cell::new(0),
             tiles: (0..24)
-                .map(|_| chrome::button(home.handle, "Shortcut"))
+                .map(|_| chrome::button(parent, "Shortcut"))
                 .collect::<Result<Vec<_>, _>>()?,
-            add: chrome::button(home.handle, "Add shortcut")?,
-            customize: chrome::button(home.handle, "Customize")?,
-            weather: chrome::button(home.handle, "Set weather location")?,
-            home,
+            add: chrome::button(parent, "Add shortcut")?,
+            customize: chrome::button(parent, "Customize")?,
+            weather: chrome::button(parent, "Set weather location")?,
+            native_page,
             background: Default::default(),
             logo: Bitmap::cove_logo(),
             brand_y: Cell::new(0),
             search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
-            import: chrome::button(w, "Import browser data…")?,
+            import: chrome::button(parent, "Import browser data…")?,
         })
     }
     pub fn layout(&self, screen: Screen, w: i32, h: i32, top: i32, p: &Prefs, tiles: &[Shortcut]) {
         let previous = self.screen.replace(screen);
         let home = screen == Screen::Home;
         let settings = screen == Screen::Settings;
-        if !home && previous == Screen::Home {
-            self.home.set_visible(false);
+        if screen == Screen::Web && previous != Screen::Web {
+            self.native_page.set_visible(false);
         }
         self.customize.set_visible(home);
         self.weather.set_visible(home && p.show_weather);
-        if home {
+        if screen != Screen::Web {
             let size = (w.max(0) as u32, (h - top).max(0) as u32);
-            if self.home.position() != (0, top) {
-                self.home.set_position(0, top);
+            if self.native_page.position() != (0, top) {
+                self.native_page.set_position(0, top);
             }
-            if self.home.size() != size {
-                self.home.set_size(size.0, size.1);
+            if self.native_page.size() != size {
+                self.native_page.set_size(size.0, size.1);
             }
+        }
+        if home {
             self.customize.set_position(w - 56, (h - top - 56).max(2));
             self.customize.set_size(40, 40);
             self.weather.set_position(w - 212, 12);
@@ -201,14 +204,14 @@ impl Surface {
         for (i, b) in self.categories.iter().enumerate() {
             b.set_visible(settings);
             if settings {
-                b.set_position(8, top + 55 + i as i32 * 45);
+                b.set_position(8, 55 + i as i32 * 45);
                 b.set_size((nav - 16) as _, 38);
             }
         }
         self.filter.set_visible(settings);
         if settings {
             let width = (right - left).clamp(90, 245);
-            self.place_search(&self.filter, right - width, top + 12, width, 29, top);
+            self.place_search(right - width, 12, width, 29);
         }
         let term = self.filter.text().trim().to_lowercase();
         let matches = |i: usize| {
@@ -245,7 +248,7 @@ impl Surface {
                 if i == REMOVE_THEME {
                     b.set_enabled(p.active_theme().is_some());
                 }
-                b.set_position(left, top + 62 + row * 41);
+                b.set_position(left, 62 + row * 41);
                 b.set_size((right - left).max(90) as _, 35);
                 row += 1;
             }
@@ -253,12 +256,12 @@ impl Surface {
         self.import
             .set_visible(import && (offset..offset + available).contains(&position));
         if settings {
-            self.import.set_position(left, top + 65 + row * 41);
+            self.import.set_position(left, 65 + row * 41);
             self.import.set_size(192, 34);
         }
     }
-    pub fn reveal_home(&self) {
-        let hwnd = self.home.handle.hwnd().unwrap() as isize;
+    pub fn reveal_native_page(&self) {
+        let hwnd = self.native_page.handle.hwnd().unwrap() as isize;
         unsafe {
             let revealing = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0;
             if revealing {
@@ -283,27 +286,15 @@ impl Surface {
             );
         }
     }
-    fn place_search(
-        &self,
-        edit: &nwg::TextInput,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        canvas_top: i32,
-    ) {
+    fn place_search(&self, x: i32, y: i32, width: i32, height: i32) {
         let rect = RECT {
             left: x,
             top: y,
             right: x + width,
             bottom: y + height,
         };
-        self.search_clip.place(edit, rect);
-        self.search_bounds.set(Some(RECT {
-            top: rect.top - canvas_top,
-            bottom: rect.bottom - canvas_top,
-            ..rect
-        }));
+        self.search_clip.place(&self.filter, rect);
+        self.search_bounds.set(Some(rect));
     }
     fn search_rect(&self, px: impl Fn(i32) -> i32) -> Option<RECT> {
         let rect = self.search_bounds.get()?;
@@ -338,15 +329,11 @@ impl Surface {
         }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        if self.screen.get() == Screen::Home {
-            chrome::buffered(dc, r, |buffer| self.paint_contents(buffer, r, w));
-        } else {
-            self.paint_contents(dc, r, w);
-        }
+        chrome::buffered(dc, r, |buffer| self.paint_contents(buffer, r, w));
         EndPaint(h, &ps);
     }
     pub unsafe fn paint_home_behind(&self, control: isize, dc: isize, rect: RECT) {
-        let canvas = self.home.handle.hwnd().unwrap() as isize;
+        let canvas = self.native_page.handle.hwnd().unwrap() as isize;
         let mut backdrop: RECT = std::mem::zeroed();
         GetClientRect(canvas, &mut backdrop);
         MapWindowPoints(canvas, control, (&mut backdrop as *mut RECT).cast(), 2);

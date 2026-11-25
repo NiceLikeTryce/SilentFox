@@ -638,8 +638,8 @@ impl Browser {
         );
         self.panel.add.set_enabled(!self.installing.get());
         self.update_extension_switches();
-        if self.surface.screen.get() == Screen::Home {
-            self.surface.reveal_home();
+        if self.surface.screen.get() != Screen::Web {
+            self.surface.reveal_native_page();
         }
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
@@ -711,8 +711,8 @@ impl Browser {
         }
     }
     fn redraw(&self) {
-        let target = if self.surface.screen.get() == Screen::Home {
-            self.surface.home.handle
+        let target = if self.surface.screen.get() != Screen::Web {
+            self.surface.native_page.handle
         } else {
             self.canvas.handle
         };
@@ -1681,6 +1681,7 @@ impl Browser {
                     (3, "Choose background color…".into(), true),
                     (0, String::new(), false),
                     (4, weather.into(), true),
+                    (5, "Go to Themes".into(), true),
                 ],
             )
         };
@@ -1720,6 +1721,7 @@ impl Browser {
                 }
             }
             4 => self.edit_pref(|prefs| prefs.show_weather = !prefs.show_weather),
+            5 => self.open_theme_settings(),
             _ => {}
         }
     }
@@ -2023,23 +2025,49 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        let i = self
+        let existing = self
             .tabs
             .borrow()
             .iter()
             .position(|t| t.screen == Screen::Settings);
-        if let Some(i) = i {
-            self.switch_tab(i)
+        let index = if let Some(index) = existing {
+            index
         } else {
-            self.add_tab();
-            let mut t = self.tabs.borrow_mut();
-            t[self.active.get()].screen = Screen::Settings;
-            t[self.active.get()].button.set_text("Settings");
+            match self.append_tab(Screen::Settings) {
+                Ok(index) => index,
+                Err(error) => {
+                    self.message(&error.to_string());
+                    return;
+                }
+            }
+        };
+        if index == self.active.get() {
+            self.address.set_text("about:preferences");
+            self.window.set_text("Settings — Cove Native");
+            self.resize();
+            return;
         }
-        self.address.set_text("about:preferences");
-        self.window.set_text("Settings — Cove Native");
-        self.resize();
-        self.redraw();
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[index];
+            tab.button.set_text("Settings");
+            tab.state.address = "about:preferences".into();
+            tab.state.title = "Settings — Cove Native".into();
+        }
+        self.select_tab(index);
+    }
+    fn open_theme_settings(&self) {
+        if self.busy.get() {
+            return;
+        }
+        self.surface
+            .category
+            .set(personalize::GROUP[personalize::THEME]);
+        self.surface.settings_offset.set(0);
+        if !self.surface.filter.text().is_empty() {
+            self.surface.filter.set_text("");
+        }
+        self.open_settings();
     }
     fn shortcut_menu(&self, index: usize) {
         let Some(tile) = self.tiles().get(index).cloned() else {
@@ -2997,7 +3025,7 @@ struct BrowserWindow {
     app: Rc<Browser>,
     events: nwg::EventHandler,
     paint: nwg::RawEventHandler,
-    home_paint: nwg::RawEventHandler,
+    native_page_paint: nwg::RawEventHandler,
     toolbar: nwg::RawEventHandler,
     edit_frame: nwg::RawEventHandler,
     addon_search_frame: nwg::RawEventHandler,
@@ -3010,7 +3038,7 @@ impl Drop for BrowserWindow {
         nwg::unbind_event_handler(&self.events);
         for handler in [
             &self.paint,
-            &self.home_paint,
+            &self.native_page_paint,
             &self.toolbar,
             &self.edit_frame,
             &self.addon_search_frame,
@@ -3542,34 +3570,42 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             }
         })?;
     let a = app.clone();
-    let home_paint =
-        nwg::bind_raw_event_handler(&app.surface.home.handle, 0x10006, move |raw, msg, w, l| {
-            match msg {
-                WM_PAINT => {
-                    unsafe { a.surface.paint(raw as isize, a.window.size().0) };
-                    Some(0)
-                }
-                WM_ERASEBKGND => Some(1),
-                WM_COMMAND | WM_DRAWITEM => Some(unsafe {
-                    SendMessageW(a.window.handle.hwnd().unwrap() as isize, msg, w, l)
-                }),
-                _ => None,
+    let native_page_paint = nwg::bind_raw_event_handler(
+        &app.surface.native_page.handle,
+        0x10006,
+        move |raw, msg, w, l| match msg {
+            WM_PAINT => {
+                unsafe { a.surface.paint(raw as isize, a.window.size().0) };
+                Some(0)
             }
-        })?;
+            WM_ERASEBKGND => Some(1),
+            WM_COMMAND | WM_DRAWITEM | WM_CTLCOLOREDIT => {
+                Some(unsafe { SendMessageW(a.window.handle.hwnd().unwrap() as isize, msg, w, l) })
+            }
+            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Settings => {
+                let point = windows_sys::Win32::Foundation::POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                unsafe {
+                    a.surface
+                        .focus_search_at(raw as isize, a.window.size().0, point)
+                }
+                .then_some(0)
+            }
+            _ => None,
+        },
+    )?;
     let a = app.clone();
     let loading_since = Cell::new(None);
     let paint = nwg::bind_raw_event_handler(&app.canvas.handle, 0x10001, move |raw, msg, w, l| {
         let hwnd = raw as isize;
         match msg {
             WM_PAINT => {
-                if a.surface.screen.get() == Screen::Home {
+                if a.surface.screen.get() != Screen::Web {
                     unsafe {
                         windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
                     }
-                    return Some(0);
-                }
-                if a.surface.screen.get() != Screen::Web {
-                    unsafe { a.surface.paint(hwnd, a.window.size().0) };
                     return Some(0);
                 }
                 if a.is_manager() {
@@ -3665,13 +3701,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 a.redraw();
                 Some(0)
             }
-            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Settings => {
-                let point = windows_sys::Win32::Foundation::POINT {
-                    x: l as i16 as i32,
-                    y: (l >> 16) as i16 as i32,
-                };
-                unsafe { a.surface.focus_search_at(hwnd, a.window.size().0, point) }.then_some(0)
-            }
             WM_LBUTTONUP => {
                 if a.is_manager() || a.surface.screen.get() != Screen::Web {
                     return Some(0);
@@ -3724,15 +3753,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                 }
                 OnButtonClick if handle == a.panel.installed => a.open_extensions(),
-                OnButtonClick if handle == a.panel.themes => {
-                    a.open_settings();
-                    a.surface
-                        .category
-                        .set(personalize::GROUP[personalize::THEME]);
-                    a.surface.filter.set_text("");
-                    a.surface.settings_offset.set(0);
-                    a.resize();
-                }
+                OnButtonClick if handle == a.panel.themes => a.open_theme_settings(),
                 OnButtonClick if handle == a.panel.browse => {
                     a.open_catalog(cove_native::catalog::home())
                 }
@@ -3906,7 +3927,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         app,
         events,
         paint,
-        home_paint,
+        native_page_paint,
         toolbar,
         edit_frame,
         addon_search_frame,

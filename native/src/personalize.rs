@@ -209,9 +209,9 @@ impl Prefs {
 }
 pub const CATEGORIES: [&str; 5] = ["General", "Home", "Search", "Privacy & Security", "Themes"];
 pub const THEME: usize = 17;
-pub const IMPORT_THEME: usize = 18;
+pub const BROWSE_THEMES: usize = 18;
 pub const HOME_PAGE: usize = 19;
-pub const BROWSE_THEMES: usize = 21;
+pub const IMPORT_THEME: usize = 21;
 pub const REMOVE_THEME: usize = 22;
 pub const LABELS: [&str; 23] = [
     "Default zoom",
@@ -232,11 +232,11 @@ pub const LABELS: [&str; 23] = [
     "Microphone requests",
     "Notification requests",
     "Browser theme",
-    "Import Firefox theme…",
+    "Search Firefox themes",
     "Homepage",
     "Inline address autocomplete",
-    "Search Firefox themes",
-    "Remove active imported theme…",
+    "Import Firefox theme",
+    "Remove active imported theme",
 ];
 pub const GROUP: [usize; 23] = [
     0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,

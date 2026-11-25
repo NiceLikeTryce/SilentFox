@@ -332,7 +332,11 @@ pub struct SearchClip {
     paint: nwg::RawEventHandler,
 }
 impl SearchClip {
-    pub fn new(owner: &nwg::Window, draw_frame: bool) -> Result<Self, nwg::NwgError> {
+    pub fn new(
+        owner: impl Into<nwg::ControlHandle>,
+        draw_frame: bool,
+    ) -> Result<Self, nwg::NwgError> {
+        let owner = owner.into();
         let frame = if draw_frame {
             let mut frame = nwg::ExternCanvas::default();
             nwg::ExternCanvas::builder()
@@ -344,7 +348,7 @@ impl SearchClip {
             None
         };
         let mut clip = nwg::ExternCanvas::default();
-        let parent = frame.as_ref().map_or(owner.handle, |frame| frame.handle);
+        let parent = frame.as_ref().map_or(owner, |frame| frame.handle);
         nwg::ExternCanvas::builder()
             .parent(Some(parent))
             .ex_flags(WS_EX_CONTROLPARENT)
