@@ -58,6 +58,7 @@ const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
+const WM_CONFIRM_HTTP: u32 = WM_APP + 0x34;
 #[derive(Default)]
 struct TabState {
     address: String,
@@ -153,6 +154,8 @@ struct Browser {
     star: nwg::Button,
     proxy_button: nwg::Button,
     proxy_restart: RefCell<Option<silentfox::proxy::Config>>,
+    http_prompt_open: Cell<bool>,
+    pending_http_prompts: RefCell<std::collections::VecDeque<(u64, u64, Url)>>,
     extensions: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     bookmark_folders: RefCell<Vec<(String, nwg::Button)>>,
@@ -362,6 +365,8 @@ impl Browser {
             star,
             proxy_button,
             proxy_restart: Default::default(),
+            http_prompt_open: Cell::new(false),
+            pending_http_prompts: Default::default(),
             extensions,
             bookmarks: Default::default(),
             bookmark_folders: Default::default(),
@@ -856,7 +861,7 @@ impl Browser {
     }
     fn navigate(&self, url: Url, target: Option<usize>, assets: bool) {
         self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
-        if assets || target.is_some() {
+        if url.scheme() == "https" && (assets || target.is_some()) {
             self.native_navigate(url, target, assets);
             return;
         }
@@ -1063,6 +1068,7 @@ impl Browser {
             Event::Ready(..) | Event::ExtensionResult(..) => unreachable!(),
             Event::DocumentReady(i)
             | Event::Listing(i, _)
+            | Event::InsecureNavigation(i, ..)
             | Event::Changed(i)
             | Event::Favicon(i)
             | Event::Popup(i, ..)
@@ -1075,6 +1081,15 @@ impl Browser {
             .position(|t| t.web.as_ref().is_some_and(|w| w.id == id));
         let active = index == Some(self.active.get());
         match event {
+            Event::InsecureNavigation(id, navigation, address) => {
+                self.pending_http_prompts
+                    .borrow_mut()
+                    .push_back((id, navigation, address));
+                unsafe {
+                    // Let the WebView callback finish before the dialog starts a modal loop.
+                    PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_CONFIRM_HTTP, 0, 0);
+                }
+            }
             Event::Favicon(_) => {
                 if let Some(i) = index {
                     chrome::invalidate_tab(&self.tabs.borrow()[i].button);
@@ -1164,6 +1179,57 @@ impl Browser {
                 _ => {}
             },
             _ => {}
+        }
+    }
+    fn confirm_http(&self, id: u64, navigation: u64, address: Url) {
+        let Some(web) = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| tab.web.clone())
+            .find(|web| web.id == id)
+        else {
+            return;
+        };
+        if !web.awaiting_insecure(navigation, &address) {
+            return;
+        }
+        let allowed = if self.http_prompt_open.replace(true) {
+            false
+        } else {
+            let allowed = dialogs::confirm(
+                &self.window,
+                "Unencrypted HTTP page",
+                &format!("Are you sure you want to proceed?\r\n\r\n{}\r\n\r\nThis connection is not encrypted.", address),
+            );
+            self.http_prompt_open.set(false);
+            allowed
+        };
+        if web.resolve_insecure(navigation, &address, allowed) && !allowed {
+            let current = web.state().0;
+            let position = self.tabs.borrow().iter().position(|tab| {
+                tab.web.as_ref().is_some_and(|item| item.id == web.id)
+            });
+            if let Some(i) = position {
+                let active = i == self.active.get();
+                if matches!(current.as_str(), "" | "about:blank") {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let tab = &mut tabs[i];
+                    tab.button.set_text("Navigation canceled");
+                    tab.state.page = Page::message("Navigation canceled.");
+                    tab.state.address.clear();
+                    drop(tabs);
+                    if active {
+                        self.address.set_text("");
+                        self.message("Navigation canceled.");
+                    }
+                } else if active {
+                    self.address.set_text(&current);
+                }
+                if active {
+                    self.nav_buttons();
+                }
+            }
         }
     }
     fn native_navigate(&self, url: Url, target: Option<usize>, assets: bool) {
@@ -1304,6 +1370,7 @@ impl Browser {
                     version: preview.offer.version.clone(),
                     enabled: false,
                     folder: String::new(),
+                    registered_path: None,
                 };
                 let result = web.install_package(selection.folder, record, self.web_events.clone());
                 if let Err(e) = result {
@@ -1553,7 +1620,7 @@ impl Browser {
                 let input = input.trim();
                 if input.contains(['.', ':', '/'])
                     && !input.contains(char::is_whitespace)
-                    && silentfox::destination(input, None).is_ok_and(|typed| typed == url)
+                    && silentfox::web_destination(input, None).is_ok_and(|typed| typed == url)
                 {
                     self.remember_address_selection(&url);
                 }
@@ -1798,7 +1865,7 @@ impl Browser {
         }
     }
     fn remember_page_title(&self, url: &Url, title: &str) -> bool {
-        if url.scheme() != "https" || title.is_empty() || title == LOADING {
+        if !matches!(url.scheme(), "http" | "https") || title.is_empty() || title == LOADING {
             return false;
         }
         let title: String = title
@@ -1815,7 +1882,7 @@ impl Browser {
         true
     }
     fn remember(&self, u: &Url) {
-        if u.scheme() != "https" {
+        if !matches!(u.scheme(), "http" | "https") {
             return;
         }
         {
@@ -1855,7 +1922,7 @@ impl Browser {
                 .chain(choices.iter().map(|(url, _)| url.as_str()))
                 .take(4096)
             {
-                let Ok(address) = silentfox::destination(url, None) else {
+                let Ok(address) = silentfox::web_destination(url, None) else {
                     continue;
                 };
                 if !seen.insert(address.to_string()) {
@@ -3443,6 +3510,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         None
                     }
+                    WM_CONFIRM_HTTP => {
+                        let prompt = a.pending_http_prompts.borrow_mut().pop_front();
+                        if let Some((id, navigation, address)) = prompt {
+                            a.confirm_http(id, navigation, address);
+                        }
+                        Some(0)
+                    }
                     WM_REPAINT_RETURNED_WINDOW => {
                         repaint_pending.set(false);
                         if IsWindowVisible(raw as _) != 0 && IsIconic(raw as _) == 0 {
@@ -4368,6 +4442,20 @@ fn run() -> Result<(), nwg::NwgError> {
     Ok(())
 }
 fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--convert-addon")) {
+        let result = match (arguments.next(), arguments.next(), arguments.next(), arguments.next()) {
+            (Some(source), Some(output), companion, None) => webpackages::convert_package(
+                Path::new(&source), Path::new(&output), companion.as_deref().map(Path::new),
+            ),
+            _ => Err("Usage: --convert-addon <source.xpi> <output.xpi> [chromium.zip]".into()),
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run() {
         nwg::error_message("SilentFox", &error.to_string());
     }

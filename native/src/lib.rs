@@ -14,9 +14,18 @@ pub mod styling;
 
 /// Resolve an address-bar entry or a link from the displayed document.
 pub fn destination(input: &str, document: Option<&Url>) -> Result<Url, &'static str> {
+    web_destination(input, document).and_then(|url| {
+        (url.scheme() == "https")
+            .then_some(url)
+            .ok_or("Enter an HTTPS address.")
+    })
+}
+
+/// Resolve an address for a browser tab. Bare hosts still use HTTPS.
+pub fn web_destination(input: &str, document: Option<&Url>) -> Result<Url, &'static str> {
     let text = input.trim();
     if text.is_empty() || text.chars().any(char::is_control) || text.contains('\\') {
-        return Err("Enter a valid HTTPS address.");
+        return Err("Enter a valid web address.");
     }
     let parsed = if let Some(base) = document {
         base.join(text)
@@ -26,12 +35,12 @@ pub fn destination(input: &str, document: Option<&Url>) -> Result<Url, &'static 
         Url::parse(&format!("https://{text}"))
     };
     let url = parsed.map_err(|_| "Invalid address.")?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("Only HTTPS addresses without embedded credentials are allowed.");
+        return Err("Enter an HTTP or HTTPS address without embedded credentials.");
     }
     Ok(url)
 }
@@ -55,5 +64,19 @@ mod tests {
         ] {
             assert!(destination(unsafe_link, Some(&base)).is_err());
         }
+    }
+    #[test]
+    fn browser_addresses_allow_explicit_http_and_keep_https_as_the_default() {
+        assert_eq!(
+            web_destination("http://localhost:9050/a", None)
+                .unwrap()
+                .scheme(),
+            "http"
+        );
+        assert_eq!(
+            web_destination("localhost:9050/a", None).unwrap().scheme(),
+            "https"
+        );
+        assert!(web_destination("http://user:pass@example.com/", None).is_err());
     }
 }

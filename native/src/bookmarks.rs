@@ -346,11 +346,11 @@ pub fn read_library(path: &Path) -> io::Result<Library> {
             }
         } else {
             let mut b = if let Some(s) = v.as_str() {
-                Bookmark::from_url(&silentfox::destination(s, None).map_err(io::Error::other)?)
+                Bookmark::from_url(&silentfox::web_destination(s, None).map_err(io::Error::other)?)
             } else {
                 serde_json::from_value(v)?
             };
-            b.url = silentfox::destination(&b.url, None)
+            b.url = silentfox::web_destination(&b.url, None)
                 .map_err(io::Error::other)?
                 .to_string();
             library.entries.push(b);
@@ -569,7 +569,7 @@ fn from_chrome(source: &Path) -> io::Result<Vec<Bookmark>> {
 }
 fn entry(href: &str, title: &str, folders: &[String]) -> Option<Bookmark> {
     let u = Url::parse(href).ok()?;
-    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+    if crate::url_drop::parse(u.as_str()).is_none() {
         return None;
     }
     Some(Bookmark {

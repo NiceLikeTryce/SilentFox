@@ -18,6 +18,8 @@ pub struct Installed {
     pub version: String,
     pub enabled: bool,
     pub folder: String,
+    #[serde(default)]
+    pub registered_path: Option<PathBuf>,
 }
 fn store() -> Result<PathBuf, String> {
     std::env::current_exe()
@@ -50,6 +52,57 @@ pub fn set_bundled(on: bool) -> Result<(), String> {
 fn id_ok(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c))
 }
+fn installed(store: &Path) -> Vec<Installed> {
+    let Ok(directory) = fs::read_dir(store) else {
+        return Vec::new();
+    };
+    directory
+        .flatten()
+        .filter_map(|item| {
+            let path = item.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            let record: Installed = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            (id_ok(&record.id) && path.file_stem()? == record.id.as_str()).then_some(record)
+        })
+        .collect()
+}
+
+pub fn moved_packages() -> Vec<(Installed, PathBuf)> {
+    let Ok(store) = store() else {
+        return Vec::new();
+    };
+    installed(&store)
+        .into_iter()
+        .filter_map(|record| {
+            if !record.enabled
+                || !record.folder.starts_with("addon-")
+                || !safe_name(&record.folder)
+                || record.folder.contains('/')
+            {
+                return None;
+            }
+            let folder = store.join(&record.folder);
+            (record.registered_path.as_ref() != Some(&folder)
+                && folder.join("manifest.json").is_file())
+            .then_some((record, folder))
+        })
+        .collect()
+}
+
+pub fn remember_move(record: &Installed, old_id: &str) -> Result<(), String> {
+    remember(record)?;
+    if old_id != record.id && id_ok(old_id) {
+        let store = store()?;
+        fs::rename(
+            store.join(format!("{old_id}.json")),
+            store.join(format!("{old_id}.relocated")),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 pub fn remember(record: &Installed) -> Result<(), String> {
     if !id_ok(&record.id) {
         return Err("Invalid browser extension ID.".into());
@@ -64,31 +117,19 @@ pub fn remember(record: &Installed) -> Result<(), String> {
     Ok(())
 }
 pub fn entries() -> Vec<Entry> {
-    let mut rows = Vec::new();
-    if let Ok(dir) = store().and_then(|p| fs::read_dir(p).map_err(|e| e.to_string())) {
-        for item in dir.flatten() {
-            let path = item.path();
-            if path.extension().is_some_and(|s| s == "json") {
-                if let Some(rec) = fs::read(&path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Installed>(&b).ok())
-                    .filter(|r| {
-                        id_ok(&r.id) && path.file_stem().is_some_and(|s| s == r.id.as_str())
-                    })
-                {
-                    rows.push(Entry {
-                        key: format!("engine:{}", rec.id),
-                        id: rec.guid,
-                        name: rec.name,
-                        version: rec.version,
-                        status: "SilentFox web tabs".into(),
-                        enabled: rec.enabled,
-                    });
-                }
-            }
-        }
-    }
-    rows
+    store()
+        .ok()
+        .into_iter()
+        .flat_map(|store| installed(&store))
+        .map(|rec| Entry {
+            key: format!("engine:{}", rec.id),
+            id: rec.guid,
+            name: rec.name,
+            version: rec.version,
+            status: "SilentFox web tabs".into(),
+            enabled: rec.enabled,
+        })
+        .collect()
 }
 pub struct OptionsPage {
     runtime_id: Option<String>, // Bundled uBlock gets its ID when the web controller starts.
@@ -168,11 +209,15 @@ pub fn options_page(row: &Entry) -> Option<OptionsPage> {
     None
 }
 pub const UBO: &str = "uBlock0@raymondhill.net";
+const HIDE_SHORTS: &str = "{88ebde3a-4581-4c6b-8019-2a05a9e3e938}";
 pub fn active_ubo() -> Option<String> {
-    entries()
+    let store = store().ok()?;
+    installed(&store)
         .into_iter()
-        .find(|e| e.id == UBO && e.enabled)
-        .and_then(|e| e.key.strip_prefix("engine:").map(str::to_owned))
+        .find(|e| {
+            e.guid == UBO && e.enabled && e.registered_path.as_ref() == Some(&store.join(&e.folder))
+        })
+        .map(|e| e.id)
 }
 pub fn remove_bundled() -> Result<(), String> {
     fs::write(store()?.with_file_name("ublock.removed"), b"removed\n").map_err(|e| e.to_string())
@@ -373,6 +418,10 @@ fn safe_name(name: &str) -> bool {
 }
 pub fn prepare(path: &Path, manifest: &Value, prefix: &str) -> Result<TempDir, String> {
     let dir = store()?;
+    prepare_in(&dir, path, manifest, prefix)
+}
+
+fn prepare_in(dir: &Path, path: &Path, manifest: &Value, prefix: &str) -> Result<TempDir, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = tempfile::Builder::new()
         .prefix("addon-")
@@ -420,6 +469,173 @@ pub fn prepare(path: &Path, manifest: &Value, prefix: &str) -> Result<TempDir, S
     )
     .map_err(|e| e.to_string())?;
     Ok(tmp)
+}
+
+pub fn adapt_package(guid: &str, version: &str, folder: &Path) -> Result<(), String> {
+    if guid != HIDE_SHORTS || version != "1.11.0" {
+        return Ok(());
+    }
+    // Preserve the publisher's settings and use the Chromium signatures for tab events.
+    for (relative, changes) in [
+        (
+            "src/background/background.js",
+            &[
+                ("{ ...settings, loadReplace: true}", "settings"),
+                (
+                    "chrome.tabs.onUpdated.addListener(onTabUpdated, {",
+                    "chrome.tabs.onUpdated.addListener(onTabUpdated); /*",
+                ),
+                (r#"urls: ["https://*.youtube.com/shorts/*"] });"#, "*/"),
+            ][..],
+        ),
+        (
+            "src/main.js",
+            &[
+                (
+                    "active = value.hideYTShortsHome;",
+                    "active = value.hideYTShortsHome ?? true;",
+                ),
+                (
+                    "active = value.hideYTShortsVideosOnSubscriptionPage;",
+                    "active = value.hideYTShortsVideosOnSubscriptionPage ?? true;",
+                ),
+                (
+                    "active = value.hideYTShortsVideosOnSearchPage;",
+                    "active = value.hideYTShortsVideosOnSearchPage ?? true;",
+                ),
+                (
+                    "active = value.hideYTShortsVideosOnChannelPage;",
+                    "active = value.hideYTShortsVideosOnChannelPage ?? true;",
+                ),
+            ][..],
+        ),
+    ] {
+        let path = folder.join(relative);
+        let original = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let modified = changes
+            .iter()
+            .fold(original.clone(), |code, (before, after)| {
+                code.replace(before, after)
+            });
+        if modified != original {
+            let mut swap = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+                .map_err(|error| error.to_string())?;
+            swap.write_all(modified.as_bytes())
+                .map_err(|error| error.to_string())?;
+            swap.persist(path)
+                .map_err(|error| error.error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn archive_manifest(source: &Path) -> Result<(String, Value), String> {
+    let mut zip = ZipArchive::new(File::open(source).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let entry = zip
+        .file_names()
+        .find(|name| name.rsplit('/').next() == Some("manifest.json") && name.split('/').count() <= 2)
+        .ok_or("No package manifest found.")?
+        .to_owned();
+    let manifest =
+        member(&mut zip, &entry, 512 * 1024).ok_or("Invalid or oversized package manifest.")?;
+    let value = serde_json::from_str(&manifest).map_err(|error| error.to_string())?;
+    Ok((
+        entry.strip_suffix("manifest.json").unwrap().to_owned(),
+        value,
+    ))
+}
+
+pub fn convert_package(
+    source: &Path,
+    output: &Path,
+    companion: Option<&Path>,
+) -> Result<(), String> {
+    let (_, original) = archive_manifest(source)?;
+    let guid = original
+        .pointer("/browser_specific_settings/gecko/id")
+        .or_else(|| original.pointer("/applications/gecko/id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let version = original["version"]
+        .as_str()
+        .ok_or("Missing extension version.")?;
+    let (package, prefix, manifest) = if let Some(companion) = companion {
+        let (prefix, mut manifest) = archive_manifest(companion)?;
+        if manifest["name"] != original["name"]
+            || manifest["version"].as_str() != Some(version)
+            || !matches!(manifest["manifest_version"].as_u64(), Some(2 | 3))
+            || manifest.get("browser_specific_settings").is_some()
+            || manifest.get("experiment_apis").is_some()
+        {
+            return Err("The Chromium companion must come from the same publisher and match the extension name and version.".into());
+        }
+        if guid == UBO && version == "1.77.0" {
+            use sha2::{Digest, Sha256};
+            let mut file = File::open(companion).map_err(|error| error.to_string())?;
+            if file.metadata().map_err(|error| error.to_string())?.len() != 6225338 {
+                return Err("The uBlock Origin archive size does not match the official Chromium 1.77.0 release.".into());
+            }
+            let mut hash = Sha256::new();
+            io::copy(&mut file, &mut hash).map_err(|error| error.to_string())?;
+            if format!("{:x}", hash.finalize())
+                != "914f33995161f6c931a07390cd8d5985bf23f10299369c642a8bfb8e298ec8ab"
+            {
+                return Err("The uBlock Origin archive checksum does not match the official Chromium 1.77.0 release.".into());
+            }
+        }
+        manifest
+            .as_object_mut()
+            .ok_or("Invalid extension manifest.")?
+            .remove("update_url");
+        (companion, prefix, manifest)
+    } else {
+        let manifest = web_manifest(source).ok_or(
+            "This package uses APIs SilentFox cannot convert. Supply the publisher's matching Chromium release with -ChromiumBuild.",
+        )?;
+        (source, String::new(), manifest)
+    };
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let folder = prepare_in(parent, package, &manifest, &prefix)?;
+    adapt_package(guid, version, folder.path())?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipWriter::new(file.as_file_mut());
+    pack_directory(&mut archive, folder.path(), folder.path())
+        .map_err(|error| error.to_string())?;
+    archive.finish().map_err(|error| error.to_string())?;
+    file.persist_noclobber(output)
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+fn pack_directory(
+    archive: &mut zip::ZipWriter<&mut File>,
+    root: &Path,
+    dir: &Path,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            pack_directory(archive, root, &path)?;
+        } else {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            archive.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )?;
+            io::copy(&mut File::open(&path)?, archive)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

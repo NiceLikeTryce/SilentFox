@@ -655,8 +655,8 @@ impl Manager {
                 self.changed(|lib| lib.rename_folder(path, name));
             }
             [Row::Bookmark(old)] => {
-                let Ok(url) = silentfox::destination(self.fields[1].text().trim(), None) else {
-                    self.error("Enter a valid HTTPS address.");
+                let Ok(url) = silentfox::web_destination(self.fields[1].text().trim(), None) else {
+                    self.error("Enter a valid HTTP or HTTPS address.");
                     return;
                 };
                 let title = self.fields[0].text();

@@ -795,7 +795,7 @@ pub fn shortcut(
     let h = nwg::full_bind_event_handler(&w.handle, move |ev, _, c| match ev {
         nwg::Event::OnWindowClose => d.set(true),
         nwg::Event::OnButtonClick if c == cancel => d.set(true),
-        nwg::Event::OnButtonClick if c == ok => match silentfox::destination(&url.text(), None) {
+        nwg::Event::OnButtonClick if c == ok => match silentfox::web_destination(&url.text(), None) {
             Ok(u) => {
                 let n = name.text();
                 *r.borrow_mut() = Some(Shortcut {
@@ -821,7 +821,7 @@ pub fn shortcut(
 }
 pub fn homepage(owner: &nwg::Window, current: &str) -> Result<Option<url::Url>, nwg::NwgError> {
     text_entry(owner, "Homepage URL", "https://", current, "Save", |text| {
-        crate::url_drop::parse(text).ok_or("Enter a valid HTTPS URL.")
+        crate::url_drop::parse(text).ok_or("Enter a valid HTTP or HTTPS URL.")
     })
 }
 pub fn text_entry<T: 'static>(

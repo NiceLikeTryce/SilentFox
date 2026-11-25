@@ -112,7 +112,7 @@ impl Prefs {
                         .is_some_and(|url| crate::url_drop::parse(url).is_none())
                     || p.shortcuts
                         .iter()
-                        .any(|s| silentfox::destination(&s.url, None).is_err())
+                        .any(|s| silentfox::web_destination(&s.url, None).is_err())
                 {
                     return Err(io::Error::other("Invalid SilentFox settings."));
                 }

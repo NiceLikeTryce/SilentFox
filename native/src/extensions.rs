@@ -110,7 +110,7 @@ impl Addons {
             return destination(&template.replace("{searchTerms}", &query), None)
                 .map_err(str::to_owned);
         }
-        destination(input, None).map_err(str::to_owned)
+        crate::web_destination(input, None).map_err(str::to_owned)
     }
     pub fn install(&mut self, path: &Path) -> Result<String, String> {
         self.install_package(path, false)

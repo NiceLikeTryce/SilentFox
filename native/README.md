@@ -8,7 +8,9 @@ For a single-executable release, set `SILENTFOX_RELEASE_PROXY_URL` to the author
 
 Switching relaunches SilentFox and reloads the open tabs. The lightweight external video player is unavailable while the proxy is on.
 
-Normal HTTPS tabs embed the installed Microsoft Edge WebView2 runtime inside the Rust window. Pages run their own HTML, CSS, JavaScript, media and sign-in flows. Each open site tab has a live web view. Tabs share one environment and a private SilentFox-specific profile at `silentfox-web-profile` beside the executable. Site cookies and logins can persist there. Hidden tabs request a lower memory budget. Closing the last web tab releases the controllers and the environment.
+The address bar defaults to HTTPS. Enter an explicit `http://` address to access an unencrypted page. SilentFox asks for confirmation before sending the request, including when a site redirects to HTTP. The lightweight reader uses HTTPS.
+
+Normal web tabs embed the installed Microsoft Edge WebView2 runtime inside the Rust window. Pages run their own HTML, CSS, JavaScript, media and sign-in flows. Each open site tab has a live web view. Tabs share one environment and a private SilentFox-specific profile at `silentfox-web-profile` beside the executable. Site cookies and logins can persist there. Hidden tabs request a lower memory budget. Closing the last web tab releases the controllers and the environment.
 
 The start page, bookmarks and extension catalog use the native UI. The browser menu also opens the current address in a lightweight reader tab. The reader uses the original Rust engine and the limitations described below.
 
@@ -20,13 +22,15 @@ Open **My extensions** with the puzzle button, **Ctrl+Shift+A** or `about:addons
 
 Installs, switches and removals apply to the SilentFox profile. The manager also lists existing reader packages. It does not read the old Firefox Edition profile or launch Gecko.
 
+`Convert-SilentFoxAddon.ps1 -Source addon.xpi -Output addon-silentfox.xpi` packages supported Firefox add-ons for SilentFox. For an add-on that needs Firefox-only APIs, pass a matching publisher release with `-ChromiumBuild browser-build.zip`. In particular, uBlock Origin 1.77.0 uses the verified Chromium archive from the same release. The converter runs offline and does not start a browser engine. It rejects unsupported Firefox-only manifests without a companion build. The browser restores registrations for enabled managed extensions when their installation folder moves.
+
 ## Lightweight reader
 
 The square window button and a double-click on the empty tab strip maximize or restore the window within the monitor’s work area. **F11** enters full screen. **Esc** restores the previous window placement. Middle-clicking a tab closes it. Closing the last tab closes its window.
 
 New tabs show local shortcuts. Use a tile’s menu to pin, edit or dismiss it, or drag to rearrange. The address bar completes local bookmarks, recent session addresses and shortcuts. Press **Enter** to visit the completion or search with the selected search engine.
 
-**Menu → Settings** opens the native General, Home, Search, and Privacy & Security panels. Changes persist beside the executable in `silentfox-settings.json`. **Menu → Bookmarks → Import Firefox bookmarks** can read a detected Firefox profile or a selected HTML export. SilentFox keeps HTTPS bookmarks, including their titles and folder paths. Use **Show all bookmarks** to search the library. Private windows use WebView2 InPrivate and SilentFox’s native network filters.
+**Menu → Settings** opens the native General, Home, Search, and Privacy & Security panels. Changes persist beside the executable in `silentfox-settings.json`. **Menu → Bookmarks → Import Firefox bookmarks** can read a detected Firefox profile or a selected HTML export. SilentFox keeps HTTP and HTTPS bookmarks, including their titles and folder paths. Use **Show all bookmarks** to search the library. Private windows use WebView2 InPrivate and SilentFox’s native network filters.
 
 The black tab strip doubles as the draggable window title bar. Use the star or **Ctrl+D** to save or remove the current page. Saved links appear on the bookmarks bar and persist in `silentfox-bookmarks.json` beside the executable. The **Bookmarks** menu includes links that do not fit on the bar.
 

@@ -35,11 +35,10 @@ pub enum Destination {
 
 pub fn parse(text: &str) -> Option<Url> {
     let text = text.trim();
-    let url = Url::parse(text).ok()?;
-    if url.scheme() != "https" {
+    if !text.contains("://") {
         return None;
     }
-    silentfox::destination(text, None).ok()
+    silentfox::web_destination(text, None).ok()
 }
 
 fn position(app: &Browser, point: POINT) -> Option<Destination> {

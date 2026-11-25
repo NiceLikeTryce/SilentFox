@@ -29,6 +29,7 @@ pub enum Event {
     Changed(u64),
     Favicon(u64),
     DocumentReady(u64),
+    InsecureNavigation(u64, u64, Url),
     Popup(
         u64,
         ICoreWebView2NewWindowRequestedEventArgs,
@@ -60,12 +61,14 @@ pub struct Tab {
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
+    http: Rc<RefCell<HttpNavigation>>,
     pub full_ubo: bool,
     youtube_startup_check: bool,
     pub extension_id: Option<String>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
+        self.http.borrow_mut().visit.take();
         let _ = unsafe { self.controller.Close() };
     }
 }
@@ -112,6 +115,46 @@ fn https(s: &str) -> Option<Url> {
         && u.username().is_empty()
         && u.password().is_none())
     .then_some(u)
+}
+
+#[derive(Default)]
+struct HttpNavigation {
+    visit: Option<HttpVisit>,
+    allowed_origin: Option<url::Origin>,
+    step: Option<isize>,
+    retry_url: Option<Url>,
+}
+
+struct HttpVisit {
+    id: u64,
+    address: Url,
+    request_url: Url,
+    allowed: bool,
+    retry: Option<isize>,
+    requests: Vec<HeldRequest>,
+}
+
+struct HeldRequest {
+    args: ICoreWebView2WebResourceRequestedEventArgs,
+    defer: ICoreWebView2Deferral,
+    deny: Option<ICoreWebView2WebResourceResponse>,
+}
+
+impl HeldRequest {
+    fn allow(mut self) {
+        self.deny = None;
+    }
+}
+
+impl Drop for HeldRequest {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(response) = self.deny.take() {
+                let _ = self.args.SetResponse(&response);
+            }
+            let _ = self.defer.Complete();
+        }
+    }
 }
 // On a cold profile, YouTube can receive its first player response before uBO
 // registers its document-start filters. Wait on the extension's own page and
@@ -182,6 +225,7 @@ impl Opening {
                         options_url: Default::default(),
                         ubo_start: Default::default(),
                         permission_blocks: Default::default(),
+                        http: Default::default(),
                         full_ubo: false,
                         youtube_startup_check: false,
                         extension_id: None,
@@ -219,6 +263,70 @@ impl Opening {
         }
     }
     fn finish_extension(
+        self: &Rc<Self>,
+        tab: Tab,
+        loaded: Option<Option<String>>,
+    ) -> windows::core::Result<()> {
+        if loaded.is_none() && !crate::private_window() {
+            let moved = crate::webpackages::moved_packages();
+            if !moved.is_empty() {
+                if let Ok(profile) = unsafe {
+                    tab.core
+                        .cast::<ICoreWebView2_13>()
+                        .and_then(|core| core.Profile())
+                        .and_then(|profile| profile.cast::<ICoreWebView2Profile7>())
+                } {
+                    return self.restore_packages(tab, profile, moved);
+                }
+            }
+        }
+        self.finish_registered(tab, loaded)
+    }
+
+    fn restore_packages(
+        self: &Rc<Self>,
+        tab: Tab,
+        profile: ICoreWebView2Profile7,
+        mut moved: Vec<(crate::webpackages::Installed, std::path::PathBuf)>,
+    ) -> windows::core::Result<()> {
+        let Some((mut record, path)) = moved.pop() else {
+            return self.finish_registered(tab, None);
+        };
+        let _ = crate::webpackages::adapt_package(&record.guid, &record.version, &path);
+        let slot = Rc::new(RefCell::new(Some((tab, moved))));
+        let continuation = slot.clone();
+        let opening = self.clone();
+        let next_profile = profile.clone();
+        let folder = HSTRING::from(path.as_os_str());
+        let callback =
+            ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                let Some((tab, moved)) = continuation.borrow_mut().take() else {
+                    return Ok(());
+                };
+                if let Some(ext) = ext.filter(|_| hr.is_ok()) {
+                    let previous =
+                        std::mem::replace(&mut record.id, unsafe { text(|p| ext.Id(p)) });
+                    record.registered_path = Some(path);
+                    let mut enabled = BOOL::default();
+                    let _ = unsafe { ext.IsEnabled(&mut enabled) };
+                    if enabled.as_bool() {
+                        let _ = crate::webpackages::remember_move(&record, &previous);
+                    }
+                }
+                if let Err(error) = opening.restore_packages(tab, next_profile, moved) {
+                    opening.fail(error);
+                }
+                Ok(())
+            }));
+        if unsafe { profile.AddBrowserExtension(&folder, &callback) }.is_err() {
+            if let Some((tab, moved)) = slot.borrow_mut().take() {
+                return self.restore_packages(tab, profile, moved);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_registered(
         self: &Rc<Self>,
         tab: Tab,
         loaded: Option<Option<String>>,
@@ -564,6 +672,7 @@ impl Tab {
         let dashboard = self.dashboard();
         let options_url = self.options_url.clone();
         let startup = self.ubo_start.clone();
+        let http_navigation = self.http.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let action_events = events.clone();
@@ -578,6 +687,10 @@ impl Tab {
                             return Ok(());
                         }
                         startup.borrow_mut().take();
+                        let mut http = http_navigation.borrow_mut();
+                        let step = http.step.take();
+                        let retry_url = http.retry_url.take();
+                        http.visit.take();
                         if let Some(target) = https(&s).filter(|u| {
                             silentfox::catalog::is_listing(u)
                                 && u.query() == Some("silentfox-action=install")
@@ -596,6 +709,40 @@ impl Tab {
                                     current.set_fragment(None);
                                     action_events.borrow().post(Event::Listing(id, current));
                                 }
+                            }
+                            return Ok(());
+                        }
+                        if let Some(address) =
+                            crate::url_drop::parse(&s).filter(|url| url.scheme() == "http")
+                        {
+                            if native_filtering && filters.borrow().blocked(&address) {
+                                a.SetCancel(true)?;
+                                return Ok(());
+                            }
+                            let mut navigation_id = 0;
+                            a.NavigationId(&mut navigation_id)?;
+                            let allowed = retry_url.as_ref() == Some(&address);
+                            let retry = if allowed { None } else { step };
+                            if retry.is_some() {
+                                // A history entry can be restored without a network request.
+                                a.SetCancel(true)?;
+                            }
+                            let mut request_url = address.clone();
+                            request_url.set_fragment(None);
+                            http.visit = Some(HttpVisit {
+                                id: navigation_id,
+                                address: address.clone(),
+                                request_url,
+                                allowed,
+                                retry,
+                                requests: Vec::new(),
+                            });
+                            if !allowed {
+                                action_events.borrow().post(Event::InsecureNavigation(
+                                    id,
+                                    navigation_id,
+                                    address,
+                                ));
                             }
                             return Ok(());
                         }
@@ -626,7 +773,10 @@ impl Tab {
                     let mut user = BOOL::default();
                     a.IsUserInitiated(&mut user)?;
                     let s = text(|p| a.Uri(p));
-                    if user.as_bool() && (s.is_empty() || s == "about:blank" || https(&s).is_some())
+                    if user.as_bool()
+                        && (s.is_empty()
+                            || s == "about:blank"
+                            || crate::url_drop::parse(&s).is_some())
                     {
                         let d = a.GetDeferral()?;
                         signal.borrow().post(Event::Popup(id, a, d));
@@ -672,14 +822,17 @@ impl Tab {
             })),
             &mut token,
         )?;
-        if self.full_ubo {
-            return Ok(());
-        }
+        let native_filtering = !self.full_ubo;
         core.AddWebResourceRequestedFilter(
-            windows::core::w!("*"),
+            if native_filtering {
+                windows::core::w!("*")
+            } else {
+                windows::core::w!("http://*")
+            },
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         )?;
         let env = self.env.clone();
+        let http = self.http.clone();
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |v, a| {
                 if let (Some(v), Some(a)) = (v, a) {
@@ -687,24 +840,73 @@ impl Tab {
                     let uri = text(|p| req.Uri(p));
                     let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
                     a.ResourceContext(&mut context)?;
-                    let blocked = if let Some(u) = https(&uri) {
-                        let src = https(&text(|p| v.Source(p))).unwrap_or_else(|| u.clone());
-                        let kind = match context {
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
-                            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
-                            _ => "other",
-                        };
-                        let f = addons.borrow();
-                        f.host_blocked(&u) || f.network_blocked(&u, &src, kind)
-                    } else {
-                        uri.starts_with("http:")
-                    };
+                    let address = crate::url_drop::parse(&uri);
+                    if uri.starts_with("http:") {
+                        let mut http = http.borrow_mut();
+                        let document = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+                        let nested_frame = document
+                            && req.Headers().is_ok_and(|headers| {
+                                matches!(
+                                    text(|p| headers
+                                        .GetHeader(windows::core::w!("Sec-Fetch-Dest"), p))
+                                    .as_str(),
+                                    "iframe" | "frame"
+                                )
+                            });
+                        let top_document = document && !nested_frame;
+                        let permitted = address.as_ref().is_some_and(|u| {
+                            if top_document {
+                                http.visit
+                                    .as_ref()
+                                    .is_some_and(|visit| visit.allowed && visit.request_url == *u)
+                            } else {
+                                crate::url_drop::parse(&text(|p| v.Source(p))).is_some_and(
+                                    |source| http.allowed_origin.as_ref() == Some(&source.origin()),
+                                )
+                            }
+                        });
+                        if !permitted {
+                            let deny = env.CreateWebResourceResponse(
+                                None,
+                                204,
+                                windows::core::w!("No Content"),
+                                windows::core::w!("Cache-Control: no-store\r\nContent-Length: 0"),
+                            )?;
+                            if let Some(visit) = http.visit.as_mut().filter(|visit| {
+                                !visit.allowed
+                                    && visit.retry.is_none()
+                                    && top_document
+                                    && address.as_ref() == Some(&visit.request_url)
+                            }) {
+                                visit.requests.push(HeldRequest {
+                                    args: a.clone(),
+                                    defer: a.GetDeferral()?,
+                                    deny: Some(deny),
+                                });
+                            } else {
+                                a.SetResponse(&deny)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let blocked = native_filtering
+                        && address.is_some_and(|u| {
+                            let src = crate::url_drop::parse(&text(|p| v.Source(p)))
+                                .unwrap_or_else(|| u.clone());
+                            let kind = match context {
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+                                _ => "other",
+                            };
+                            let f = addons.borrow();
+                            f.host_blocked(&u) || f.network_blocked(&u, &src, kind)
+                        });
                     if blocked {
                         let denied = env.CreateWebResourceResponse(
                             None,
@@ -794,6 +996,7 @@ impl Tab {
         self.navigate(&url)
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
+        self.http.borrow_mut().step = None;
         self.ubo_start.borrow_mut().take();
         if self.youtube_startup_check
             && url.scheme() == "https"
@@ -862,6 +1065,7 @@ impl Tab {
                         result(ext.IsEnabled(&mut enabled))?;
                         record.enabled = enabled.as_bool();
                         let installed = folder.keep();
+                        record.registered_path = Some(installed.clone());
                         record.folder = installed
                             .file_name()
                             .unwrap()
@@ -1120,12 +1324,62 @@ impl Tab {
         }
     }
     pub fn step(&self, d: isize) {
+        self.http.borrow_mut().step = Some(d);
+        if self.perform_step(d).is_err() {
+            self.http.borrow_mut().step = None;
+        }
+    }
+    fn perform_step(&self, d: isize) -> windows::core::Result<()> {
         unsafe {
-            let _ = match d {
+            match d {
                 -1 => self.core.GoBack(),
                 1 => self.core.GoForward(),
                 _ => self.core.Reload(),
-            };
+            }
         }
+    }
+    pub fn awaiting_insecure(&self, id: u64, address: &Url) -> bool {
+        self.http
+            .borrow()
+            .visit
+            .as_ref()
+            .is_some_and(|visit| !visit.allowed && visit.id == id && &visit.address == address)
+    }
+    pub fn resolve_insecure(&self, id: u64, address: &Url, allow: bool) -> bool {
+        let retry;
+        let requests;
+        {
+            let mut http = self.http.borrow_mut();
+            let Some(visit) = http
+                .visit
+                .as_mut()
+                .filter(|visit| visit.id == id && &visit.address == address)
+            else {
+                return false;
+            };
+            if !allow {
+                let rejected = http.visit.take();
+                drop(http);
+                let _ = unsafe { self.core.Stop() };
+                drop(rejected);
+                return true;
+            }
+            visit.allowed = true;
+            requests = std::mem::take(&mut visit.requests);
+            retry = visit.retry.take();
+            http.allowed_origin = Some(address.origin());
+            if retry.is_some() {
+                http.retry_url = Some(address.clone());
+            }
+        }
+        for request in requests {
+            request.allow();
+        }
+        if let Some(step) = retry {
+            if self.perform_step(step).is_err() {
+                self.http.borrow_mut().retry_url.take();
+            }
+        }
+        true
     }
 }
