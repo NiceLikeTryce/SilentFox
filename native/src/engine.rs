@@ -1,7 +1,8 @@
+use crate::home_page::Bitmap;
 use cove_native::extensions::Addons;
 use std::result::Result;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
     sync::{
@@ -13,7 +14,10 @@ use url::Url;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
-    Win32::Foundation::{HWND, RECT},
+    Win32::{
+        Foundation::{HWND, RECT},
+        System::Com::IStream,
+    },
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -23,6 +27,7 @@ pub enum Event {
     Ready(u64, Result<Rc<Tab>, String>),
     Listing(u64, Url),
     Changed(u64),
+    Favicon(u64),
     DocumentReady(u64),
     Fullscreen(u64, bool),
     Popup(
@@ -52,6 +57,7 @@ pub struct Tab {
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
     presentable: std::cell::Cell<bool>,
+    favicon: Rc<RefCell<Option<Rc<Bitmap>>>>,
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
@@ -74,6 +80,30 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
         CoTaskMemPWSTR::from(p).to_string()
     } else {
         String::new()
+    }
+}
+
+fn decode_favicon(stream: &IStream) -> Option<Bitmap> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let mut count = 0;
+        unsafe {
+            stream.Read(
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                Some(&mut count),
+            )
+        }
+        .ok()
+        .ok()?;
+        if count == 0 {
+            return Bitmap::tab_favicon(&bytes);
+        }
+        if bytes.len() + count as usize > 128 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.get(..count as usize)?);
     }
 }
 fn https(s: &str) -> Option<Url> {
@@ -149,6 +179,7 @@ impl Opening {
                         core,
                         controller,
                         presentable: std::cell::Cell::new(false),
+                        favicon: Default::default(),
                         options_url: Default::default(),
                         ubo_start: Default::default(),
                         permission_blocks: Default::default(),
@@ -413,6 +444,7 @@ impl Tab {
             s.SetIsGeneralAutofillEnabled(false)?;
         }
         let mut token = 0;
+        self.track_favicon();
         let blocks = self.permission_blocks.clone();
         core.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -691,6 +723,47 @@ impl Tab {
     pub fn runtime_version(&self) -> String {
         unsafe { text(|p| self.env.BrowserVersionString(p)) }
     }
+    fn track_favicon(&self) {
+        let Ok(core) = self.core.cast::<ICoreWebView2_15>() else {
+            return;
+        };
+        let favicon = self.favicon.clone();
+        let events = self.events.clone();
+        let revision = Rc::new(Cell::new(0u64));
+        let id = self.id;
+        let handler = FaviconChangedEventHandler::create(Box::new(move |core, _| {
+            let Some(core) = core.and_then(|core| core.cast::<ICoreWebView2_15>().ok()) else {
+                return Ok(());
+            };
+            let current = revision.get().wrapping_add(1);
+            revision.set(current);
+            if text(|p| unsafe { core.FaviconUri(p) }).is_empty() {
+                if favicon.borrow_mut().take().is_some() {
+                    events.borrow().post(Event::Favicon(id));
+                }
+                return Ok(());
+            }
+            let favicon = favicon.clone();
+            let events = events.clone();
+            let revision = revision.clone();
+            let callback = GetFaviconCompletedHandler::create(Box::new(move |status, stream| {
+                if revision.get() == current {
+                    let icon = status.ok().and(stream).as_ref().and_then(decode_favicon);
+                    favicon.replace(icon.map(Rc::new));
+                    events.borrow().post(Event::Favicon(id));
+                }
+                Ok(())
+            }));
+            let _ = unsafe { core.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &callback) };
+            Ok(())
+        }));
+        let _ = unsafe { core.add_FaviconChanged(&handler, &mut 0) };
+    }
+
+    pub fn favicon(&self) -> Option<Rc<Bitmap>> {
+        self.favicon.borrow().clone()
+    }
+
     pub fn move_to_window(&self, parent: isize, events: &Events) -> Result<(), String> {
         self.set_parent(parent)?;
         self.events.replace(events.clone());

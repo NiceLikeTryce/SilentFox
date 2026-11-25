@@ -1,6 +1,7 @@
 use crate::chrome::Face;
+use crate::home_page::Bitmap;
 use native_windows_gui as nwg;
-use std::{mem::zeroed, time::Instant};
+use std::{mem::zeroed, rc::Rc, time::Instant};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub const TAB_TIMER: usize = 0xC076;
@@ -87,6 +88,7 @@ struct Retiring {
     tab: nwg::Button,
     close: nwg::Button,
     label: String,
+    favicon: Option<Rc<Bitmap>>,
 }
 struct Transition {
     started: Instant,
@@ -132,11 +134,22 @@ impl TabStrip {
         self.settle_drag = self.dragged.take().is_some();
     }
 
-    pub fn retire(&mut self, tab: nwg::Button, close: nwg::Button, label: String) {
+    pub fn retire(
+        &mut self,
+        tab: nwg::Button,
+        close: nwg::Button,
+        label: String,
+        favicon: Option<Rc<Bitmap>>,
+    ) {
         if enabled() && tab.visible() {
             tab.set_enabled(false);
             close.set_enabled(false);
-            self.retired.push(Retiring { tab, close, label });
+            self.retired.push(Retiring {
+                tab,
+                close,
+                label,
+                favicon,
+            });
         }
     }
 
@@ -145,7 +158,12 @@ impl TabStrip {
             let tab = item.tab.handle.hwnd().unwrap() as isize;
             let close = item.close.handle.hwnd().unwrap() as isize;
             if hwnd == tab {
-                Some(Face::Tab(&item.label, false, close))
+                Some(Face::Tab(
+                    &item.label,
+                    false,
+                    close,
+                    item.favicon.as_deref(),
+                ))
             } else if hwnd == close {
                 Some(Face::CloseTab(false, tab))
             } else {

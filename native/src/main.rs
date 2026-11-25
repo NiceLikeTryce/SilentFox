@@ -237,6 +237,7 @@ impl Browser {
         let reload = button("Reload")?;
         let menu = button("Browser menu")?;
         let new_tab = button("New tab")?;
+        chrome::clip_tab_siblings(&new_tab);
         let minimize = button("Minimize")?;
         let maximize = button("Maximize or restore")?;
         let quit = button("Close window")?;
@@ -1024,6 +1025,7 @@ impl Browser {
             Event::DocumentReady(i)
             | Event::Listing(i, _)
             | Event::Changed(i)
+            | Event::Favicon(i)
             | Event::Fullscreen(i, _)
             | Event::Popup(i, ..)
             | Event::Key(i, _, _) => *i,
@@ -1035,6 +1037,11 @@ impl Browser {
             .position(|t| t.web.as_ref().is_some_and(|w| w.id == id));
         let active = index == Some(self.active.get());
         match event {
+            Event::Favicon(_) => {
+                if let Some(i) = index {
+                    chrome::invalidate_tab(&self.tabs.borrow()[i].button);
+                }
+            }
             Event::DocumentReady(_) => {
                 if let Some(i) = index {
                     if let Some(web) = self.tabs.borrow()[i].web.as_ref() {
@@ -2678,9 +2685,12 @@ impl Browser {
             index,
             address,
         });
-        self.tab_motion
-            .borrow_mut()
-            .retire(tab.button, tab.close, label);
+        self.tab_motion.borrow_mut().retire(
+            tab.button,
+            tab.close,
+            label,
+            tab.web.as_ref().and_then(|web| web.favicon()),
+        );
     }
     fn reopen_tab(&self) {
         if self.busy.get() || self.closed_tabs.borrow().is_empty() {
@@ -3587,12 +3597,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                     return Some(1);
                                 }
                                 if t.button.handle.hwnd().unwrap() as isize == item.hwndItem {
+                                    let favicon = t.web.as_ref().and_then(|web| web.favicon());
                                     chrome::draw(
                                         item,
                                         chrome::Face::Tab(
                                             &t.button.text(),
                                             active,
                                             t.close.handle.hwnd().unwrap() as isize,
+                                            favicon.as_deref(),
                                         ),
                                     );
                                     return Some(1);

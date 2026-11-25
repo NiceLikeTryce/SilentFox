@@ -54,6 +54,16 @@ pub struct Bitmap {
     pixels: Vec<u8>,
 }
 impl Bitmap {
+    pub fn tab_favicon(bytes: &[u8]) -> Option<Self> {
+        let image = decode(bytes, 512, 4 << 20)?;
+        let image = if image.width().max(image.height()) > 32 {
+            image.resize(32, 32, image::imageops::FilterType::Lanczos3)
+        } else {
+            image
+        };
+        Some(Self::new(image.into_rgba8()))
+    }
+
     pub fn cove_logo() -> Option<Self> {
         image::load_from_memory_with_format(include_bytes!("../../cove.ico"), ImageFormat::Ico)
             .ok()

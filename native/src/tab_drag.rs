@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
         GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, RedrawWindow, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE,
+        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
     },
     UI::Input::KeyboardAndMouse::GetCapture,
 };
@@ -168,6 +168,9 @@ impl Gesture {
         let mut dirty = drag.bounds;
         GetWindowRect(drag.button, &mut dirty);
         MapWindowPoints(0, root, (&mut dirty as *mut RECT).cast(), 2);
+        if x == dirty.left && !changed {
+            return;
+        }
         let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOREDRAW;
         let batch = BeginDeferWindowPos(2);
         let batch = DeferWindowPos(batch, drag.button, HWND_TOP, x, anchor.y, 0, 0, flags);
@@ -187,15 +190,15 @@ impl Gesture {
         }
         dirty.right = (dirty.left + width).max(x + width);
         dirty.left = dirty.left.min(x);
+        if changed {
+            app.refresh_tab_strip();
+        }
         RedrawWindow(
             root,
             &dirty,
             0,
-            RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
         );
-        if changed {
-            app.refresh_tab_strip();
-        }
     }
 
     fn finish_reorder(app: &Browser, drag: Drag, dropped: bool) {

@@ -1,7 +1,7 @@
 use native_windows_gui as nwg;
 use std::{cell::RefCell, collections::HashMap, mem::zeroed, ptr, time::Instant};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*, GdiPlus::*},
     UI::{
         Controls::{
@@ -125,12 +125,27 @@ unsafe fn hover_strength(hwnd: HWND, hovering: bool) -> u32 {
     })
 }
 pub fn pair_hover(tab: &nwg::Button, close: &nwg::Button) {
+    clip_tab_siblings(tab);
+    clip_tab_siblings(close);
     let tab = tab.handle.hwnd().unwrap() as HWND;
     let close = close.handle.hwnd().unwrap() as HWND;
     unsafe {
         SetPropW(tab, HOVER_PEER, close);
         SetPropW(close, HOVER_PEER, tab);
         SetPropW(close, CLOSE_HOVER_STATE, 1);
+    }
+}
+
+pub fn clip_tab_siblings(button: &nwg::Button) {
+    let hwnd = button.handle.hwnd().unwrap() as HWND;
+    // Moving and stationary tabs can overlap. Clip every lower window to
+    // the visible part of its bounds before it draws into the shared strip.
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            GWL_STYLE,
+            GetWindowLongW(hwnd, GWL_STYLE) | WS_CLIPSIBLINGS as i32,
+        );
     }
 }
 pub fn invalidate_tab(tab: &nwg::Button) {
@@ -831,7 +846,7 @@ pub enum Face<'a> {
     AddonCategory(&'a str, bool),
     Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
-    Tab(&'a str, bool, HWND),
+    Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>),
     Glyph(&'a str),
     NewTab,
     CloseTab(bool, HWND),
@@ -1073,6 +1088,66 @@ unsafe fn tab_outline(dc: HDC, (x, y, width, height): (f32, f32, f32, f32), colo
     }
     GdipDeleteGraphics(graphics);
 }
+
+unsafe fn tab_title(dc: HDC, title: &str, width: i32) -> Vec<u16> {
+    if width <= 0 {
+        return vec![0];
+    }
+    let mut title = wide(title);
+    let len = title.len() - 1;
+    let fit = |width| {
+        let mut size: SIZE = zeroed();
+        let mut count = 0;
+        GetTextExtentExPointW(
+            dc,
+            title.as_ptr(),
+            len as i32,
+            width,
+            &mut count,
+            ptr::null_mut(),
+            &mut size,
+        );
+        count as usize
+    };
+    if len == 0 || fit(width) == len {
+        return title;
+    }
+    let dots = [0x2e, 0x2e];
+    let mut trailing: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, dots.as_ptr(), 2, &mut trailing);
+    if trailing.cx > width {
+        return vec![0];
+    }
+    let count = fit(width - trailing.cx);
+    title.truncate(count);
+    // Do not split a surrogate pair or stack the cutoff on existing dots.
+    while matches!(title.last(), Some(0x20 | 0x2e | 0x2026 | 0xd800..=0xdbff)) {
+        title.pop();
+    }
+    title.extend_from_slice(&dots);
+    title.push(0);
+    title
+}
+
+#[test]
+fn tab_titles_use_two_dots_only_when_truncated() {
+    unsafe {
+        let dc = CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        SelectObject(dc, GetStockObject(SYSTEM_FIXED_FONT));
+        let mut extent: SIZE = zeroed();
+        let sample = wide("Page...");
+        GetTextExtentPoint32W(dc, sample.as_ptr(), 7, &mut extent);
+        let short = tab_title(dc, "Page", extent.cx);
+        let long = tab_title(dc, "Page... next words", extent.cx);
+        let unicode = tab_title(dc, "📖📖📖📖📖 next words", extent.cx);
+        DeleteDC(dc);
+        assert_eq!(short, wide("Page"));
+        assert_eq!(long, wide("Page.."));
+        assert!(String::from_utf16(&unicode).is_ok());
+    }
+}
+
 pub unsafe fn buffered(dc: HDC, rect: RECT, paint: impl FnOnce(HDC)) {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
@@ -1203,7 +1278,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
-        Face::Tab(s, a, _) => (s, true, a),
+        Face::Tab(s, a, ..) => (s, true, a),
         Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
         Face::Weather(s) => (s, true, true),
         Face::Customize => ("", false, true),
@@ -1227,6 +1302,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.y >= r.top
         && point.y < r.bottom;
     let hit_top = r.top;
+    let is_tab = matches!(face, Face::Tab(..));
+    let tab_pixels = |pixels: i32| {
+        ((r.bottom - r.top) * pixels + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
+    };
     let r = if matches!(face, Face::Tab(..) | Face::CloseTab(..) | Face::NewTab) {
         let padding = ((r.bottom - r.top) * TAB_TOP_PADDING as i32 + TAB_CONTROL_HEIGHT as i32 / 2)
             / TAB_CONTROL_HEIGHT as i32;
@@ -1238,7 +1317,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         r
     };
     let tab = match face {
-        Face::Tab(_, _, peer) | Face::CloseTab(_, peer) => {
+        Face::Tab(_, _, peer, _) | Face::CloseTab(_, peer) => {
             let mut other: RECT = zeroed();
             GetWindowRect(peer, &mut other);
             MapWindowPoints(0, item.hwndItem, (&mut other as *mut RECT).cast(), 2);
@@ -1473,7 +1552,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         }
     }
     let font = CreateFontW(
-        if matches!(face, Face::AddonCategory(..)) {
+        if is_tab {
+            -tab_pixels(12).max(1)
+        } else if matches!(face, Face::AddonCategory(..)) {
             -16
         } else if matches!(face, Face::Category(..)) {
             -15
@@ -1549,6 +1630,22 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     SetTextColor(dc, ink);
     let mut content = glyph_bounds;
     use crate::icons::Icon;
+    if let Face::Tab(_, _, _, favicon) = face {
+        let size = tab_pixels(16).min((r.right - r.left - tab_pixels(6)).max(0));
+        let left = r.left + tab_pixels(6);
+        let top = (r.top + r.bottom - size) / 2;
+        let slot = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        if size > 0 && !favicon.is_some_and(|icon| icon.paint_icon(dc, slot)) {
+            Icon::Globe.paint(dc, slot, ink);
+        }
+        content.left = slot.right + tab_pixels(5);
+        content.right -= tab_pixels(1);
+    }
     let icon = match face {
         Face::Glyph("←") => Some(Icon::Back),
         Face::Glyph("→") => Some(Icon::Forward),
@@ -1718,20 +1815,24 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             face,
             Face::Tile(..) | Face::CenteredAction(_) | Face::Weather(_)
         );
-    if left_aligned {
+    if left_aligned && !is_tab {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
     let align = if left_aligned { DT_LEFT } else { DT_CENTER };
     let format = align
         | DT_NOPREFIX
-        | DT_END_ELLIPSIS
+        | if is_tab { 0 } else { DT_END_ELLIPSIS }
         | if matches!(face, Face::Tile(..)) {
             DT_WORDBREAK | DT_EDITCONTROL
         } else {
             DT_VCENTER | DT_SINGLELINE
         };
-    let text = wide(text);
+    let text = if is_tab {
+        tab_title(dc, text, content.right - content.left)
+    } else {
+        wide(text)
+    };
     if matches!(face, Face::Tile(..)) {
         let mut shadow = content;
         OffsetRect(&mut shadow, 1, 2);
