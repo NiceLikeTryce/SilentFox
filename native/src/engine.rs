@@ -21,6 +21,14 @@ use windows::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static BLOCK_THIRD_PARTY_COOKIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(super) fn configure_cookie_policy(block: bool) -> Result<(), &'static str> {
+    if block && std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_some_and(|value| !value.is_empty()) {
+        return Err("Clear the WebView2 browser-argument override to use SilentFox’s third-party cookie protection.");
+    }
+    BLOCK_THIRD_PARTY_COOKIES.set(block).map_err(|_| "Cookie protection is already initialized.")
+}
 pub type SharedRuntime = (ICoreWebView2Environment, Option<String>);
 pub enum Event {
     ExtensionResult(Result<String, String>),
@@ -35,7 +43,7 @@ pub enum Event {
         ICoreWebView2NewWindowRequestedEventArgs,
         ICoreWebView2Deferral,
     ),
-    Key(u64, u32, bool),
+    Key(u64, crate::shortcuts::Action),
 }
 #[derive(Clone)]
 pub struct Events(
@@ -61,6 +69,7 @@ pub struct Tab {
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
+    shortcut_keys: Rc<RefCell<crate::shortcuts::Bindings>>,
     http: Rc<RefCell<HttpNavigation>>,
     pub full_ubo: bool,
     youtube_startup_check: bool,
@@ -225,6 +234,7 @@ impl Opening {
                         options_url: Default::default(),
                         ubo_start: Default::default(),
                         permission_blocks: Default::default(),
+                        shortcut_keys: Default::default(),
                         http: Default::default(),
                         full_ubo: false,
                         youtube_startup_check: false,
@@ -415,7 +425,11 @@ fn environment_options() -> ICoreWebView2EnvironmentOptions {
     unsafe {
         options.set_is_custom_crash_reporting_enabled(true);
         options.set_are_browser_extensions_enabled(true);
-        if let Some(arguments) = silentfox::proxy::webview_arguments() {
+        let mut arguments = silentfox::proxy::webview_arguments().unwrap_or_default();
+        if BLOCK_THIRD_PARTY_COOKIES.get() == Some(&true) {
+            arguments.push_str(" --enable-features=ForceThirdPartyCookieBlocking,ThirdPartyStoragePartitioning --test-third-party-cookie-phaseout");
+        }
+        if !arguments.is_empty() {
             options.set_additional_browser_arguments(arguments);
         }
     }
@@ -786,6 +800,7 @@ impl Tab {
             })),
             &mut token,
         )?;
+        let shortcut_keys = self.shortcut_keys.clone();
         self.controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
                 if let Some(a) = a {
@@ -793,29 +808,17 @@ impl Tab {
                     a.KeyEventKind(&mut kind)?;
                     let mut key = 0;
                     a.VirtualKey(&mut key)?;
-                    let ctrl =
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0;
-                    let shift =
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
-                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                        && (key == 0x7a
-                            || ctrl
-                                && (matches!(key, 0x09 | 0x21 | 0x22 | 0x4c | 0x54 | 0x57)
-                                    || shift && matches!(key, 0x42 | 0x4f)))
+                    let modifiers = crate::shortcuts::modifiers();
+                    let action = shortcut_keys.borrow().action(key as u16, modifiers);
+                    if matches!(kind, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                        && (action.is_some() || crate::shortcuts::Bindings::owns_default(key as u16, modifiers))
                     {
                         a.SetHandled(true)?;
-                        if key == 0x7a {
-                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                            a.PhysicalKeyStatus(&mut status)?;
-                            if ctrl
-                                || shift
-                                || status.IsMenuKeyDown.as_bool()
-                                || status.WasKeyDown.as_bool()
-                            {
-                                return Ok(());
-                            }
+                        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        a.PhysicalKeyStatus(&mut status)?;
+                        if let Some(action) = action.filter(|_| !status.WasKeyDown.as_bool()) {
+                            events.borrow().post(Event::Key(id, action));
                         }
-                        events.borrow().post(Event::Key(id, key, shift));
                     }
                 }
                 Ok(())
@@ -1018,6 +1021,35 @@ impl Tab {
             }
         }
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
+    }
+    pub(super) fn fill_login(&self, login: &crate::logins::Login) -> Result<(), &'static str> {
+        let source = unsafe { text(|value| self.core.Source(value)) };
+        let url = https(&source).ok_or("Open the saved login's HTTPS website first.")?;
+        if url.origin().ascii_serialization() != login.origin {
+            return Err("Open the saved login's HTTPS website first.");
+        }
+        let payload = zeroize::Zeroizing::new(serde_json::to_string(login).map_err(|_| "Could not prepare the login.")?);
+        let script = zeroize::Zeroizing::new(format!(r#"
+            ((login) => {{
+              if (!isSecureContext || location.origin !== login.origin) return;
+              const fields = [...document.querySelectorAll('input[type="password"]')].filter(
+                el => !el.disabled && !el.readOnly && el.getClientRects().length
+              );
+              const password = fields.includes(document.activeElement) ? document.activeElement :
+                fields.length === 1 ? fields[0] : null;
+              if (!password) return;
+              const form = password.form;
+              if (form && new URL(form.action, location.href).origin !== login.origin) return;
+              const user = (form || document).querySelector('input[autocomplete="username"], input[type="email"], input[name="username"], input[name="login"]');
+              const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+              if (user && !user.disabled && !user.readOnly && user.getClientRects().length) {{
+                set.call(user, login.username);
+                user.dispatchEvent(new Event("input", {{bubbles:true}}));
+              }}
+              set.call(password, login.password);
+              password.dispatchEvent(new Event("input", {{bubbles:true}}));
+            }})({});"#, payload.as_str()));
+        unsafe { self.core.ExecuteScript(&HSTRING::from(script.as_str()), None) }.map_err(|_| "Could not fill the login.")
     }
     pub fn attach_popup(
         &self,
@@ -1227,6 +1259,7 @@ impl Tab {
         }
     }
     pub fn apply_prefs(&self, p: &crate::personalize::Prefs) {
+        self.shortcut_keys.replace(p.keyboard.clone());
         self.permission_blocks.set(p.blocked_permissions);
         unsafe {
             if let Ok(settings) = self.core.Settings() {
@@ -1271,6 +1304,23 @@ impl Tab {
                 }
             }
         }
+    }
+
+    pub(super) fn clear_data(&self, history: bool, cookies: bool, cache: bool) -> Result<(), String> {
+        let profile = result(self.core.cast::<ICoreWebView2_13>()
+            .and_then(|core| unsafe { core.Profile() })
+            .and_then(|profile| profile.cast::<ICoreWebView2Profile2>()))?;
+        let mut flags = 0;
+        if history { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0; }
+        if cookies { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0; }
+        if cache { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0; }
+        ClearBrowsingDataCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(flags), &handler)
+                    .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(|status| status),
+        ).map_err(|error| error.to_string())
     }
     pub fn menu_action(&self, action: usize) -> windows::core::Result<()> {
         unsafe {

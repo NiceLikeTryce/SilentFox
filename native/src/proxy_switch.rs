@@ -80,10 +80,6 @@ pub(super) fn restart(config: proxy::Config, windows: &[BrowserWindow]) -> io::R
     let mut saved = Vec::new();
     for window in windows {
         let app = &window.app;
-        let placement = window_state::WindowState::capture(
-            app.window.handle.hwnd().unwrap() as isize,
-            app.fullscreen.get().map(|(_, placement)| placement),
-        );
         let tabs = app.tabs.borrow();
         for web in tabs
             .iter()
@@ -97,33 +93,8 @@ pub(super) fn restart(config: proxy::Config, windows: &[BrowserWindow]) -> io::R
                 }
             }
         }
-        let urls = tabs
-            .iter()
-            .map(|tab| {
-                if tab.manager {
-                    return "about:addons".into();
-                }
-                if tab.screen == Screen::Settings {
-                    return "about:preferences".into();
-                }
-                if tab.screen == Screen::Home {
-                    return String::new();
-                }
-                if let Some((_, Destination::Address(url))) = &tab.pending {
-                    return url.to_string();
-                }
-                tab.web
-                    .as_ref()
-                    .and_then(|web| url_drop::parse(&web.state().0))
-                    .or_else(|| url_drop::parse(&tab.state.address))
-                    .map_or_else(String::new, |url| url.to_string())
-            })
-            .collect();
-        saved.push(SavedWindow {
-            placement,
-            tabs: urls,
-            active: app.active.get(),
-        });
+        drop(tabs);
+        saved.push(SavedWindow::capture(app));
     }
     let session = Session {
         proxy_enabled: config.enabled,
@@ -209,6 +180,41 @@ fn wait_for(pid: u32) -> io::Result<()> {
 }
 
 impl SavedWindow {
+    pub fn capture(app: &Browser) -> Self {
+        let placement = window_state::WindowState::capture(
+            app.window.handle.hwnd().unwrap() as isize,
+            app.fullscreen.get().map(|(_, placement)| placement),
+        );
+        let tabs = app.tabs.borrow().iter().map(|tab| {
+            if tab.manager {
+                return "about:addons".into();
+            }
+            if tab.screen == Screen::Settings {
+                return "about:preferences".into();
+            }
+            if tab.screen == Screen::Home {
+                return String::new();
+            }
+            if let Some((_, Destination::Address(url))) = &tab.pending {
+                return url.to_string();
+            }
+            tab.web.as_ref().and_then(|web| url_drop::parse(&web.state().0))
+                .or_else(|| url_drop::parse(&tab.state.address))
+                .map_or_else(String::new, |url| url.to_string())
+        }).collect();
+        Self { placement, tabs, active: app.active.get() }
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.tabs.is_empty() && self.tabs.len() <= 256 && self.active < self.tabs.len()
+            && self.tabs.iter().all(|url| {
+                url.len() <= 32 * 1024 && (
+                    matches!(url.as_str(), "" | "about:preferences" | "about:addons")
+                    || url_drop::parse(url).is_some()
+                )
+            })
+    }
+
     pub fn restore(self, app: &Browser) {
         if !self
             .placement
@@ -216,7 +222,6 @@ impl SavedWindow {
         {
             app.window.set_visible(true);
         }
-        let mut pending = Vec::new();
         for (index, url) in self.tabs.into_iter().enumerate() {
             if index != 0 && app.append_tab(Screen::Home).is_err() {
                 break;
@@ -233,7 +238,7 @@ impl SavedWindow {
                         tab.state.page = Page::loading();
                         tab.state.address = url.to_string();
                         tab.button.set_text(url.host_str().unwrap_or("Loading…"));
-                        pending.push((index, url));
+                        tab.restore_url = Some(url);
                     }
                     continue;
                 }
@@ -249,13 +254,11 @@ impl SavedWindow {
         app.restore_tab_state(state);
         if active != 0 {
             app.select_tab(active);
-        }
-        if let Some(index) = pending.iter().position(|(index, _)| *index == active) {
-            let (index, url) = pending.remove(index);
-            app.queue_web_at(index, Destination::Address(url));
-        }
-        for (index, url) in pending {
-            app.queue_web_at(index, Destination::Address(url));
+        } else {
+            let first = app.tabs.borrow_mut()[0].restore_url.take();
+            if let Some(url) = first {
+                app.queue_web_at(0, Destination::Address(url));
+            }
         }
     }
 }

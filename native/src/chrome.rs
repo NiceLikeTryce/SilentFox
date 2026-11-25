@@ -941,6 +941,7 @@ pub enum Face<'a> {
     Action(&'a str),
     Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>),
     Glyph(&'a str),
+    Navigation(&'a str),
     NewTab,
     CloseTab(bool, HWND),
     Bookmark(&'a str, Option<&'a crate::home_page::Bitmap>),
@@ -949,6 +950,7 @@ pub enum Face<'a> {
     Caption(&'a str, bool),
     More,
     CenteredAction(&'a str),
+    Proxy(&'a str),
     Weather(&'a str),
     Customize,
 }
@@ -1581,6 +1583,8 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             | Face::Bookmark(..)
             | Face::BookmarkFolder(_)
             | Face::Glyph(_)
+            | Face::Navigation(_)
+            | Face::Proxy(_)
     ) {
         buffered(item.hDC, item.rcItem, |dc| {
             draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, false);
@@ -1605,6 +1609,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Tab(..) | Face::NewTab | Face::CloseTab(..) | Face::Caption(..)
     );
     let closing = matches!(face, Face::CloseTab(..));
+    let navigation = matches!(face, Face::Navigation(_));
+    let proxy = matches!(face, Face::Proxy(_));
     let home = matches!(face, Face::Glyph("⌂"));
     let bookmark = matches!(face, Face::FieldGlyph("★" | "☆"));
     let extensions = matches!(face, Face::Glyph("⊞"));
@@ -1642,18 +1648,19 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let artwork = (strip
         || matches!(
             face,
-            Face::Glyph(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
+            Face::Glyph(_) | Face::Navigation(_) | Face::Proxy(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a, ..) => (s, true, a),
         Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
+        Face::Proxy(s) => (s, true, false),
         Face::Weather(s) => (s, true, true),
         Face::Customize => ("", false, true),
         Face::Preference(s) => (s, true, false),
         Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
         Face::Tile(s, _) => (s, true, false),
-        Face::Glyph(s) | Face::FieldGlyph(s) => (s, false, false),
+        Face::Glyph(s) | Face::Navigation(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::NewTab => ("+", false, false),
         Face::CloseTab(active, _) => ("×", false, active),
         Face::Bookmark(s, _) | Face::BookmarkFolder(s) => (s, true, false),
@@ -1910,8 +1917,22 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 artwork,
             );
         }
+    } else if proxy {
+        let color = crate::theme::mix(palette.panel, palette.ink, if pressed { 28 } else { 12 + hover_fade / 5 });
+        capsule_alpha(dc, r.left + 1, r.top + 1, r.right - r.left - 2, r.bottom - r.top - 2, color, 128, true);
+    } else if navigation {
+        if !disabled && (hover_fade != 0 || pressed) {
+            let side = ((r.right - r.left).min(r.bottom - r.top) - 4).max(0) as f32;
+            rounded_fill(
+                dc,
+                (((r.left + r.right) as f32 - side) / 2., ((r.top + r.bottom) as f32 - side) / 2., side, side),
+                Some(12.),
+                palette.ink,
+                if pressed { 63 } else { (48 * hover_fade / 100) as u8 },
+            );
+        }
     } else if home || bookmark {
-        if interacted {
+        if interacted && !disabled {
             let side = ((r.right - r.left).min(r.bottom - r.top) - 2).max(0) as f32;
             let (color, alpha) = if bookmark {
                 let ink = if base == palette.field {
@@ -1924,7 +1945,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 } else if focused {
                     46
                 } else {
-                    46 * hover_fade / 100
+                    58 * hover_fade / 100
                 };
                 (ink, strength as u8)
             } else if artwork {
@@ -1979,8 +2000,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         if let Some((temperature, rest)) = label.split_once("  ·  ") {
             if let Some((conditions, location)) = rest.split_once("  ·  ") {
                 let city = location.split(',').next().unwrap_or(location);
-                let details = format!("{temperature}  ·  {conditions}");
-                draw_weather_text(dc, r, city, &details, palette.panel_ink);
+                draw_weather_text(dc, r, city, temperature, conditions, palette.panel_ink);
                 RestoreDC(dc, saved);
                 DeleteObject(brush);
                 DeleteObject(outline);
@@ -2021,7 +2041,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let font = chrome_font(match face {
         Face::AddonCategory(..) => -16,
         Face::Category(..) => -15,
-        Face::CenteredAction(_) => -14,
+        Face::CenteredAction(_) | Face::Proxy(_) => -14,
         _ if label => -13,
         _ => -19,
     });
@@ -2054,10 +2074,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let mut content = glyph_bounds;
     use crate::icons::Icon;
     let icon = match face {
-        Face::Glyph("←") => Some(Icon::Back),
-        Face::Glyph("→") => Some(Icon::Forward),
+        Face::Glyph("←") | Face::Navigation("←") => Some(Icon::Back),
+        Face::Glyph("→") | Face::Navigation("→") => Some(Icon::Forward),
         Face::FieldGlyph("→") => Some(Icon::Forward),
-        Face::Glyph("↻") => Some(Icon::Reload),
+        Face::Glyph("↻") | Face::Navigation("↻") => Some(Icon::Reload),
         Face::Glyph("⌂") => Some(Icon::Home),
         Face::Glyph("⊞") => Some(Icon::Extensions),
         Face::FieldGlyph("★") => Some(Icon::Saved),
@@ -2145,7 +2165,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let left_aligned = label
         && !matches!(
             face,
-            Face::Tile(..) | Face::CenteredAction(_) | Face::Weather(_)
+            Face::Tile(..) | Face::CenteredAction(_) | Face::Proxy(_) | Face::Weather(_)
         );
     if left_aligned {
         content.left += if drawn { 29 } else { 11 };
@@ -2160,11 +2180,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     DeleteObject(brush);
     DeleteObject(outline);
 }
-unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, details: &str, ink: u32) {
+unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, details: &str, ink: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
     let height = (r.bottom - r.top) / 3;
-    let mut top = (r.top + r.bottom) / 2 - height;
+    let top = (r.top + r.bottom) / 2 - height;
     let font = CreateFontW(
         -17,
         0,
@@ -2182,21 +2202,25 @@ unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, details: &str, ink: u3
         wide("Segoe UI").as_ptr(),
     );
     let previous = SelectObject(dc, font);
-    for text in [city, details] {
-        DrawTextW(
-            dc,
-            wide(text).as_ptr(),
-            -1,
-            &mut RECT {
-                left: r.left + 14,
-                top,
-                right: r.right - 14,
-                bottom: top + height,
-            },
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        top += height;
-    }
+    let city = wide(city);
+    let temperature = wide(&format!("  ·  {temperature}"));
+    let extent = |text: &[u16]| {
+        let mut size: SIZE = zeroed();
+        GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+        size.cx
+    };
+    let available = (r.right - r.left - 28).max(0);
+    let temp_width = extent(&temperature).min(available);
+    let city_width = extent(&city).min(available - temp_width);
+    let left = (r.left + r.right - city_width - temp_width) / 2;
+    let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    DrawTextW(dc, city.as_ptr(), -1, &mut RECT { left, top, right: left + city_width, bottom: top + height }, format);
+    DrawTextW(dc, temperature.as_ptr(), -1, &mut RECT {
+        left: left + city_width, top, right: left + city_width + temp_width, bottom: top + height,
+    }, format);
+    DrawTextW(dc, wide(details).as_ptr(), -1, &mut RECT {
+        left: r.left + 14, top: top + height, right: r.right - 14, bottom: top + 2 * height,
+    }, format | DT_CENTER);
     SelectObject(dc, previous);
     DeleteObject(font);
 }

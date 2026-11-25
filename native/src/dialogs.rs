@@ -911,9 +911,44 @@ pub fn text_entry<T: 'static>(
         hint,
         current,
         action,
-        action == "Search",
+        if action == "Search" { EntryStyle::Search } else { EntryStyle::Plain },
         validate,
     )
+}
+enum EntryStyle {
+    Plain,
+    Search,
+    Secret,
+    Shortcut,
+}
+
+pub fn shortcut_entry<T: 'static>(
+    owner: &nwg::Window,
+    title: &str,
+    hint: &str,
+    current: &str,
+    action: &str,
+    validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
+) -> Result<Option<T>, nwg::NwgError> {
+    text_entry_impl(owner, title, hint, current, action, EntryStyle::Shortcut, validate)
+}
+
+pub fn secret(
+    owner: &nwg::Window,
+    title: &str,
+    hint: &str,
+    action: &str,
+    allow_empty: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>, nwg::NwgError> {
+    text_entry_impl(owner, title, hint, "", action, EntryStyle::Secret, move |value| {
+        if value.is_empty() && !allow_empty {
+            return Err("Enter a password.");
+        }
+        if value.len() > 4096 {
+            return Err("The password is too long.");
+        }
+        Ok(zeroize::Zeroizing::new(value.to_owned()))
+    })
 }
 pub fn theme_search(owner: &nwg::Window) -> Result<Option<String>, nwg::NwgError> {
     text_entry_impl(
@@ -922,7 +957,7 @@ pub fn theme_search(owner: &nwg::Window) -> Result<Option<String>, nwg::NwgError
         "Search themes",
         "",
         "Search",
-        true,
+        EntryStyle::Search,
         |text| Ok(text.chars().take(100).collect()),
     )
 }
@@ -932,11 +967,13 @@ fn text_entry_impl<T: 'static>(
     hint: &str,
     current: &str,
     action: &str,
-    rounded_search: bool,
+    style: EntryStyle,
     validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
 ) -> Result<Option<T>, nwg::NwgError> {
     let w = window(owner, title, (490, 144))?;
-    let clip = if rounded_search {
+    let secret = matches!(style, EntryStyle::Secret);
+    let shortcut = matches!(style, EntryStyle::Shortcut);
+    let clip = if matches!(style, EntryStyle::Search) {
         Some(crate::chrome::SearchClip::new(&w, true)?)
     } else {
         None
@@ -964,6 +1001,24 @@ fn text_entry_impl<T: 'static>(
     let save = button(&w, action, 376, 66)?;
     let cancel = button(&w, "Cancel", 267, 66)?;
     let field = input.handle.hwnd().unwrap() as isize;
+    let capture = if shortcut {
+        Some(nwg::bind_raw_event_handler(&input.handle, 0x10103, |hwnd, message, w, _| {
+            if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                if let Some(label) = crate::shortcuts::capture(w as u16) {
+                    unsafe {
+                        SetWindowTextW(hwnd as isize, crate::chrome::wide(&label).as_ptr());
+                    }
+                    return Some(0);
+                }
+            }
+            None
+        })?)
+    } else {
+        None
+    };
+    if secret {
+        unsafe { SendMessageW(field, 0x00cc, 0x25cf, 0); } // EM_SETPASSWORDCHAR
+    }
     let primary = save.handle.hwnd().unwrap() as isize;
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
@@ -972,19 +1027,28 @@ fn text_entry_impl<T: 'static>(
     let handler = nwg::full_bind_event_handler(&w.handle, move |event, _, control| match event {
         nwg::Event::OnWindowClose => finished.set(true),
         nwg::Event::OnButtonClick if control == cancel => finished.set(true),
-        nwg::Event::OnButtonClick if control == save => match validate(input.text().trim()) {
+        nwg::Event::OnButtonClick if control == save => {
+            let value = zeroize::Zeroizing::new(input.text());
+            match validate(if secret { &value } else { value.trim() }) {
             Ok(value) => {
+                if secret {
+                    input.set_text("");
+                }
                 output.replace(Some(value));
                 finished.set(true);
             }
             Err(message) => {
                 nwg::error_message("Invalid entry", message);
             }
-        },
+            }
+        }
         _ => {}
     });
     modal_with_entry(owner, &w, &done, Some((&[field], primary)), primary);
     nwg::unbind_event_handler(&handler);
+    if let Some(capture) = capture {
+        let _ = nwg::unbind_raw_event_handler(&capture);
+    }
     Ok(result.take())
 }
 pub fn library(
@@ -993,6 +1057,177 @@ pub fn library(
     items: Vec<(String, String)>,
 ) -> Result<Option<String>, nwg::NwgError> {
     choose(owner, title, items, "Open")
+}
+
+pub(super) fn browsing_history(
+    owner: &nwg::Window,
+    rows: Vec<crate::history::Record>,
+) -> Result<Option<String>, nwg::NwgError> {
+    let win = window(owner, "Library · History", (880, 488))?;
+    let mut folders = nwg::ListBox::<String>::default();
+    nwg::ListBox::builder().parent(&win).position((14, 54)).size((163, 329))
+        .collection(["All History", "Today", "Yesterday", "Last 7 days", "Last 30 days", "Older"]
+            .into_iter().map(String::from).collect()).build(&mut folders)?;
+    folders.set_selection(Some(0));
+    let mut query = nwg::TextInput::default();
+    nwg::TextInput::builder().parent(&win).position((560, 15)).size((283, 28))
+        .placeholder_text(Some("Search History")).build(&mut query)?;
+    let mut list = nwg::ListView::default();
+    let palette = crate::theme::current();
+    let rgb = |color: u32| [color as u8, (color >> 8) as u8, (color >> 16) as u8];
+    nwg::ListView::builder().parent(&win).position((189, 54)).size((654, 329))
+        .list_style(nwg::ListViewStyle::Detailed)
+        .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::TAB_STOP | nwg::ListViewFlags::SINGLE_SELECTION)
+        .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT)
+        .text_color(rgb(palette.panel_ink)).background_color(rgb(palette.panel)).build(&mut list)?;
+    for (title, width) in [("Name", 226), ("Location", 259), ("Most Recent Visit", 147)] {
+        list.insert_column(nwg::InsertListViewColumn {
+            index: None, fmt: None, width: Some(width), text: Some(title.into()),
+        });
+    }
+    let open = button(&win, "Open", 749, 400)?;
+    let close = button(&win, "Close", 648, 400)?;
+    let main = open.handle.hwnd().unwrap() as isize;
+    let result = Rc::new(RefCell::new(None));
+    let done = Rc::new(Cell::new(false));
+    let selection = RefCell::new(Vec::new());
+    let refresh = |list: &nwg::ListView, query: &nwg::TextInput, group, rows: &[crate::history::Record], selection: &RefCell<Vec<usize>>| {
+        let needle = query.text().to_lowercase();
+        let matches = rows.iter().enumerate().filter(|(_, row)| {
+            (match group {
+                1 => row.age == 0, 2 => row.age == 1, 3 => row.age <= 7, 4 => row.age <= 30,
+                5 => row.age > 30, _ => true,
+            }) && (row.title.to_lowercase().contains(&needle) || row.url.to_lowercase().contains(&needle))
+        }).map(|(index, _)| index).collect::<Vec<_>>();
+        list.set_redraw(false);
+        list.clear();
+        for (position, &index) in matches.iter().enumerate() {
+            let row = &rows[index];
+            let name = if row.title.is_empty() { &row.url } else { &row.title };
+            let cells = [name, &row.url, &row.date].into_iter().enumerate().map(|(i, value)| nwg::InsertListViewItem {
+                index: None, column_index: i as i32, text: Some(value.clone()),
+            }).collect::<Vec<_>>();
+            list.insert_items_row(Some(position as i32), &cells);
+        }
+        selection.replace(matches);
+        list.set_redraw(true);
+        list.invalidate();
+    };
+    refresh(&list, &query, 0, &rows, &selection);
+    let output = result.clone();
+    let finished = done.clone();
+    let handler = nwg::full_bind_event_handler(&win.handle, move |event, _, control| match event {
+        nwg::Event::OnTextInput | nwg::Event::OnListBoxSelect if control == query || control == folders =>
+            refresh(&list, &query, folders.selection().unwrap_or(0), &rows, &selection),
+        nwg::Event::OnWindowClose => finished.set(true),
+        nwg::Event::OnButtonClick if control == close => finished.set(true),
+        nwg::Event::OnButtonClick | nwg::Event::OnListViewDoubleClick if control == open || control == list => {
+            if let Some(index) = list.selected_items().first().and_then(|pos| selection.borrow().get(*pos).copied()) {
+                output.replace(Some(rows[index].url.clone()));
+                finished.set(true);
+            }
+        }
+        _ => {}
+    });
+    modal(owner, &win, &done, main);
+    nwg::unbind_event_handler(&handler);
+    Ok(result.take())
+}
+
+pub enum VaultCommand {
+    Add, Edit(usize), Fill(usize), Delete(usize), Primary, Import, Export,
+}
+
+pub fn saved_logins(
+    owner: &nwg::Window,
+    logins: &[crate::logins::Login],
+) -> Result<Option<VaultCommand>, nwg::NwgError> {
+    let win = window(owner, "Saved passwords", (840, 465))?;
+    let mut search = nwg::TextInput::default();
+    nwg::TextInput::builder().parent(&win).position((16, 15)).size((282, 30))
+        .placeholder_text(Some("Search passwords")).build(&mut search)?;
+    let rows = Rc::new(logins.iter().map(|entry| (entry.origin.clone(), entry.username.clone())).collect::<Vec<_>>());
+    let labels = |indices: &[usize], rows: &[(String, String)]| indices.iter()
+        .map(|&index| format!("{}   ·   {}", rows[index].0, rows[index].1)).collect::<Vec<_>>();
+    let indices = RefCell::new((0..rows.len()).collect::<Vec<_>>());
+    let mut list = nwg::ListBox::<String>::default();
+    nwg::ListBox::builder().parent(&win).position((16, 56)).size((282, 296))
+        .collection(labels(&indices.borrow(), &rows)).build(&mut list)?;
+    let label = |value: &str, y| -> Result<nwg::Label, nwg::NwgError> {
+        let mut label = nwg::Label::default();
+        nwg::Label::builder().parent(&win).position((330, y)).size((478, 28)).text(value).build(&mut label)?;
+        Ok(label)
+    };
+    let _title = label("Saved passwords", 58)?;
+    let website = label("", 122)?;
+    let username = label("", 184)?;
+    let password = label("", 246)?;
+    let add = button(&win, "Add login", 16, 367)?;
+    let fill = button(&win, "Fill login", 330, 294)?;
+    let edit = button(&win, "Edit", 432, 294)?;
+    let delete = button(&win, "Remove", 534, 294)?;
+    let primary = button(&win, "Primary password", 330, 367)?;
+    primary.set_size(145, 30);
+    let import = button(&win, "Import", 487, 367)?;
+    let export = button(&win, "Export", 589, 367)?;
+    let close = button(&win, "Close", 709, 367)?;
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+    let finished = done.clone();
+    let output = result.clone();
+    let detail_rows = rows.clone();
+    let fill_handle = fill.handle;
+    let edit_handle = edit.handle;
+    let delete_handle = delete.handle;
+    let main = add.handle.hwnd().unwrap() as isize;
+    let refresh = move |index: Option<usize>| {
+        if let Some(index) = index {
+            password.set_text("Password     ••••••••••••");
+            website.set_text(&format!("Website address    {}", detail_rows[index].0));
+            username.set_text(&format!("Username    {}", detail_rows[index].1));
+        } else {
+            website.set_text("Select a login");
+            username.set_text("");
+            password.set_text("");
+        }
+        for control in [&fill, &edit, &delete] {
+            control.set_enabled(index.is_some());
+        }
+    };
+    refresh(None);
+    let handler = nwg::full_bind_event_handler(&win.handle, move |event, _, handle| {
+        let selected = || list.selection().and_then(|index| indices.borrow().get(index).copied());
+        let command = match event {
+            nwg::Event::OnTextInput if handle == search => {
+                let query = search.text().to_lowercase();
+                let matches = rows.iter().enumerate().filter(|(_, (site, user))|
+                    site.to_lowercase().contains(&query) || user.to_lowercase().contains(&query)
+                ).map(|(index, _)| index).collect::<Vec<_>>();
+                list.set_collection(labels(&matches, &rows));
+                indices.replace(matches);
+                refresh(None);
+                None
+            }
+            nwg::Event::OnListBoxSelect if handle == list => { refresh(selected()); None }
+            nwg::Event::OnWindowClose => { finished.set(true); None }
+            nwg::Event::OnButtonClick if handle == close => { finished.set(true); None }
+            nwg::Event::OnButtonClick if handle == add => Some(VaultCommand::Add),
+            nwg::Event::OnButtonClick if handle == edit_handle => selected().map(VaultCommand::Edit),
+            nwg::Event::OnButtonClick if handle == delete_handle => selected().map(VaultCommand::Delete),
+            nwg::Event::OnButtonClick if handle == fill_handle => selected().map(VaultCommand::Fill),
+            nwg::Event::OnButtonClick if handle == primary => Some(VaultCommand::Primary),
+            nwg::Event::OnButtonClick if handle == import => Some(VaultCommand::Import),
+            nwg::Event::OnButtonClick if handle == export => Some(VaultCommand::Export),
+            _ => None,
+        };
+        if let Some(command) = command {
+            output.replace(Some(command));
+            finished.set(true);
+        }
+    });
+    modal(owner, &win, &done, main);
+    nwg::unbind_event_handler(&handler);
+    Ok(result.take())
 }
 pub fn choose(
     owner: &nwg::Window,

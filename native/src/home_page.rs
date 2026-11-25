@@ -308,8 +308,7 @@ impl ureq::unversioned::resolver::Resolver for PublicIconResolver {
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        use ureq::unversioned::resolver::DefaultResolver;
-        let resolved = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let resolved = silentfox::secure_dns::resolve(uri, config, timeout)?;
         let mut public = self.empty();
         for address in resolved
             .into_iter()

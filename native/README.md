@@ -14,6 +14,20 @@ Normal web tabs embed the installed Microsoft Edge WebView2 runtime inside the R
 
 The start page, bookmarks and extension catalog use the native UI. The browser menu also opens the current address in a lightweight reader tab. The reader uses the original Rust engine and the limitations described below.
 
+## History, shortcuts and passwords
+
+**History** and `about:history` open a searchable library with date groups. Regular windows keep history locally. **Open previous windows and tabs** in General restores the last checkpoint after a restart or crash. Inactive restored tabs load only when selected. Private windows keep their history and tabs in memory.
+
+**Keyboard shortcuts** in General or `about:keyboard` lets you reassign or clear browser commands. The editor can capture a key combination, and **Restore defaults** resets the mappings.
+
+**Saved passwords** or `about:logins` opens the local login manager. It supports editing, exact-origin HTTPS form fill, and encrypted backup import and export. The vault uses Windows DPAPI for the current Windows user, with optional Primary Password encryption. Backups use AES-GCM and a separately chosen password. The vault saves entries you add through the manager.
+
+## Privacy controls
+
+Privacy & Security includes HTTPS-only browsing, a WebView2 third-party cookie restriction, and clearing browser history, website data or cache. Restart all SilentFox windows after changing the third-party cookie setting. Saved passwords are excluded from clearing. **DNS over HTTPS (native requests)** applies to SilentFox's Rust clients, including the reader and catalog. WebView2 uses its own DNS configuration, and a configured browser proxy takes precedence for proxied requests.
+
+The address-bar Translate button opens a language menu for Google Translate. Selecting a language sends the public HTTPS page address without its query or fragment and opens the translated page in a new tab.
+
 If the first site consistently takes several seconds to open on a PC running RivaTuner Statistics Server, check its application profile for `SilentFox.exe`. Setting **Application detection level** to **None** turns off RTSS hooking for the browser. On the development PC this removed a repeatable delay in WebView2 startup.
 
 ## Add-ons

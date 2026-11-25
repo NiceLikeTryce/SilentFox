@@ -166,36 +166,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
-name = "silentfox"
-version = "0.1.2"
-dependencies = [
- "adblock",
- "csscolorparser",
- "ego-tree",
- "encoding_rs",
- "image",
- "kurbo",
- "native-windows-gui",
- "resvg",
- "roxmltree",
- "rusqlite",
- "scraper",
- "serde",
- "serde_json",
- "sha2",
- "simplecss",
- "tempfile",
- "ureq",
- "url",
- "wasmi",
- "webview2-com",
- "windows",
- "windows-core",
- "windows-sys",
- "zip",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1461,6 +1431,38 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "silentfox"
+version = "0.1.2"
+dependencies = [
+ "adblock",
+ "csscolorparser",
+ "ego-tree",
+ "encoding_rs",
+ "image",
+ "kurbo",
+ "native-windows-gui",
+ "resvg",
+ "ring",
+ "roxmltree",
+ "rusqlite",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2",
+ "simplecss",
+ "tempfile",
+ "ureq",
+ "url",
+ "wasmi",
+ "webview2-com",
+ "windows",
+ "windows-core",
+ "windows-sys",
+ "zeroize",
+ "zip",
+]
 
 [[package]]
 name = "simd-adler32"

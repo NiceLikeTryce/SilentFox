@@ -8,6 +8,7 @@ pub mod media;
 mod page_policy;
 mod pictures;
 pub mod proxy;
+pub mod secure_dns;
 mod scripting;
 pub mod sites;
 pub mod styling;

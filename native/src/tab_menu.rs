@@ -99,19 +99,4 @@ impl Browser {
         }
         true
     }
-
-    pub(super) fn tab_bookmark_key(&self, key: u16, shift: bool) -> bool {
-        match key {
-            0x42 if shift => self.edit_pref(|p| p.bookmarks_bar = !p.bookmarks_bar),
-            0x4f if shift => self.library(false),
-            0x09 | 0x21 | 0x22 => {
-                let count = self.tabs.borrow().len();
-                let previous = key == 0x21 || key == 0x09 && shift;
-                let offset = if previous { count - 1 } else { 1 };
-                self.switch_tab((self.active.get() + offset) % count);
-            }
-            _ => return false,
-        }
-        true
-    }
 }

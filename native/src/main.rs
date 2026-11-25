@@ -8,6 +8,10 @@ mod drag_preview;
 mod personalize;
 mod profile_migration;
 mod proxy_switch;
+mod recovery;
+mod history;
+mod shortcuts;
+mod logins;
 mod shortcut_drag;
 mod surface;
 mod tab_drag;
@@ -59,6 +63,7 @@ const WARM_TAB_TIMER: usize = 0xC075;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
 const WM_CONFIRM_HTTP: u32 = WM_APP + 0x34;
+const WM_SHORTCUT_ACTION: u32 = WM_APP + 0x35;
 #[derive(Default)]
 struct TabState {
     address: String,
@@ -95,6 +100,7 @@ enum AddonSelection {
 type InstallReply = (u64, Url, Result<InstallPreview, String>);
 struct Tab {
     pending: Option<(u64, Destination)>,
+    restore_url: Option<Url>,
     screen: Screen,
     web: Option<Rc<engine::Tab>>,
     button: nwg::Button,
@@ -133,6 +139,9 @@ struct Browser {
     prefs: RefCell<Prefs>,
     saved: RefCell<Vec<bookmarks::Bookmark>>,
     recent: RefCell<Vec<Url>>,
+    history_db: Option<rusqlite::Connection>,
+    new_window_requested: Cell<bool>,
+    exit_requested: Cell<bool>,
     recent_titles: RefCell<std::collections::HashMap<String, String>>,
     completion: Option<autocomplete::Completion>,
     bookmark_library: RefCell<Option<bookmark_library::Window>>,
@@ -151,6 +160,7 @@ struct Browser {
     maximize: nwg::Button,
     quit: nwg::Button,
     home: nwg::Button,
+    translate: nwg::Button,
     star: nwg::Button,
     proxy_button: nwg::Button,
     proxy_restart: RefCell<Option<silentfox::proxy::Config>>,
@@ -273,6 +283,8 @@ impl Browser {
         let maximize = button("Maximize or restore")?;
         let quit = button("Close window")?;
         let home = button("Home")?;
+        let translate = button("Translate page")?;
+        translate.set_enabled(false);
         let star = button("Toggle bookmark")?;
         let proxy_button = button(if silentfox::proxy::enabled() {
             "Proxy on"
@@ -283,6 +295,7 @@ impl Browser {
         let extensions = button("Manage extensions")?;
         let first = Tab {
             pending: None,
+            restore_url: None,
             screen: Screen::Home,
             web: None,
             manager: false,
@@ -329,6 +342,14 @@ impl Browser {
             saved: Default::default(),
             bookmark_library: Default::default(),
             recent: Default::default(),
+            history_db: if private_window() {
+                None
+            } else {
+                std::env::current_exe().ok()
+                    .and_then(|exe| history::open(exe.parent()?).ok())
+            },
+            new_window_requested: Cell::new(false),
+            exit_requested: Cell::new(false),
             recent_titles: RefCell::new(
                 source.map_or_else(Default::default, |app| app.recent_titles.borrow().clone()),
             ),
@@ -362,6 +383,7 @@ impl Browser {
             maximize,
             quit,
             home,
+            translate,
             star,
             proxy_button,
             proxy_restart: Default::default(),
@@ -533,11 +555,13 @@ impl Browser {
         }
     }
     fn refresh_tab_strip(&self) {
+        recovery::changed();
         if !self.is_minimized() {
             self.layout_tabs(self.window.size().0);
         }
     }
     fn resize(&self) {
+        recovery::changed();
         if self.is_minimized() {
             return;
         }
@@ -569,7 +593,7 @@ impl Browser {
         } else {
             left + 77 + gutter / 2
         };
-        let width = w.saturating_sub((address_x + gutter) as u32 + 207).max(12);
+        let width = w.saturating_sub((address_x + gutter) as u32 + 235).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
             .set_size(width, chrome::EDIT_VIEWPORT_HEIGHT);
@@ -578,7 +602,9 @@ impl Browser {
         self.address.set_size(width + 10, 30);
         self.go.set_position(address_x + width as i32 + 9, 50);
         self.go.set_size(24, 24);
-        self.star.set_position(address_x + width as i32 + 37, 50);
+        self.translate.set_position(address_x + width as i32 + 37, 50);
+        self.translate.set_size(24, 24);
+        self.star.set_position(address_x + width as i32 + 65, 50);
         self.star.set_size(24, 24);
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
         self.proxy_button
@@ -754,7 +780,7 @@ impl Browser {
         RECT {
             left: bounds.left - 8,
             top: bounds.top - 4,
-            right: bounds.right + 68,
+            right: bounds.right + 96,
             bottom: bounds.bottom + 4,
         }
     }
@@ -891,6 +917,7 @@ impl Browser {
     fn queue_web_at(&self, index: usize, target: Destination) {
         let mut tabs = self.tabs.borrow_mut();
         let tab = &mut tabs[index];
+        tab.restore_url = None;
         tab.manager = false;
         tab.screen = Screen::Web;
         let id = tab.pending.as_ref().map(|(id, _)| *id).unwrap_or_else(|| {
@@ -1072,7 +1099,7 @@ impl Browser {
             | Event::Changed(i)
             | Event::Favicon(i)
             | Event::Popup(i, ..)
-            | Event::Key(i, _, _) => *i,
+            | Event::Key(i, _) => *i,
         };
         let index = self
             .tabs
@@ -1116,8 +1143,9 @@ impl Browser {
                     let web = self.tabs.borrow()[i].web.clone().unwrap();
                     let (source, title, _, _) = web.state();
                     if let Ok(url) = Url::parse(&source) {
-                        let title_changed = self.remember_page_title(&url, &title);
                         self.remember(&url);
+                        let title_changed = self.remember_page_title(&url, &title);
+                        recovery::changed();
                         if title_changed {
                             self.update_completion();
                         }
@@ -1166,17 +1194,8 @@ impl Browser {
                     let _ = unsafe { deferral.Complete() };
                 }
             }
-            Event::Key(_, key, shift) if active => match key {
-                key if self.tab_bookmark_key(key as u16, shift) => {}
-                0x7a => self.toggle_fullscreen(),
-                0x4c => {
-                    self.address.set_focus();
-                    self.address.set_selection(0..u32::MAX)
-                }
-                0x54 if shift => self.reopen_tab(),
-                0x54 => self.add_tab_from_keyboard(),
-                0x57 => self.close_active_tab(),
-                _ => {}
+            Event::Key(_, action) if active => unsafe {
+                PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_SHORTCUT_ACTION, action as usize, 0);
             },
             _ => {}
         }
@@ -1194,7 +1213,8 @@ impl Browser {
         if !web.awaiting_insecure(navigation, &address) {
             return;
         }
-        let allowed = if self.http_prompt_open.replace(true) {
+        let https_only = self.prefs.borrow().https_only;
+        let allowed = if https_only || self.http_prompt_open.replace(true) {
             false
         } else {
             let allowed = dialogs::confirm_http(&self.window, &address);
@@ -1217,7 +1237,7 @@ impl Browser {
                     drop(tabs);
                     if active {
                         self.address.set_text("");
-                        self.message("Navigation canceled.");
+                                self.message(if https_only { "HTTPS-only mode blocked this HTTP page." } else { "Navigation canceled." });
                     }
                 } else if active {
                     self.address.set_text(&current);
@@ -1226,6 +1246,33 @@ impl Browser {
                     self.nav_buttons();
                 }
             }
+        }
+    }
+    fn keyboard_action(&self, action: shortcuts::Action) {
+        use shortcuts::Action::*;
+        match action {
+            Address => {
+                self.address.set_focus();
+                self.address.set_selection(0..u32::MAX);
+            }
+            NewTab => self.add_tab_from_keyboard(),
+            CloseTab => self.close_active_tab(),
+            ReopenTab => self.reopen_tab(),
+            NextTab | PreviousTab => {
+                let count = self.tabs.borrow().len();
+                let delta = if action == PreviousTab { count - 1 } else { 1 };
+                self.switch_tab((self.active.get() + delta) % count);
+            }
+            Bookmark => self.toggle_bookmark(),
+            Bookmarks => self.library(false),
+            BookmarksToolbar => self.edit_pref(|p| p.bookmarks_bar = !p.bookmarks_bar),
+            History => self.library(true),
+            Extensions => self.open_extensions(),
+            Back => self.history_step(-1),
+            Forward => self.history_step(1),
+            Reload => self.history_step(0),
+            Fullscreen => self.toggle_fullscreen(),
+            Logins => logins::show(self),
         }
     }
     fn native_navigate(&self, url: Url, target: Option<usize>, assets: bool) {
@@ -1609,6 +1656,12 @@ impl Browser {
             self.open_extensions();
             return;
         }
+        match self.address.text().trim() {
+            "about:keyboard" => { shortcuts::settings(self); return; }
+            "about:logins" => { logins::show(self); return; }
+            "about:history" => { self.library(true); return; }
+            _ => {}
+        }
         let address = self.resolve(&self.address.text());
         match address {
             Ok(url) => {
@@ -1661,6 +1714,7 @@ impl Browser {
         });
     }
     fn nav_buttons(&self) {
+        self.translate.set_enabled(self.translation_source().is_some());
         if let Some(w) = self.current_web() {
             let (_, _, b, f) = w.state();
             self.back.set_enabled(b);
@@ -1678,6 +1732,40 @@ impl Browser {
         unsafe {
             InvalidateRect(self.star.handle.hwnd().unwrap() as isize, ptr::null(), 0);
         }
+    }
+    fn translation_source(&self) -> Option<Url> {
+        let source = self.current_web().map(|web| web.state().0)?;
+        let mut url = silentfox::destination(&source, None).ok()?;
+        let host = url.domain()?;
+        if !host.contains('.') || [".local", ".lan", ".internal", ".localhost", ".home.arpa"]
+            .iter().any(|suffix| host.ends_with(suffix))
+        {
+            return None;
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url)
+    }
+    fn translate_page(&self) {
+        let Some(source) = self.translation_source() else { return; };
+        let languages = [
+            ("English", "en"), ("Spanish", "es"), ("French", "fr"), ("German", "de"),
+            ("Italian", "it"), ("Portuguese", "pt"), ("Japanese", "ja"), ("Korean", "ko"),
+            ("Chinese (simplified)", "zh-CN"),
+        ];
+        let mut items = vec![(900, "Translate page with Google".into(), false)];
+        items.extend(languages.iter().enumerate().map(|(index, (name, _))| {
+            (index + 1, format!("Translate to {name}"), true)
+        }));
+        let choice = unsafe { chrome::browser_menu(
+            self.translate.handle.hwnd().unwrap() as isize,
+            self.window.handle.hwnd().unwrap() as isize,
+            &items,
+        ) };
+        let Some((_, language)) = choice.checked_sub(1).and_then(|index| languages.get(index as usize)) else { return; };
+        let mut target = Url::parse("https://translate.google.com/translate").unwrap();
+        target.query_pairs_mut().append_pair("sl", "auto").append_pair("tl", language).append_pair("u", source.as_str());
+        self.open_link_tab(target, true);
     }
     fn tiles(&self) -> Vec<Shortcut> {
         let p = self.prefs.borrow();
@@ -1875,6 +1963,9 @@ impl Browser {
             return false;
         }
         titles.insert(url.as_str().to_owned(), title);
+        if let (Some(db), Some(title)) = (&self.history_db, titles.get(url.as_str())) {
+            let _ = history::title(db, url, title);
+        }
         true
     }
     fn remember(&self, u: &Url) {
@@ -1893,6 +1984,9 @@ impl Browser {
                     self.recent_titles.borrow_mut().remove(removed.as_str());
                 }
             }
+        }
+        if let Some(db) = &self.history_db {
+            let _ = history::remember(db, u);
         }
         self.update_completion();
     }
@@ -2039,6 +2133,7 @@ impl Browser {
                     theme::arm_animation(self.window.handle.hwnd().unwrap() as _);
                 }
                 self.prefs.replace(p);
+                silentfox::secure_dns::select(self.prefs.borrow().secure_dns);
                 self.update_completion();
                 for t in self.tabs.borrow().iter() {
                     if let Some(w) = &t.web {
@@ -2058,6 +2153,12 @@ impl Browser {
         }
     }
     fn choose_setting(&self, i: usize) {
+        match i {
+            personalize::SHORTCUT_SETTINGS => return shortcuts::settings(self),
+            personalize::SAVED_LOGINS => return logins::show(self),
+            personalize::CLEAR_DATA => return self.clear_data(),
+            _ => {}
+        }
         if i == personalize::REMOVE_THEME {
             if dialogs::confirm(
                 &self.window,
@@ -2118,6 +2219,14 @@ impl Browser {
         if choice > 0 {
             match i {
                 personalize::THEME => self.edit_pref(|p| p.toolbar_theme = choice - 1),
+                personalize::ISOLATE_SITES if choice - 1 != current => {
+                    self.edit_pref(|prefs| prefs.isolate_sites = choice == 2);
+                    dialogs::info(
+                        &self.window,
+                        "Third-party cookies",
+                        "Restart all SilentFox windows to apply this setting.",
+                    );
+                }
                 personalize::HOME_PAGE if choice == 1 => self.edit_pref(|p| p.home_url = None),
                 personalize::HOME_PAGE => {
                     let current = self.prefs.borrow().home_url.clone().unwrap_or_default();
@@ -2134,6 +2243,51 @@ impl Browser {
                 _ => self.edit_pref(|p| personalize::set(p, i, choice - 1)),
             }
         }
+    }
+    fn clear_data(&self) {
+        let items = [
+            ("Browsing history", "history"),
+            ("Cookies and site data", "cookies"),
+            ("Cached files", "cache"),
+            ("History, cookies and cache", "all"),
+        ].into_iter().map(|(label, id)| (label.into(), id.into())).collect();
+        let Ok(Some(choice)) = dialogs::choose(&self.window, "Clear browsing data", items, "Continue") else { return; };
+        let history = matches!(choice.as_str(), "history" | "all");
+        let site_data = matches!(choice.as_str(), "cookies" | "all");
+        let cache = matches!(choice.as_str(), "cache" | "all");
+        let warning = if site_data { "Clear the selected browsing data? Clearing cookies signs you out of websites." }
+            else { "Clear the selected browsing data?" };
+        if !dialogs::confirm(&self.window, "Clear browsing data", warning) {
+            return;
+        }
+        let web = self.current_web().or_else(|| self.tabs.borrow().iter().find_map(|tab| tab.web.clone()))
+            .or_else(|| self.warm_web.borrow().clone());
+        if let Some(web) = web {
+            if let Err(error) = web.clear_data(history, site_data, cache) {
+                dialogs::info(&self.window, "Clear browsing data", &error);
+                return;
+            }
+        } else if site_data || cache {
+            dialogs::info(&self.window, "Clear browsing data", "Open a web tab to access site data and the cache.");
+            return;
+        }
+        if history {
+            if let Some(db) = &self.history_db {
+                if let Err(error) = db.execute("DELETE FROM visits", []) {
+                    dialogs::info(&self.window, "Clear browsing data", &error.to_string());
+                    return;
+                }
+            }
+            self.recent.borrow_mut().clear();
+            self.recent_titles.borrow_mut().clear();
+            if !private_window() {
+                self.edit_pref(|p| {
+                    p.address_choices.clear();
+                    p.address_titles.clear();
+                });
+            }
+        }
+        dialogs::info(&self.window, "Clear browsing data", "Selected data cleared.");
     }
     fn import_theme(&self) {
         let mut file = nwg::FileDialog::default();
@@ -2347,13 +2501,14 @@ impl Browser {
             }
             return;
         }
-        let rows = self
-            .recent
-            .borrow()
-            .iter()
-            .map(|u| (u.to_string(), u.to_string()))
-            .collect();
-        match dialogs::library(&self.window, "Session history", rows) {
+        let rows = self.history_db.as_ref().and_then(|db| history::rows(db).ok())
+            .unwrap_or_else(|| self.recent.borrow().iter()
+                .map(|u| history::Record {
+                    url: u.to_string(),
+                    title: self.recent_titles.borrow().get(u.as_str()).cloned().unwrap_or_default(),
+                    age: 0, date: String::new(),
+                }).collect());
+        match dialogs::browsing_history(&self.window, rows) {
             Ok(Some(url)) => {
                 if let Ok(u) = Url::parse(&url) {
                     self.navigate(u, None, false)
@@ -2626,6 +2781,10 @@ impl Browser {
             std::mem::take(&mut tabs[index].state)
         };
         self.restore_tab_state(next);
+        let recover = self.tabs.borrow_mut()[index].restore_url.take();
+        if let Some(url) = recover {
+            self.queue_web_at(index, Destination::Address(url));
+        }
         self.finish_web_handoff();
         if let Some(web) = previous {
             // The incoming page and the native canvas both present asynchronously.
@@ -2737,6 +2896,7 @@ impl Browser {
         let mut tabs = self.tabs.borrow_mut();
         tabs.push(Tab {
             pending: None,
+            restore_url: None,
             screen,
             web: None,
             manager: false,
@@ -2832,14 +2992,19 @@ impl Browser {
     }
     fn open_menu(&self) {
         let ready = !self.busy.get();
+        let caption = |name: &str, action| {
+            let shortcut = self.prefs.borrow().keyboard.label(action);
+            if shortcut.is_empty() { name.into() } else { format!("{name}    {shortcut}") }
+        };
         let mut items = vec![
             (1, "New tab".into(), ready),
             (2, "Close tab".into(), ready),
             (
                 27,
-                "Reopen closed tab    Ctrl+Shift+T".into(),
+                caption("Reopen closed tab", shortcuts::Action::ReopenTab),
                 ready && !self.closed_tabs.borrow().is_empty(),
             ),
+            (31, "Saved passwords".into(), !private_window()),
             (0, String::new(), false),
             (7, "New window".into(), true),
             (22, "New private window".into(), true),
@@ -2855,7 +3020,7 @@ impl Browser {
             (18, "Save page as…".into(), self.current_web().is_some()),
             (15, "Print…".into(), self.current_web().is_some()),
             (19, "Find in page…".into(), self.current_web().is_some()),
-            (16, "Full screen    F11".into(), true),
+            (16, caption("Full screen", shortcuts::Action::Fullscreen), true),
             (0, String::new(), false),
             (17, "Settings".into(), ready),
             (
@@ -2916,6 +3081,10 @@ impl Browser {
             1 => self.add_tab(),
             2 => self.close_active_tab(),
             27 => self.reopen_tab(),
+            7 if !private_window() => {
+                self.new_window_requested.set(true);
+                unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
+            }
             7 | 22 => {
                 if let Ok(exe) = std::env::current_exe() {
                     let mut command = std::process::Command::new(exe);
@@ -2933,9 +3102,11 @@ impl Browser {
             23 => {
                 dialogs::info(&self.window, "About SilentFox",concat!("SilentFox ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
             }
-            24 => unsafe {
-                PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_CLOSE, 0, 0);
-            },
+            24 => {
+                self.exit_requested.set(true);
+                unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
+            }
+            31 => logins::show(self),
             11..=15 | 18..=21 => {
                 if let Some(w) = self.current_web() {
                     if let Err(e) = w.menu_action(id) {
@@ -3513,6 +3684,12 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         Some(0)
                     }
+                    WM_SHORTCUT_ACTION => {
+                        if let Some((action, _, _)) = shortcuts::ACTIONS.iter().find(|(action, _, _)| *action as usize == w) {
+                            a.keyboard_action(*action);
+                        }
+                        Some(0)
+                    }
                     WM_REPAINT_RETURNED_WINDOW => {
                         repaint_pending.set(false);
                         if IsWindowVisible(raw as _) != 0 && IsIconic(raw as _) == 0 {
@@ -3618,7 +3795,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         for (b, face) in [
                             (
                                 &a.proxy_button,
-                                chrome::Face::CenteredAction(if silentfox::proxy::enabled() {
+                                chrome::Face::Proxy(if silentfox::proxy::enabled() {
                                     "Proxy on"
                                 } else {
                                     "Proxy"
@@ -3675,7 +3852,9 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             (&a.menu, "☰"),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
-                                chrome::draw(item, chrome::Face::Glyph(g));
+                                let navigation = [&a.back, &a.forward, &a.reload]
+                                    .iter().any(|control| control.handle == b.handle);
+                                chrome::draw(item, if navigation { chrome::Face::Navigation(g) } else { chrome::Face::Glyph(g) });
                                 return Some(1);
                             }
                         }
@@ -3695,6 +3874,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             ),
                             (&a.quit, chrome::Face::Caption("×", true)),
                             (&a.go, chrome::Face::FieldGlyph("→")),
+                            (&a.translate, chrome::Face::FieldGlyph("文")),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 chrome::draw(item, face);
@@ -3949,6 +4129,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnKeyEnter if handle == a.address => a.enter(false),
                 OnButtonClick if handle == a.menu => a.open_menu(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
+                OnButtonClick if handle == a.translate => a.translate_page(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
                 OnButtonClick if handle == a.proxy_button => a.proxy_action(false),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
@@ -4169,23 +4350,53 @@ fn run() -> Result<(), nwg::NwgError> {
     let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
     nwg::Font::set_global_family("Segoe UI")?;
+    let block_cookies = std::env::current_exe().ok()
+        .and_then(|exe| Prefs::load(exe.parent()?).ok())
+        .is_some_and(|prefs| prefs.isolate_sites);
+    engine::configure_cookie_policy(block_cookies).map_err(nwg::NwgError::control_create)?;
     let first = create_window(None)?;
     let mut windows = vec![first];
-    if let Some(session) = session {
-        for (index, saved) in session.windows.into_iter().enumerate() {
-            if index != 0 {
-                windows.push(create_window(Some(&windows[0].app))?);
+    silentfox::secure_dns::select(windows[0].app.prefs.borrow().secure_dns);
+    let mut journal = if private_window() {
+        None
+    } else {
+        std::env::current_exe().ok().and_then(|exe| recovery::Journal::open(exe.parent()?).ok())
+    };
+    if journal.is_some() {
+        recovery::enable();
+    }
+    let ordinary = session.is_none();
+    let saved = session.map(|session| session.windows).unwrap_or_else(|| {
+        if windows[0].app.prefs.borrow().restore_sessions {
+            if let Some(journal) = &journal {
+                return journal.previous().unwrap_or_default();
             }
-            saved.restore(&windows[index].app);
         }
-    } else if let Some(arg) = std::env::args().skip(1).find(|s| s != "--private-window") {
-        let app = &windows[0].app;
-        app.address.set_text(&arg);
-        app.enter(false);
+        Vec::new()
+    });
+    let restored = !saved.is_empty();
+    for (index, saved) in saved.into_iter().enumerate() {
+        if index != 0 {
+            windows.push(create_window(Some(&windows[0].app))?);
+        }
+        saved.restore(&windows[index].app);
+    }
+    if ordinary {
+        if let Some(arg) = std::env::args().skip(1).find(|s| s != "--private-window") {
+            let app = &windows[0].app;
+            if restored {
+                app.add_tab();
+            }
+            app.address.set_text(&arg);
+            app.enter(false);
+        }
+    }
+    if let Some(journal) = &mut journal {
+        let _ = journal.checkpoint(&windows);
     }
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT,
+            GetKeyState, VK_CONTROL,
         };
         let mut middle_down = 0;
         let mut shortcuts = shortcut_drag::Gesture::default();
@@ -4193,7 +4404,35 @@ fn run() -> Result<(), nwg::NwgError> {
         let mut address_drag = url_drop::AddressDrag::default();
         let mut msg: MSG = zeroed();
         loop {
-            windows.retain(|window| !window.app.closing.get());
+            if windows.iter().any(|window| window.app.exit_requested.get()) {
+                if let Some(journal) = &mut journal {
+                    let _ = journal.checkpoint(&windows);
+                }
+                for window in &windows {
+                    window.app.save_window_state();
+                    window.app.stop_video();
+                }
+                break;
+            }
+            if windows.iter().any(|window| window.app.closing.get()) {
+                let exit = windows.iter().all(|window| window.app.closing.get());
+                if exit {
+                    if let Some(journal) = &mut journal {
+                        let _ = journal.checkpoint(&windows);
+                    }
+                    break;
+                }
+                windows.retain(|window| !window.app.closing.get());
+                recovery::changed();
+            }
+            if let Some(app) = windows.iter().find_map(|window| {
+                window.app.new_window_requested.replace(false).then(|| window.app.clone())
+            }) {
+                match create_window(Some(&app)) {
+                    Ok(window) => windows.push(window),
+                    Err(error) => dialogs::info(&app.window, "New window", &error.to_string()),
+                }
+            }
             if let Some((app, config)) = windows.iter().find_map(|window| {
                 window
                     .app
@@ -4214,6 +4453,12 @@ fn run() -> Result<(), nwg::NwgError> {
             drag.finish_deferred(&mut windows);
             if windows.is_empty() || GetMessageW(&mut msg, 0, 0, 0) <= 0 {
                 break;
+            }
+            if recovery::consume(&msg) {
+                if let Some(journal) = &mut journal {
+                    let _ = journal.checkpoint(&windows);
+                }
+                continue;
             }
             address_drag.reconcile();
             drag.reconcile(&windows);
@@ -4346,68 +4591,20 @@ fn run() -> Result<(), nwg::NwgError> {
                         }
                     }
                 }
-                if key == 0x7a {
-                    if msg.message == WM_KEYDOWN
-                        && (msg.lParam & (1 << 30)) == 0
-                        && GetKeyState(VK_CONTROL as i32) >= 0
-                        && GetKeyState(0x10) >= 0
-                        && GetKeyState(VK_MENU as i32) >= 0
-                    {
-                        app.toggle_fullscreen();
-                    }
-                    continue;
-                }
                 if key == 0x1b && app.fullscreen.get().is_some() && (msg.lParam & (1 << 30)) == 0 {
                     app.toggle_fullscreen();
                     continue;
                 }
-                if GetKeyState(VK_CONTROL as i32) < 0 {
-                    if app.tab_bookmark_key(key, GetKeyState(0x10) < 0) {
-                        continue;
-                    }
-                    if key == 0x41 && GetKeyState(0x10) < 0 {
-                        app.open_extensions();
-                        continue;
-                    }
-                    if key == 0x41 && msg.hwnd == app.address.handle.hwnd().unwrap() as isize {
-                        SendMessageW(msg.hwnd, 0x00b1, 0, -1); // EM_SETSEL
-                        continue;
-                    }
-                    match key {
-                        0x44 => {
-                            app.toggle_bookmark();
-                            continue;
-                        }
-                        0x4c => {
-                            app.address.set_focus();
-                            app.address.set_selection(0..u32::MAX);
-                            continue;
-                        }
-                        0x54 => {
-                            if GetKeyState(0x10) < 0 {
-                                if msg.lParam & (1 << 30) == 0 {
-                                    app.reopen_tab();
-                                }
-                            } else {
-                                app.add_tab_from_keyboard();
-                            }
-                            continue;
-                        }
-                        0x57 => {
-                            app.close_active_tab();
-                            continue;
-                        }
-                        0x52 => {
-                            app.history_step(0);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                } else if GetKeyState(VK_MENU as i32) < 0 && matches!(key, VK_LEFT | VK_RIGHT) {
-                    app.history_step(if key == VK_LEFT { -1 } else { 1 });
+                let modifiers = shortcuts::modifiers();
+                if address_edit && key == 0x41 && GetKeyState(VK_CONTROL as i32) < 0 {
+                    SendMessageW(msg.hwnd, 0x00b1, 0, -1);
                     continue;
-                } else if key == VK_F5 {
-                    app.history_step(0);
+                }
+                let action = app.prefs.borrow().keyboard.action(key, modifiers);
+                if let Some(action) = action {
+                    if msg.lParam & (1 << 30) == 0 {
+                        app.keyboard_action(action);
+                    }
                     continue;
                 }
             }

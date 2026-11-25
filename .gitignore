@@ -8,6 +8,11 @@
 /silentfox-bookmarks.lock
 /silentfox-settings.json
 /silentfox-settings.lock
+/silentfox-history.sqlite3*
+/silentfox-session.json
+/silentfox-recovery.lock
+/silentfox-logins.bin
+/silentfox-logins.lock
 /silentfox-themes/
 /silentfox-favicons/
 /silentfox-new-tab-images/

@@ -164,8 +164,10 @@ pub fn https_client(seconds: u64, redirect_error: bool) -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(seconds)));
     if let Some(active) = ACTIVE.get().and_then(Option::as_ref) {
         builder = builder.proxy(Some(active.proxy.clone()));
+        builder.build().into()
+    } else {
+        crate::secure_dns::agent(builder.build())
     }
-    builder.build().into()
 }
 
 #[test]

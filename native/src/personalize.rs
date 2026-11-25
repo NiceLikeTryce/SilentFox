@@ -23,6 +23,11 @@ pub struct Prefs {
     pub tracking: usize,
     pub autofill: bool,
     pub passwords: bool,
+    pub restore_sessions: bool,
+    pub keyboard: crate::shortcuts::Bindings,
+    pub https_only: bool,
+    pub isolate_sites: bool,
+    pub secure_dns: usize,
     pub recent_tiles: bool,
     pub home_background: crate::home_page::Background,
     pub show_weather: bool,
@@ -65,6 +70,11 @@ impl Default for Prefs {
             tracking: 1,
             autofill: false,
             passwords: false,
+            restore_sessions: true,
+            keyboard: Default::default(),
+            https_only: false,
+            isolate_sites: false,
+            secure_dns: 0,
             recent_tiles: true,
             home_background: Default::default(),
             show_weather: true,
@@ -103,6 +113,7 @@ impl Prefs {
                     || p.zoom >= ZOOMS.len()
                     || p.appearance >= 3
                     || p.tracking >= 3
+                    || p.secure_dns > 2
                     || p.theme_library.len() > 64
                     || (p.toolbar_theme >= 3 && p.active_theme().is_none())
                     || p.shortcut_rows > 4
@@ -215,7 +226,14 @@ pub const BROWSE_THEMES: usize = 18;
 pub const HOME_PAGE: usize = 19;
 pub const IMPORT_THEME: usize = 21;
 pub const REMOVE_THEME: usize = 22;
-pub const LABELS: [&str; 23] = [
+pub const RESTORE_SESSIONS: usize = 23;
+pub const SHORTCUT_SETTINGS: usize = 24;
+pub const SAVED_LOGINS: usize = 25;
+pub const CLEAR_DATA: usize = 26;
+pub const HTTPS_ONLY: usize = 27;
+pub const ISOLATE_SITES: usize = 28;
+pub const DNS: usize = 29;
+pub const LABELS: [&str; 30] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
@@ -239,9 +257,17 @@ pub const LABELS: [&str; 23] = [
     "Inline address autocomplete",
     "Import Firefox theme",
     "Remove active imported theme",
+    "Open previous windows and tabs",
+    "Keyboard shortcuts",
+    "Saved passwords",
+    "Clear browsing data",
+    "HTTPS-only mode",
+    "Block third-party cookies",
+    "DNS over HTTPS (native requests)",
 ];
-pub const GROUP: [usize; 23] = [
+pub const GROUP: [usize; 30] = [
     0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
+    0, 0, 3, 3, 3, 3, 3,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
@@ -261,7 +287,7 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
             .get(prefs.toolbar_theme)
             .cloned()
             .unwrap_or_else(|| "SilentFox".into()),
-        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME => return label.into(),
+        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME | SHORTCUT_SETTINGS | SAVED_LOGINS | CLEAR_DATA => return label.into(),
         HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "SilentFox Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };
@@ -280,6 +306,7 @@ pub fn choices(i: usize) -> Vec<String> {
             .map(String::from)
             .to_vec(),
         7 => ["Basic", "Balanced", "Strict"].map(String::from).to_vec(),
+        DNS => ["Use system DNS", "Cloudflare", "Google"].map(String::from).to_vec(),
         _ => ["Off", "On"].map(String::from).to_vec(),
     }
 }
@@ -298,6 +325,10 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         11 => p.pinch_zoom as usize,
         12 => p.swipe_navigation as usize,
         20 => p.inline_completion as usize,
+        RESTORE_SESSIONS => p.restore_sessions as usize,
+        HTTPS_ONLY => p.https_only as usize,
+        ISOLATE_SITES => p.isolate_sites as usize,
+        DNS => p.secure_dns,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -316,6 +347,10 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         11 => p.pinch_zoom = v != 0,
         12 => p.swipe_navigation = v != 0,
         20 => p.inline_completion = v != 0,
+        RESTORE_SESSIONS => p.restore_sessions = v != 0,
+        HTTPS_ONLY => p.https_only = v != 0,
+        ISOLATE_SITES => p.isolate_sites = v != 0,
+        DNS => p.secure_dns = v,
         _ => p.blocked_permissions[i - 13] = v != 0,
     }
 }
