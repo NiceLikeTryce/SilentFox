@@ -210,6 +210,28 @@ impl Browser {
             .size((920, 650))
             .title("SilentFox")
             .build(&mut window)?;
+        if let Some(hwnd) = window.handle.hwnd() {
+            unsafe {
+                let hwnd = hwnd as isize;
+                let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+                for (kind, x, y) in [
+                    (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+                    (ICON_BIG, SM_CXICON, SM_CYICON),
+                ] {
+                    let icon = LoadImageW(
+                        module,
+                        1 as *const u16,
+                        IMAGE_ICON,
+                        GetSystemMetrics(x),
+                        GetSystemMetrics(y),
+                        LR_SHARED,
+                    );
+                    if icon != 0 {
+                        SendMessageW(hwnd, WM_SETICON, kind as usize, icon);
+                    }
+                }
+            }
+        }
         let mut address_host = Default::default();
         nwg::ExternCanvas::builder()
             .parent(Some(&window))
