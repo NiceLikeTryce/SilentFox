@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod autocomplete;
+mod bookmark_library;
 mod bookmark_toolbar;
 mod bookmarks;
 mod dialogs;
@@ -2178,25 +2179,24 @@ impl Browser {
         }
     }
     fn import_bookmarks(&self) {
+        if let Some(path) = Self::pick_bookmark_source(&self.window) {
+            self.import_source(Path::new(&path));
+        }
+    }
+    fn pick_bookmark_source(owner: &nwg::Window) -> Option<std::path::PathBuf> {
         let mut sources = bookmarks::firefox_profiles();
         sources.extend(bookmarks::chrome_profiles());
         if !sources.is_empty() {
             sources.push(("Choose a bookmarks file…".into(), String::new()));
-            match dialogs::choose(
-                &self.window,
-                "Import Browser Data — Bookmarks",
-                sources,
-                "Import",
-            ) {
+            match dialogs::choose(owner, "Import Browser Data — Bookmarks", sources, "Import") {
                 Ok(Some(path)) if !path.is_empty() => {
-                    self.import_source(Path::new(&path));
-                    return;
+                    return Some(path.into());
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => return,
+                Ok(None) => return None,
                 Err(err) => {
-                    dialogs::info(&self.window, "Import bookmarks", &err.to_string());
-                    return;
+                    dialogs::info(owner, "Import bookmarks", &err.to_string());
+                    return None;
                 }
             }
         }
@@ -2213,14 +2213,12 @@ impl Browser {
             builder = builder.default_folder(dir.to_string_lossy());
         }
         if let Err(e) = builder.build(&mut file) {
-            dialogs::info(&self.window, "Import bookmarks", &e.to_string());
-            return;
+            dialogs::info(owner, "Import bookmarks", &e.to_string());
+            return None;
         }
-        if file.run(Some(&self.window)) {
-            if let Ok(src) = file.get_selected_item() {
-                self.import_source(Path::new(&src));
-            }
-        }
+        file.run(Some(owner))
+            .then(|| file.get_selected_item().ok().map(std::path::PathBuf::from))
+            .flatten()
     }
     fn import_source(&self, source: &Path) {
         let result = std::env::current_exe()
@@ -2241,31 +2239,19 @@ impl Browser {
         }
     }
     fn library(&self, history: bool) {
-        let rows = if history {
-            self.recent
-                .borrow()
-                .iter()
-                .map(|u| (u.to_string(), u.to_string()))
-                .collect()
-        } else {
-            self.saved
-                .borrow()
-                .iter()
-                .map(|b| {
-                    let path = b.folders.join(" › ");
-                    (format!("{path}   {}   {}", b.title, b.url), b.url.clone())
-                })
-                .collect()
-        };
-        match dialogs::library(
-            &self.window,
-            if history {
-                "Session history"
-            } else {
-                "Bookmark Library"
-            },
-            rows,
-        ) {
+        if !history {
+            if let Err(error) = bookmark_library::open(self) {
+                dialogs::info(&self.window, "Bookmark Library", &error.to_string());
+            }
+            return;
+        }
+        let rows = self
+            .recent
+            .borrow()
+            .iter()
+            .map(|u| (u.to_string(), u.to_string()))
+            .collect();
+        match dialogs::library(&self.window, "Session history", rows) {
             Ok(Some(url)) => {
                 if let Ok(u) = Url::parse(&url) {
                     self.navigate(u, None, false)
@@ -2309,6 +2295,19 @@ impl Browser {
     }
     fn show_bookmarks(&self, entries: Vec<bookmarks::Bookmark>) -> Result<(), nwg::NwgError> {
         let mut folders = self.prefs.borrow().toolbar_folders.clone();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(library) = bookmarks::library(exe.parent().unwrap()) {
+                for path in library
+                    .folders
+                    .iter()
+                    .filter(|path| path.first().is_some_and(|name| name == bookmarks::ROOTS[0]))
+                {
+                    if let Some(name) = path.get(1).filter(|name| !folders.contains(name)) {
+                        folders.push(name.clone());
+                    }
+                }
+            }
+        }
         for name in entries
             .iter()
             .filter_map(bookmarks::Bookmark::toolbar_folder)

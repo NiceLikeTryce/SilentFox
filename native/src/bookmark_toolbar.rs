@@ -125,7 +125,7 @@ impl Browser {
         true
     }
 
-    fn bookmark_action(&self, choice: usize, mark: bookmarks::Bookmark) {
+    pub(super) fn bookmark_action(&self, choice: usize, mark: bookmarks::Bookmark) {
         match choice {
             10 | 11 if !self.busy.get() => {
                 if let Ok(url) = Url::parse(&mark.url) {
@@ -245,6 +245,7 @@ impl Browser {
                         self.bookmark_draft(&url)
                     } else {
                         bookmarks::Bookmark {
+                            tags: old.as_ref().map_or_else(Vec::new, |mark| mark.tags.clone()),
                             url: edited.url,
                             title: edited.name,
                             folders: Vec::new(),

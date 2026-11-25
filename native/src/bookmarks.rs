@@ -68,12 +68,14 @@ pub fn chrome_profiles() -> Vec<(String, String)> {
     profiles
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
     #[serde(default)]
     pub folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 impl Bookmark {
     pub fn from_url(u: &Url) -> Self {
@@ -81,6 +83,7 @@ impl Bookmark {
             url: u.to_string(),
             title: u.host_str().unwrap_or(u.as_str()).to_owned(),
             folders: Vec::new(),
+            tags: Vec::new(),
         }
     }
     pub fn with_page_title(mut self, title: &str) -> Self {
@@ -112,19 +115,173 @@ fn toolbar_root(name: &str) -> bool {
     matches!(name, "Bookmarks Toolbar" | "Bookmarks Bar" | "Toolbar")
 }
 pub fn read(folder: &Path) -> io::Result<Vec<Bookmark>> {
-    let path = folder.join("cove-bookmarks.json");
+    Ok(library(folder)?.entries)
+}
+
+pub const ROOTS: [&str; 4] = [
+    "Bookmarks Toolbar",
+    "Bookmarks Menu",
+    "Other Bookmarks",
+    "Mobile Bookmarks",
+];
+pub type Folder = Vec<String>;
+
+pub fn folder_path(path: &[String]) -> Folder {
+    let mut path: Folder = path
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect();
+    if path.is_empty() {
+        path.push(ROOTS[0].to_owned());
+    } else if toolbar_root(&path[0]) {
+        path[0] = ROOTS[0].to_owned();
+    }
+    path
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub entries: Vec<Bookmark>,
+    pub folders: Vec<Folder>,
+}
+
+impl Library {
+    pub fn paths(&self) -> Vec<Folder> {
+        let mut paths: Vec<_> = ROOTS.into_iter().map(|name| vec![name.into()]).collect();
+        for path in self
+            .folders
+            .iter()
+            .cloned()
+            .chain(self.entries.iter().map(|mark| folder_path(&mark.folders)))
+        {
+            for depth in 1..=path.len() {
+                if !paths.iter().any(|item| item == &path[..depth]) {
+                    paths.push(path[..depth].to_vec());
+                }
+            }
+        }
+        paths
+    }
+
+    pub fn move_items(
+        &mut self,
+        marks: &[Bookmark],
+        folders: &[Folder],
+        target: &Folder,
+    ) -> io::Result<()> {
+        if target.is_empty() || !self.paths().contains(target) {
+            return Err(io::Error::other("Choose a destination folder."));
+        }
+        let mut paths = Vec::new();
+        for source in folders {
+            if source.len() < 2 || target.starts_with(source) {
+                return Err(io::Error::other("Choose a folder outside the selection."));
+            }
+            if &source[..source.len() - 1] == target.as_slice() {
+                continue;
+            }
+            let mut destination = target.clone();
+            destination.push(source.last().unwrap().clone());
+            paths.push((source.clone(), destination));
+        }
+        self.relocate(marks, target, &paths)
+    }
+
+    pub fn rename_folder(&mut self, path: &Folder, name: String) -> io::Result<()> {
+        if path.len() < 2 || !self.paths().contains(path) {
+            return Err(io::Error::other("Choose a bookmark folder."));
+        }
+        if path.last() == Some(&name) {
+            return Ok(());
+        }
+        let mut target = path.clone();
+        *target.last_mut().unwrap() = name;
+        self.relocate(&[], &Vec::new(), &[(path.clone(), target)])
+    }
+
+    fn relocate(
+        &mut self,
+        marks: &[Bookmark],
+        target: &Folder,
+        paths: &[(Folder, Folder)],
+    ) -> io::Result<()> {
+        let existing = self.paths();
+        let mut targets = HashSet::new();
+        for (_, to) in paths {
+            if existing.contains(to) || !targets.insert(to) {
+                return Err(io::Error::other(
+                    "That folder name already exists at the destination.",
+                ));
+            }
+        }
+        let remap = |path: &Folder| {
+            paths.iter().find_map(|(from, to)| {
+                path.strip_prefix(from.as_slice())
+                    .map(|suffix| [to.as_slice(), suffix].concat())
+            })
+        };
+        let mut entries = self.entries.clone();
+        let mut occupied = HashSet::new();
+        for entry in &self.entries {
+            let path = folder_path(&entry.folders);
+            if !marks.contains(entry) && remap(&path).is_none() {
+                occupied.insert((entry.url.clone(), path));
+            }
+        }
+        for entry in &mut entries {
+            let path = folder_path(&entry.folders);
+            let destination = if marks.contains(entry) {
+                Some(target.clone())
+            } else {
+                remap(&path)
+            };
+            if let Some(destination) = destination {
+                if !occupied.insert((entry.url.clone(), destination.clone())) {
+                    return Err(io::Error::other(
+                        "A bookmark with this address already exists in the destination folder.",
+                    ));
+                }
+                entry.folders = destination;
+            }
+        }
+        self.entries = entries;
+        for folder in &mut self.folders {
+            if let Some(destination) = remap(folder) {
+                *folder = destination;
+            }
+        }
+        for (_, to) in paths {
+            if !self.folders.contains(to) {
+                self.folders.push(to.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn library(folder: &Path) -> io::Result<Library> {
+    read_library(&folder.join("cove-bookmarks.json"))
+}
+
+pub fn read_library(path: &Path) -> io::Result<Library> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Library::default()),
         Err(e) => return Err(e),
     };
     if file.metadata()?.len() > 16 << 20 {
         return Err(io::Error::other("Bookmark file exceeds 16 MiB."));
     }
     let values: Vec<serde_json::Value> = serde_json::from_reader(file)?;
-    values
-        .into_iter()
-        .map(|v| {
+    let mut library = Library::default();
+    for v in values {
+        if let Some(path) = v.get("folder") {
+            let path: Folder = serde_json::from_value(path.clone())?;
+            if !path.is_empty() && path.len() <= 64 {
+                library.folders.push(folder_path(&path));
+            }
+        } else {
             let mut b = if let Some(s) = v.as_str() {
                 Bookmark::from_url(&cove_native::destination(s, None).map_err(io::Error::other)?)
             } else {
@@ -133,11 +290,23 @@ pub fn read(folder: &Path) -> io::Result<Vec<Bookmark>> {
             b.url = cove_native::destination(&b.url, None)
                 .map_err(io::Error::other)?
                 .to_string();
-            Ok(b)
-        })
-        .collect()
+            library.entries.push(b);
+        }
+    }
+    Ok(library)
 }
 fn modify(folder: &Path, edit: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<Vec<Bookmark>> {
+    Ok(edit_library(folder, |library| {
+        edit(&mut library.entries);
+        Ok(())
+    })?
+    .entries)
+}
+
+pub fn edit_library(
+    folder: &Path,
+    edit: impl FnOnce(&mut Library) -> io::Result<()>,
+) -> io::Result<Library> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -145,9 +314,9 @@ fn modify(folder: &Path, edit: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<Ve
         .write(true)
         .open(folder.join("cove-bookmarks.lock"))?;
     lock.lock()?;
-    let mut values = read(folder)?;
-    edit(&mut values);
-    let bytes = serde_json::to_vec_pretty(&values)?;
+    let mut values = library(folder)?;
+    edit(&mut values)?;
+    let bytes = backup(&values)?;
     if bytes.len() > 16 << 20 {
         return Err(io::Error::other("Bookmark file exceeds 16 MiB."));
     }
@@ -155,6 +324,66 @@ fn modify(folder: &Path, edit: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<Ve
     fs::write(&tmp, bytes)?;
     fs::rename(tmp, folder.join("cove-bookmarks.json"))?;
     Ok(values)
+}
+
+pub fn backup(library: &Library) -> io::Result<Vec<u8>> {
+    let mut values = serde_json::to_value(&library.entries)?
+        .as_array()
+        .unwrap()
+        .clone();
+    values.extend(
+        library
+            .folders
+            .iter()
+            .map(|folder| serde_json::json!({"folder":folder})),
+    );
+    Ok(serde_json::to_vec_pretty(&values)?)
+}
+
+pub fn html(library: &Library) -> String {
+    fn escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    fn write_folder(out: &mut String, library: &Library, paths: &[Folder], folder: &[String]) {
+        use std::fmt::Write;
+        for path in paths
+            .iter()
+            .filter(|path| path.len() == folder.len() + 1 && path.starts_with(folder))
+        {
+            let toolbar = if path.as_slice() == [ROOTS[0]] {
+                " PERSONAL_TOOLBAR_FOLDER=\"true\""
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "<DT><H3{toolbar}>{}</H3>\n<DL><p>",
+                escape(path.last().unwrap())
+            );
+            write_folder(out, library, paths, path);
+            out.push_str("</DL><p>\n");
+        }
+        for entry in library
+            .entries
+            .iter()
+            .filter(|entry| folder_path(&entry.folders) == folder)
+        {
+            let _ = writeln!(
+                out,
+                "<DT><A HREF=\"{}\" TAGS=\"{}\">{}</A>",
+                escape(&entry.url),
+                escape(&entry.tags.join(",")),
+                escape(&entry.title)
+            );
+        }
+    }
+    let mut out = String::from("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n");
+    write_folder(&mut out, library, &library.paths(), &[]);
+    out.push_str("</DL><p>\n");
+    out
 }
 pub fn change(
     folder: &Path,
@@ -288,6 +517,7 @@ fn entry(href: &str, title: &str, folders: &[String]) -> Option<Bookmark> {
             title.trim().chars().take(256).collect()
         },
         folders: folders.to_vec(),
+        tags: Vec::new(),
     })
 }
 fn from_html(source: &Path) -> io::Result<Vec<Bookmark>> {
@@ -314,10 +544,18 @@ fn from_html(source: &Path) -> io::Result<Vec<Bookmark>> {
                         }
                         "a" => {
                             pending = None;
-                            if let Some(b) = e
+                            if let Some(mut b) = e
                                 .attr("href")
                                 .and_then(|u| entry(u, &e.text().collect::<String>(), &path))
                             {
+                                b.tags = e
+                                    .attr("tags")
+                                    .unwrap_or("")
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|tag| !tag.is_empty())
+                                    .map(str::to_owned)
+                                    .collect();
                                 rows.push(b);
                             }
                         }
@@ -398,6 +636,46 @@ pub fn import(folder: &Path, source: &Path) -> io::Result<(Vec<Bookmark>, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_keeps_empty_folders_and_moves_nested_bookmarks_safely() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = vec![ROOTS[0].into(), "Samples".to_owned()];
+        let child = [source.as_slice(), &["Nested".to_owned()]].concat();
+        let target = vec![ROOTS[2].into()];
+        let url = Url::parse("https://example.com/").unwrap();
+        edit_library(directory.path(), |lib| {
+            lib.folders.push(child.clone());
+            let mut mark = Bookmark::from_url(&url);
+            mark.folders = child.clone();
+            mark.tags.push("test".into());
+            lib.entries.push(mark);
+            Ok(())
+        })
+        .unwrap();
+        let mut moved = edit_library(directory.path(), |lib| {
+            lib.move_items(&[], &[source], &target)
+        })
+        .unwrap();
+        assert_eq!(
+            moved.entries[0].folders,
+            vec![ROOTS[2], "Samples", "Nested"]
+        );
+        assert_eq!(moved.entries[0].tags, ["test"]);
+        let source = moved.entries[0].folders.clone();
+        assert!(moved
+            .move_items(&[], std::slice::from_ref(&source), &source)
+            .is_err());
+        assert!(read_library(&directory.path().join("cove-bookmarks.json"))
+            .unwrap()
+            .folders
+            .contains(&source));
+        let html_path = directory.path().join("export.html");
+        fs::write(&html_path, html(&moved)).unwrap();
+        let from_export = from_html(&html_path).unwrap();
+        assert_eq!(from_export[0].tags, ["test"]);
+        assert_eq!(from_export[0].folders, source);
+    }
 
     #[test]
     fn merge_html_and_firefox_database_keeps_titles_and_folders() {

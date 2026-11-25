@@ -108,7 +108,10 @@ fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, n
     b.set_size(92, 30);
     Ok(b)
 }
-fn themed_popup(win: &nwg::Window, primary: isize) -> Result<nwg::RawEventHandler, nwg::NwgError> {
+pub(super) fn themed_popup(
+    win: &nwg::Window,
+    primary: isize,
+) -> Result<nwg::RawEventHandler, nwg::NwgError> {
     use crate::{chrome, theme};
     use windows_sys::Win32::{
         Foundation::{POINT, RECT},
@@ -253,8 +256,12 @@ fn themed_popup(win: &nwg::Window, primary: isize) -> Result<nwg::RawEventHandle
                 SetDCBrushColor(dc, palette.panel);
                 Some(GetStockObject(DC_BRUSH))
             }
+            WM_MEASUREITEM if chrome::measure_menu(l) => Some(1),
             WM_DRAWITEM if l != 0 => {
                 let item = &*(l as *const DRAWITEMSTRUCT);
+                if chrome::draw_menu(item) {
+                    return Some(1);
+                }
                 if item.CtlType != ODT_BUTTON {
                     return None;
                 }
