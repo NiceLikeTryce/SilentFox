@@ -37,7 +37,7 @@ pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
 fn modal(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>, primary: isize) {
     modal_with_entry(owner, win, done, None, primary);
 }
-fn modal_with_entry(
+pub(super) fn modal_with_entry(
     owner: &nwg::Window,
     win: &nwg::Window,
     done: &Cell<bool>,
@@ -87,7 +87,7 @@ fn modal_with_entry(
         let _ = nwg::unbind_raw_event_handler(&paint);
     }
 }
-fn window(
+pub(super) fn window(
     owner: &nwg::Window,
     title: &str,
     size: (i32, i32),
@@ -110,7 +110,7 @@ fn popup_window(
         .build(&mut w)?;
     Ok(w)
 }
-fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, nwg::NwgError> {
+pub(super) fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, nwg::NwgError> {
     let b = crate::chrome::button(w, label)?;
     b.set_position(x, y);
     b.set_size(92, 30);
@@ -1057,81 +1057,6 @@ pub fn library(
     items: Vec<(String, String)>,
 ) -> Result<Option<String>, nwg::NwgError> {
     choose(owner, title, items, "Open")
-}
-
-pub(super) fn browsing_history(
-    owner: &nwg::Window,
-    rows: Vec<crate::history::Record>,
-) -> Result<Option<String>, nwg::NwgError> {
-    let win = window(owner, "Library · History", (880, 488))?;
-    let mut folders = nwg::ListBox::<String>::default();
-    nwg::ListBox::builder().parent(&win).position((14, 54)).size((163, 329))
-        .collection(["All History", "Today", "Yesterday", "Last 7 days", "Last 30 days", "Older"]
-            .into_iter().map(String::from).collect()).build(&mut folders)?;
-    folders.set_selection(Some(0));
-    let mut query = nwg::TextInput::default();
-    nwg::TextInput::builder().parent(&win).position((560, 15)).size((283, 28))
-        .placeholder_text(Some("Search History")).build(&mut query)?;
-    let mut list = nwg::ListView::default();
-    let palette = crate::theme::current();
-    let rgb = |color: u32| [color as u8, (color >> 8) as u8, (color >> 16) as u8];
-    nwg::ListView::builder().parent(&win).position((189, 54)).size((654, 329))
-        .list_style(nwg::ListViewStyle::Detailed)
-        .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::TAB_STOP | nwg::ListViewFlags::SINGLE_SELECTION)
-        .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT)
-        .text_color(rgb(palette.panel_ink)).background_color(rgb(palette.panel)).build(&mut list)?;
-    for (title, width) in [("Name", 226), ("Location", 259), ("Most Recent Visit", 147)] {
-        list.insert_column(nwg::InsertListViewColumn {
-            index: None, fmt: None, width: Some(width), text: Some(title.into()),
-        });
-    }
-    let open = button(&win, "Open", 749, 400)?;
-    let close = button(&win, "Close", 648, 400)?;
-    let main = open.handle.hwnd().unwrap() as isize;
-    let result = Rc::new(RefCell::new(None));
-    let done = Rc::new(Cell::new(false));
-    let selection = RefCell::new(Vec::new());
-    let refresh = |list: &nwg::ListView, query: &nwg::TextInput, group, rows: &[crate::history::Record], selection: &RefCell<Vec<usize>>| {
-        let needle = query.text().to_lowercase();
-        let matches = rows.iter().enumerate().filter(|(_, row)| {
-            (match group {
-                1 => row.age == 0, 2 => row.age == 1, 3 => row.age <= 7, 4 => row.age <= 30,
-                5 => row.age > 30, _ => true,
-            }) && (row.title.to_lowercase().contains(&needle) || row.url.to_lowercase().contains(&needle))
-        }).map(|(index, _)| index).collect::<Vec<_>>();
-        list.set_redraw(false);
-        list.clear();
-        for (position, &index) in matches.iter().enumerate() {
-            let row = &rows[index];
-            let name = if row.title.is_empty() { &row.url } else { &row.title };
-            let cells = [name, &row.url, &row.date].into_iter().enumerate().map(|(i, value)| nwg::InsertListViewItem {
-                index: None, column_index: i as i32, text: Some(value.clone()),
-            }).collect::<Vec<_>>();
-            list.insert_items_row(Some(position as i32), &cells);
-        }
-        selection.replace(matches);
-        list.set_redraw(true);
-        list.invalidate();
-    };
-    refresh(&list, &query, 0, &rows, &selection);
-    let output = result.clone();
-    let finished = done.clone();
-    let handler = nwg::full_bind_event_handler(&win.handle, move |event, _, control| match event {
-        nwg::Event::OnTextInput | nwg::Event::OnListBoxSelect if control == query || control == folders =>
-            refresh(&list, &query, folders.selection().unwrap_or(0), &rows, &selection),
-        nwg::Event::OnWindowClose => finished.set(true),
-        nwg::Event::OnButtonClick if control == close => finished.set(true),
-        nwg::Event::OnButtonClick | nwg::Event::OnListViewDoubleClick if control == open || control == list => {
-            if let Some(index) = list.selected_items().first().and_then(|pos| selection.borrow().get(*pos).copied()) {
-                output.replace(Some(rows[index].url.clone()));
-                finished.set(true);
-            }
-        }
-        _ => {}
-    });
-    modal(owner, &win, &done, main);
-    nwg::unbind_event_handler(&handler);
-    Ok(result.take())
 }
 
 pub enum VaultCommand {

@@ -10,6 +10,7 @@ mod profile_migration;
 mod proxy_switch;
 mod recovery;
 mod history;
+mod history_library;
 mod shortcuts;
 mod logins;
 mod shortcut_drag;
@@ -2508,7 +2509,7 @@ impl Browser {
                     title: self.recent_titles.borrow().get(u.as_str()).cloned().unwrap_or_default(),
                     age: 0, date: String::new(),
                 }).collect());
-        match dialogs::browsing_history(&self.window, rows) {
+        match history_library::open(&self.window, rows) {
             Ok(Some(url)) => {
                 if let Ok(u) = Url::parse(&url) {
                     self.navigate(u, None, false)

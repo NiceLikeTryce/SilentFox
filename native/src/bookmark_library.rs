@@ -171,7 +171,10 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
                 return None;
             }
             match (*(l as *const NMHDR)).code {
-                NM_CUSTOMDRAW => draw_header(&*(l as *const NMCUSTOMDRAW)),
+                NM_CUSTOMDRAW => {
+                    let p = theme::current();
+                    draw_library_header(&*(l as *const NMCUSTOMDRAW), theme::mix(p.panel, p.panel_ink, 9), p.panel_ink)
+                }
                 HDN_ITEMCLICKA | HDN_ITEMCLICKW => {
                     let clicked = &*(l as *const NMHEADERW);
                     if clicked.iButton == 0 && (0..4).contains(&clicked.iItem) {
@@ -1292,9 +1295,7 @@ fn split(selection: &[Row]) -> (Vec<Bookmark>, Vec<Folder>) {
     (marks, roots)
 }
 
-unsafe fn draw_header(draw: &NMCUSTOMDRAW) -> Option<isize> {
-    let palette = theme::current();
-    let background = theme::mix(palette.panel, palette.panel_ink, 9);
+pub(super) unsafe fn draw_library_header(draw: &NMCUSTOMDRAW, background: u32, ink: u32) -> Option<isize> {
     if draw.dwDrawStage == CDDS_PREPAINT {
         let mut rect = zeroed();
         GetClientRect(draw.hdr.hwndFrom, &mut rect);
@@ -1346,7 +1347,7 @@ unsafe fn draw_header(draw: &NMCUSTOMDRAW) -> Option<isize> {
         dc,
         &area,
         if draw.uItemState & CDIS_HOT != 0 {
-            theme::mix(background, palette.panel_ink, 8)
+            theme::mix(background, ink, 8)
         } else {
             background
         },
@@ -1357,10 +1358,10 @@ unsafe fn draw_header(draw: &NMCUSTOMDRAW) -> Option<isize> {
             left: area.right - 1,
             ..area
         },
-        theme::mix(background, palette.panel_ink, 12),
+        theme::mix(background, ink, 12),
     );
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, palette.panel_ink);
+    SetTextColor(dc, ink);
     let flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
     let arrow = item.fmt & (HDF_SORTUP | HDF_SORTDOWN);
     let mut label = RECT {

@@ -1,0 +1,407 @@
+use crate::{bookmark_library, chrome, dialogs, history::Record, theme};
+use native_windows_gui as nwg;
+use std::{
+    cell::{Cell, RefCell},
+    mem::zeroed,
+    rc::Rc,
+};
+use windows_sys::Win32::{
+    Foundation::RECT,
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+    UI::{Controls::*, WindowsAndMessaging::*},
+};
+
+struct Library {
+    tree: nwg::TreeView,
+    search: nwg::TextInput,
+    list: nwg::ListView,
+    header: isize,
+    rows: Vec<Record>,
+    shown: RefCell<Vec<usize>>,
+    sort: Cell<(usize, bool)>,
+}
+
+const COLUMNS: [(&str, i32); 3] = [("Name", 226), ("Location", 259), ("Most Recent Visit", 147)];
+
+fn cell(row: &Record, column: usize) -> &str {
+    match column {
+        0 if !row.title.is_empty() => &row.title,
+        2 => &row.date,
+        _ => &row.url,
+    }
+}
+
+fn select_rows(
+    rows: &[Record],
+    group: isize,
+    query: &str,
+    (column, reverse): (usize, bool),
+) -> Vec<usize> {
+    let mut shown: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let included = match group {
+                1 => row.age == 0,
+                2 => row.age == 1,
+                3 => row.age <= 6,
+                4 => row.age <= 29,
+                5 => row.age >= 30,
+                _ => true,
+            };
+            (included
+                && (query.is_empty()
+                    || row.title.to_lowercase().contains(query)
+                    || row.url.to_lowercase().contains(query)))
+            .then_some(index)
+        })
+        .collect();
+    shown.sort_by_cached_key(|&index| cell(&rows[index], column).to_lowercase());
+    if reverse {
+        shown.reverse();
+    }
+    shown
+}
+
+fn hwnd(handle: nwg::ControlHandle) -> isize {
+    handle.hwnd().unwrap() as isize
+}
+
+fn round_panel(control: nwg::ControlHandle) {
+    unsafe {
+        let window = hwnd(control);
+        let style = GetWindowLongW(window, GWL_STYLE) & !(WS_BORDER as i32);
+        let ex_style = GetWindowLongW(window, GWL_EXSTYLE)
+            & !((WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE) as i32);
+        SetWindowLongW(window, GWL_STYLE, style);
+        SetWindowLongW(window, GWL_EXSTYLE, ex_style);
+        SetWindowPos(
+            window,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let mut bounds = zeroed::<RECT>();
+        if GetWindowRect(window, &mut bounds) != 0 {
+            let radius = (14. * nwg::scale_factor()).round() as i32;
+            let region = CreateRoundRectRgn(
+                0,
+                0,
+                bounds.right - bounds.left + 1,
+                bounds.bottom - bounds.top + 1,
+                radius,
+                radius,
+            );
+            if region != 0 && SetWindowRgn(window, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+    }
+}
+
+fn colors() -> (u32, u32, u32, u32) {
+    let palette = theme::current();
+    let blue = if chrome::relative_luminance(palette.panel) > 0.4 {
+        0x00f9dfc1
+    } else {
+        0x00916b46
+    };
+    let sidebar = theme::mix(palette.panel, blue, 16);
+    let results = theme::mix(palette.panel, blue, 29);
+    let header = theme::mix(results, blue, 14);
+    (sidebar, results, header, palette.panel_ink)
+}
+
+impl Library {
+    fn refresh(&self) {
+        let group = self
+            .tree
+            .selected_item()
+            .and_then(|item| self.tree.item_param(&item))
+            .unwrap_or(0);
+        let selected = self.selected();
+        let shown = select_rows(
+            &self.rows,
+            group,
+            &self.search.text().to_lowercase(),
+            self.sort.get(),
+        );
+        self.list.set_redraw(false);
+        self.list.clear();
+        for (position, &index) in shown.iter().enumerate() {
+            let row = &self.rows[index];
+            let cells = (0..COLUMNS.len())
+                .map(|column| nwg::InsertListViewItem {
+                    index: None,
+                    column_index: column as i32,
+                    text: Some(cell(row, column).into()),
+                })
+                .collect::<Vec<_>>();
+            self.list.insert_items_row(Some(position as i32), &cells);
+            if selected == Some(index) {
+                self.list.select_item(position, true);
+            }
+        }
+        self.shown.replace(shown);
+        self.list.set_redraw(true);
+        self.list.invalidate();
+    }
+
+    fn selected(&self) -> Option<usize> {
+        let indices = self.shown.borrow();
+        self.list
+            .selected_items()
+            .first()
+            .and_then(|pos| indices.get(*pos).copied())
+    }
+
+    fn sort_by(&self, column: usize) {
+        let current = self.sort.get();
+        self.sort.set((
+            column,
+            if current.0 == column {
+                !current.1
+            } else {
+                column == 2
+            },
+        ));
+        self.update_header();
+        self.refresh();
+    }
+
+    fn update_header(&self) {
+        let (sorted, reverse) = self.sort.get();
+        for column in 0..COLUMNS.len() {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..unsafe { zeroed() }
+            };
+            unsafe {
+                if SendMessageW(
+                    self.header,
+                    HDM_GETITEMW,
+                    column,
+                    &mut item as *mut HDITEMW as isize,
+                ) != 0
+                {
+                    item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+                    if column == sorted {
+                        item.fmt |= if reverse { HDF_SORTDOWN } else { HDF_SORTUP };
+                    }
+                    SendMessageW(
+                        self.header,
+                        HDM_SETITEMW,
+                        column,
+                        &item as *const HDITEMW as isize,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn open(
+    owner: &nwg::Window,
+    rows: Vec<Record>,
+) -> Result<Option<String>, nwg::NwgError> {
+    let win = dialogs::window(owner, "Library · History", (880, 488))?;
+    dialogs::round_window(&win);
+    let (sidebar, results, header_color, ink) = colors();
+    let mut tree = nwg::TreeView::default();
+    nwg::TreeView::builder()
+        .parent(&win)
+        .position((16, 53))
+        .size((166, 336))
+        .flags(
+            nwg::TreeViewFlags::VISIBLE
+                | nwg::TreeViewFlags::TAB_STOP
+                | nwg::TreeViewFlags::ALWAYS_SHOW_SELECTION,
+        )
+        .build(&mut tree)?;
+    let tree_handle = hwnd(tree.handle);
+    unsafe {
+        SetWindowLongW(
+            tree_handle,
+            GWL_STYLE,
+            GetWindowLongW(tree_handle, GWL_STYLE)
+                | (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT) as i32,
+        );
+        SendMessageW(tree_handle, TVM_SETBKCOLOR, 0, sidebar as isize);
+        SendMessageW(
+            tree_handle,
+            TVM_SETLINECOLOR,
+            0,
+            theme::mix(sidebar, ink, 30) as isize,
+        );
+    }
+    tree.set_text_color(ink as u8, (ink >> 8) as u8, (ink >> 16) as u8);
+    let root = tree.insert_item_with_param("History", None, nwg::TreeInsert::Root, 0);
+    for (i, name) in ["Today", "Yesterday", "Last 7 days", "Last 30 days", "Older"]
+        .into_iter()
+        .enumerate()
+    {
+        tree.insert_item_with_param(name, Some(&root), nwg::TreeInsert::Last, i as isize + 1);
+    }
+    tree.set_expand_state(&root, nwg::ExpandState::Expand);
+    tree.select_item(&root);
+    round_panel(tree.handle);
+
+    let search_clip = chrome::SearchClip::new(&win, true)?;
+    let mut search = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(search_clip.handle())
+        .placeholder_text(Some("Search History"))
+        .build(&mut search)?;
+    chrome::style_history_search(&search);
+    search_clip.place(
+        &search,
+        RECT {
+            left: 560,
+            top: 12,
+            right: 843,
+            bottom: 44,
+        },
+    );
+    let search_handle = hwnd(search.handle);
+
+    let mut list = nwg::ListView::default();
+    let rgb = |color: u32| [color as u8, (color >> 8) as u8, (color >> 16) as u8];
+    nwg::ListView::builder()
+        .parent(&win)
+        .position((193, 53))
+        .size((650, 336))
+        .list_style(nwg::ListViewStyle::Detailed)
+        .flags(
+            nwg::ListViewFlags::VISIBLE
+                | nwg::ListViewFlags::TAB_STOP
+                | nwg::ListViewFlags::SINGLE_SELECTION
+                | nwg::ListViewFlags::ALWAYS_SHOW_SELECTION,
+        )
+        .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT)
+        .text_color(rgb(ink))
+        .background_color(rgb(results))
+        .build(&mut list)?;
+    list.set_headers_enabled(true);
+    for (column, (title, width)) in COLUMNS.into_iter().enumerate() {
+        list.insert_column(nwg::InsertListViewColumn {
+            index: Some(column as i32),
+            fmt: None,
+            width: Some(width),
+            text: Some(title.into()),
+        });
+    }
+    let list_handle = hwnd(list.handle);
+    let header = unsafe {
+        SendMessageW(list_handle, LVM_SETTEXTBKCOLOR, 0, results as isize);
+        SendMessageW(
+            list_handle,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            LVS_EX_DOUBLEBUFFER as usize,
+            LVS_EX_DOUBLEBUFFER as isize,
+        );
+        let header = SendMessageW(list_handle, LVM_GETHEADER, 0, 0);
+        SetWindowLongW(
+            header,
+            GWL_STYLE,
+            GetWindowLongW(header, GWL_STYLE) | HDS_BUTTONS as i32,
+        );
+        header
+    };
+    round_panel(list.handle);
+    let view = Rc::new(Library {
+        tree,
+        search,
+        list,
+        header,
+        rows,
+        shown: Default::default(),
+        sort: Cell::new((2, true)),
+    });
+    let open = dialogs::button(&win, "Open", 751, 401)?;
+    let close = dialogs::button(&win, "Close", 650, 401)?;
+    let primary = hwnd(open.handle);
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+    let finished = done.clone();
+    let output = result.clone();
+    let events_view = view.clone();
+    let events = nwg::full_bind_event_handler(&win.handle, move |event, _, control| match event {
+        nwg::Event::OnTextInput if control == events_view.search => events_view.refresh(),
+        nwg::Event::OnWindowClose => finished.set(true),
+        nwg::Event::OnButtonClick if control == close => finished.set(true),
+        nwg::Event::OnButtonClick | nwg::Event::OnListViewDoubleClick
+            if control == open || control == events_view.list =>
+        {
+            if let Some(index) = events_view.selected() {
+                output.replace(Some(events_view.rows[index].url.clone()));
+                finished.set(true);
+            }
+        }
+        _ => {}
+    });
+    let tree_view = view.clone();
+    let tree_notifications =
+        nwg::bind_raw_event_handler(&win.handle, 0x10110, move |_, message, _, l| unsafe {
+            if message == WM_NOTIFY && l != 0 {
+                let note = &*(l as *const NMHDR);
+                if note.hwndFrom == tree_handle
+                    && matches!(note.code, TVN_SELCHANGEDA | TVN_SELCHANGEDW)
+                {
+                    tree_view.refresh();
+                }
+            }
+            None
+        })?;
+    let sorting = view.clone();
+    let header_notifications =
+        nwg::bind_raw_event_handler(&view.list.handle, 0x10111, move |_, message, _, l| unsafe {
+            if message != WM_NOTIFY || l == 0 || (*(l as *const NMHDR)).hwndFrom != header {
+                return None;
+            }
+            match (*(l as *const NMHDR)).code {
+                NM_CUSTOMDRAW => bookmark_library::draw_library_header(
+                    &*(l as *const NMCUSTOMDRAW),
+                    header_color,
+                    ink,
+                ),
+                HDN_ITEMCLICKA | HDN_ITEMCLICKW => {
+                    let column = &*(l as *const NMHEADERW);
+                    if column.iButton == 0 && (0..COLUMNS.len() as i32).contains(&column.iItem) {
+                        sorting.sort_by(column.iItem as usize);
+                    }
+                    Some(0)
+                }
+                _ => None,
+            }
+        })?;
+    view.update_header();
+    view.refresh();
+    dialogs::modal_with_entry(
+        owner,
+        &win,
+        &done,
+        Some((&[search_handle], primary)),
+        primary,
+    );
+    let _ = nwg::unbind_raw_event_handler(&header_notifications);
+    let _ = nwg::unbind_raw_event_handler(&tree_notifications);
+    nwg::unbind_event_handler(&events);
+    Ok(result.take())
+}
+
+#[test]
+fn history_columns_sort_filtered_date_groups() {
+    let row = |title: &str, age| Record {
+        title: title.into(),
+        url: format!("https://{title}.test/"),
+        date: String::new(),
+        age,
+    };
+    let rows = [row("Zulu", 0), row("Alpha", 0), row("Yesterday", 1)];
+    assert_eq!(select_rows(&rows, 1, "", (0, false)), [1, 0]);
+    assert_eq!(select_rows(&rows, 1, "", (0, true)), [0, 1]);
+    assert_eq!(select_rows(&rows, 0, "yesterday.test", (0, false)), [2]);
+}

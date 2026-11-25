@@ -325,12 +325,16 @@ enum EditStyle {
     Plain,
     CenteredHint,
     Blended,
+    HistorySearch,
 }
 pub fn style_edit(edit: &nwg::TextInput, margin: usize) {
     style_edit_as(edit, margin, EditStyle::Plain);
 }
 pub fn style_centered_edit(edit: &nwg::TextInput, margin: usize) {
     style_edit_as(edit, margin, EditStyle::CenteredHint);
+}
+pub(super) fn style_history_search(edit: &nwg::TextInput) {
+    style_edit_as(edit, 9, EditStyle::HistorySearch);
 }
 pub fn style_blended_edit(edit: &nwg::TextInput, margin: usize) {
     style_edit_as(edit, margin, EditStyle::Blended);
@@ -685,7 +689,9 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
         text.as_ptr(),
         -1,
         &mut rect,
-        (if style == EditStyle::CenteredHint as usize && length == 0 {
+        (if length == 0
+            && (style == EditStyle::CenteredHint as usize || style == EditStyle::HistorySearch as usize)
+        {
             DT_CENTER
         } else {
             DT_LEFT
@@ -704,19 +710,19 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
 const ADDRESS_CARET_TIMER: usize = 0xC0CA;
 const ADDRESS_CARET: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressCaret");
 
-unsafe fn address_caret_rect(hwnd: HWND) -> Option<RECT> {
+unsafe fn edit_caret_rect(hwnd: HWND, offset: i32) -> Option<RECT> {
     let mut state: GUITHREADINFO = zeroed();
     state.cbSize = size_of::<GUITHREADINFO>() as u32;
     if GetGUIThreadInfo(0, &mut state) != 0 && state.hwndFocus == hwnd && state.hwndCaret == hwnd {
-        OffsetRect(&mut state.rcCaret, 0, 2);
+        OffsetRect(&mut state.rcCaret, 0, offset);
         Some(state.rcCaret)
     } else {
         None
     }
 }
 
-unsafe fn restart_address_caret(hwnd: HWND) {
-    if address_caret_rect(hwnd).is_none() {
+unsafe fn restart_edit_caret(hwnd: HWND, offset: i32) {
+    if edit_caret_rect(hwnd, offset).is_none() {
         return;
     }
     if GetPropW(hwnd, ADDRESS_CARET) == 0 && HideCaret(hwnd) == 0 {
@@ -732,7 +738,7 @@ unsafe fn restart_address_caret(hwnd: HWND) {
     InvalidateRect(hwnd, ptr::null(), 0);
 }
 
-unsafe fn stop_address_caret(hwnd: HWND) {
+unsafe fn stop_edit_caret(hwnd: HWND) {
     KillTimer(hwnd, ADDRESS_CARET_TIMER);
     if RemovePropW(hwnd, ADDRESS_CARET) != 0 {
         ShowCaret(hwnd);
@@ -748,6 +754,9 @@ unsafe extern "system" fn flat_edit(
     style: usize,
 ) -> LRESULT {
     let blended = style == EditStyle::Blended as usize;
+    let history_search = style == EditStyle::HistorySearch as usize;
+    let custom_caret = blended || history_search;
+    let caret_offset = if history_search { 1 } else { 2 };
     match message {
         WM_CHAR if w == 1 => {
             SendMessageW(hwnd, 0x00b1, 0, -1); // EM_SETSEL
@@ -767,21 +776,21 @@ unsafe extern "system" fn flat_edit(
             0
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            if blended && message == WM_KILLFOCUS {
-                stop_address_caret(hwnd);
+            if custom_caret && message == WM_KILLFOCUS {
+                stop_edit_caret(hwnd);
             }
             let result = DefSubclassProc(hwnd, message, w, l);
-            if blended && message == WM_SETFOCUS {
-                restart_address_caret(hwnd);
+            if custom_caret && message == WM_SETFOCUS {
+                restart_edit_caret(hwnd, caret_offset);
             }
             edit_margins(hwnd);
             InvalidateRect(hwnd, ptr::null(), 0);
             result
         }
-        WM_TIMER if blended && w == ADDRESS_CARET_TIMER => {
+        WM_TIMER if custom_caret && w == ADDRESS_CARET_TIMER => {
             let phase = GetPropW(hwnd, ADDRESS_CARET);
             if phase != 0 {
-                if let Some(rect) = address_caret_rect(hwnd) {
+                if let Some(rect) = edit_caret_rect(hwnd, caret_offset) {
                     SetPropW(hwnd, ADDRESS_CARET, if phase == 2 { 1 } else { 2 });
                     InvalidateRect(hwnd, &rect, 0);
                 }
@@ -789,7 +798,7 @@ unsafe extern "system" fn flat_edit(
             0
         }
         WM_NCHITTEST => HTCLIENT as isize,
-        WM_PAINT if blended => {
+        WM_PAINT if custom_caret => {
             // Give the native text and selection painter a full client buffer.
             // After a tab switch its clipped display DC can have a different origin.
             // BeginPaint and EndPaint manage the system caret's visibility.
@@ -803,8 +812,8 @@ unsafe extern "system" fn flat_edit(
                     SendMessageW(hwnd, WM_PRINTCLIENT, buffer as usize, PRF_CLIENT as isize);
                     // Blinking is independent of theme repaint frequency.
                     if GetPropW(hwnd, ADDRESS_CARET) == 2 {
-                        if let Some(caret) = address_caret_rect(hwnd) {
-                            fill(buffer, &caret, address_ink());
+                        if let Some(caret) = edit_caret_rect(hwnd, caret_offset) {
+                            fill(buffer, &caret, if blended { address_ink() } else { 0x00ffffff });
                         }
                     }
                 });
@@ -814,7 +823,7 @@ unsafe extern "system" fn flat_edit(
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
-            if blended && (message != WM_MOUSEMOVE || w & 1 != 0) && IsWindowVisible(hwnd) != 0 =>
+            if custom_caret && (message != WM_MOUSEMOVE || w & 1 != 0) && IsWindowVisible(hwnd) != 0 =>
         {
             // An empty EDIT has nothing to select. Running its mouse handler
             // would paint over SilentFox's cue before the next buffered frame.
@@ -826,7 +835,7 @@ unsafe extern "system" fn flat_edit(
             } else {
                 DefSubclassProc(hwnd, message, w, l)
             };
-            restart_address_caret(hwnd);
+            restart_edit_caret(hwnd, caret_offset);
             RedrawWindow(
                 hwnd,
                 ptr::null(),
@@ -840,8 +849,8 @@ unsafe extern "system" fn flat_edit(
         | EM_REPLACESEL => {
             let was_empty = GetWindowTextLengthW(hwnd) == 0;
             let result = DefSubclassProc(hwnd, message, w, l);
-            if blended {
-                restart_address_caret(hwnd);
+            if custom_caret {
+                restart_edit_caret(hwnd, caret_offset);
             }
             // Native input can paint directly over the hint. Restore it when the field is empty.
             if message == WM_SETTEXT || was_empty || GetWindowTextLengthW(hwnd) == 0 {
@@ -850,8 +859,8 @@ unsafe extern "system" fn flat_edit(
             result
         }
         WM_SETFONT => {
-            if blended {
-                stop_address_caret(hwnd);
+            if custom_caret {
+                stop_edit_caret(hwnd);
             }
             let result = DefSubclassProc(hwnd, message, w, l);
             SetWindowPos(
@@ -863,12 +872,12 @@ unsafe extern "system" fn flat_edit(
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
-            if blended {
-                restart_address_caret(hwnd);
+            if custom_caret {
+                restart_edit_caret(hwnd, caret_offset);
             }
             result
         }
-        WM_ERASEBKGND if blended => 1,
+        WM_ERASEBKGND if custom_caret => 1,
         WM_ERASEBKGND => {
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
@@ -876,8 +885,8 @@ unsafe extern "system" fn flat_edit(
             1
         }
         WM_NCDESTROY => {
-            if blended {
-                stop_address_caret(hwnd);
+            if custom_caret {
+                stop_edit_caret(hwnd);
             }
             RemoveWindowSubclass(hwnd, Some(flat_edit), id);
             DefSubclassProc(hwnd, message, w, l)
