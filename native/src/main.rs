@@ -2150,18 +2150,34 @@ impl Browser {
     }
     fn edit_shortcut(&self, old: Option<Shortcut>) {
         match dialogs::shortcut(&self.window, "Edit shortcut", old.as_ref(), true) {
-            Ok(Some(new)) => self.edit_pref(|p| {
-                if let Some(i) = old
-                    .as_ref()
-                    .and_then(|o| p.shortcuts.iter().position(|s| s.url == o.url))
+            Ok(Some(new)) => {
+                let url = new.url.clone();
+                self.edit_pref(|p| {
+                    if let Some(i) = old
+                        .as_ref()
+                        .and_then(|o| p.shortcuts.iter().position(|s| s.url == o.url))
+                    {
+                        p.shortcuts.remove(i);
+                    }
+                    p.dismissed_shortcuts.retain(|url| *url != new.url);
+                    p.shortcuts.retain(|s| s.url != new.url);
+                    p.shortcuts.insert(0, new);
+                    p.shortcuts.truncate(64);
+                });
+                if self
+                    .prefs
+                    .borrow()
+                    .shortcuts
+                    .iter()
+                    .any(|shortcut| shortcut.url == url)
                 {
-                    p.shortcuts.remove(i);
+                    self.home_data.refresh_shortcut_icon(
+                        &url,
+                        &self.addons.borrow(),
+                        self.notice.sender(),
+                    );
                 }
-                p.dismissed_shortcuts.retain(|url| *url != new.url);
-                p.shortcuts.retain(|s| s.url != new.url);
-                p.shortcuts.insert(0, new);
-                p.shortcuts.truncate(64);
-            }),
+            }
             Ok(None) => {}
             Err(e) => {
                 dialogs::info(&self.window, "Shortcut", &e.to_string());

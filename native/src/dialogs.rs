@@ -41,7 +41,7 @@ fn modal_with_entry(
     owner: &nwg::Window,
     win: &nwg::Window,
     done: &Cell<bool>,
-    entry: Option<(isize, isize)>,
+    entry: Option<(&[isize], isize)>,
     primary: isize,
 ) {
     let paint = themed_popup(win, primary).ok();
@@ -50,8 +50,8 @@ fn modal_with_entry(
         let h = win.handle.hwnd().unwrap() as isize;
         windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(parent, 0);
         crate::motion::show_popup(h, true);
-        if let Some((input, _)) = entry {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(input);
+        if let Some(input) = entry.and_then(|(inputs, _)| inputs.first()) {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(*input);
         }
         let mut msg: MSG = std::mem::zeroed();
         while !done.get() {
@@ -67,8 +67,8 @@ fn modal_with_entry(
                 break;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == 13 {
-                if let Some((input, button)) = entry {
-                    if msg.hwnd == input {
+                if let Some((inputs, button)) = entry {
+                    if inputs.contains(&msg.hwnd) {
                         SendMessageW(button, BM_CLICK, 0, 0);
                         continue;
                     }
@@ -553,7 +553,7 @@ fn message(
         }
         _ => {}
     });
-    modal_with_entry(owner, &w, &done, Some((default, default)), primary);
+    modal_with_entry(owner, &w, &done, Some((&[default], default)), primary);
     nwg::unbind_event_handler(&handler);
     Ok(accepted.get())
 }
@@ -717,6 +717,25 @@ pub fn shortcut(
     use_host_default: bool,
 ) -> Result<Option<Shortcut>, nwg::NwgError> {
     let w = window(owner, title, (420, 214))?;
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+        let hwnd = w.handle.hwnd().unwrap() as isize;
+        let mut bounds: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut bounds) != 0 {
+            let diameter = (14. * nwg::scale_factor()).round() as i32;
+            let rounded = CreateRoundRectRgn(
+                0,
+                0,
+                bounds.right - bounds.left + 1,
+                bounds.bottom - bounds.top + 1,
+                diameter,
+                diameter,
+            );
+            if rounded != 0 && SetWindowRgn(hwnd, rounded, 0) == 0 {
+                DeleteObject(rounded);
+            }
+        }
+    }
     let mut name = nwg::TextInput::default();
     let mut url = nwg::TextInput::default();
     let mut labels = Vec::new();
@@ -754,6 +773,10 @@ pub fn shortcut(
     let ok = button(&w, "Save", 308, 138)?;
     let cancel = button(&w, "Cancel", 208, 138)?;
     let primary = ok.handle.hwnd().unwrap() as isize;
+    let fields = [
+        name.handle.hwnd().unwrap() as isize,
+        url.handle.hwnd().unwrap() as isize,
+    ];
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let d = done.clone();
@@ -780,7 +803,7 @@ pub fn shortcut(
         },
         _ => {}
     });
-    modal(owner, &w, &done, primary);
+    modal_with_entry(owner, &w, &done, Some((&fields, primary)), primary);
     nwg::unbind_event_handler(&h);
     let value = result.borrow_mut().take();
     Ok(value)
@@ -856,10 +879,8 @@ fn text_entry_impl<T: 'static>(
     }
     let save = button(&w, action, 376, 66)?;
     let cancel = button(&w, "Cancel", 267, 66)?;
-    let controls = (
-        input.handle.hwnd().unwrap() as isize,
-        save.handle.hwnd().unwrap() as isize,
-    );
+    let field = input.handle.hwnd().unwrap() as isize;
+    let primary = save.handle.hwnd().unwrap() as isize;
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let finished = done.clone();
@@ -878,7 +899,7 @@ fn text_entry_impl<T: 'static>(
         },
         _ => {}
     });
-    modal_with_entry(owner, &w, &done, Some(controls), controls.1);
+    modal_with_entry(owner, &w, &done, Some((&[field], primary)), primary);
     nwg::unbind_event_handler(&handler);
     Ok(result.take())
 }

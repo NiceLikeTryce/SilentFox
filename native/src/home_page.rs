@@ -269,8 +269,82 @@ fn icon_url(
     }
     None
 }
+const ICON_SIDE: u32 = 128;
+const LARGE_ICON: u32 = 96;
+
+fn icon_candidate(
+    base: &Url,
+    href: &str,
+    mime: Option<&str>,
+    sizes: Option<&str>,
+    fallback: u32,
+) -> Option<(bool, u32, Url)> {
+    let target = base.join(href).ok()?;
+    if target.origin() != base.origin()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return None;
+    }
+    let vector =
+        mime == Some("image/svg+xml") || target.path().to_ascii_lowercase().ends_with(".svg");
+    let size = sizes
+        .unwrap_or("")
+        .split_whitespace()
+        .filter_map(|size| size.split_once(['x', 'X']))
+        .filter_map(|(w, h)| Some(w.parse::<u32>().ok()?.min(h.parse::<u32>().ok()?)))
+        .max()
+        .unwrap_or(fallback);
+    Some((vector, size, target))
+}
+
+fn manifest_icons(base: &Url, bytes: &[u8]) -> Vec<(bool, u32, Url)> {
+    let Ok(manifest) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    manifest["icons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|icon| {
+            if !icon["purpose"]
+                .as_str()
+                .unwrap_or("any")
+                .split_whitespace()
+                .any(|purpose| purpose == "any")
+            {
+                return None;
+            }
+            icon_candidate(
+                base,
+                icon["src"].as_str()?,
+                icon["type"].as_str(),
+                icon["sizes"].as_str(),
+                48,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn shortcut_icons_resolve_manifest_paths_and_ignore_unusable_images() {
+    let base = Url::parse("https://example.com/assets/site.webmanifest").unwrap();
+    let icons = manifest_icons(
+        &base,
+        br#"{"icons":[
+        {"src":"icon.png","sizes":"32x32 192x192"},
+        {"src":"../logo.svg","sizes":"any"},
+        {"src":"mono.png","sizes":"512x512","purpose":"monochrome"},
+        {"src":"https://example.org/unrelated.png","sizes":"512x512"}
+    ]}"#,
+    );
+    assert_eq!(icons.len(), 2);
+    assert_eq!(icons[0], (false, 192, base.join("icon.png").unwrap()));
+    assert_eq!(icons[1], (true, 48, base.join("../logo.svg").unwrap()));
+}
+
 fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
-    const ICON_SIDE: u32 = 128;
     let folder = profile_dir("cove-favicons").ok()?;
     let key = format!("{:x}", Sha256::digest(base.as_str().as_bytes()));
     let high_key = format!("{key}-{ICON_SIDE}");
@@ -278,8 +352,12 @@ fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
         let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;
         decode(&bytes, ICON_SIDE, 256 << 10).map(|image| image.into_rgba8())
     };
-    if let Some(image) = cached(&high_key) {
-        return Some(Bitmap::new(image));
+    let previous = cached(&high_key).or_else(|| cached(&key));
+    if previous
+        .as_ref()
+        .is_some_and(|image| image.width().min(image.height()) >= LARGE_ICON)
+    {
+        return previous.map(Bitmap::new);
     }
 
     let mut candidates = Vec::new();
@@ -291,36 +369,43 @@ fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
         .unwrap();
         for link in html.select(&selector).take(32) {
             let tag = link.value();
-            let Some(target) = tag.attr("href").and_then(|href| base.join(href).ok()) else {
-                continue;
-            };
-            if target.origin() != base.origin() {
-                continue;
+            let touch = tag.attr("rel").is_some_and(|rel| {
+                rel.split_whitespace()
+                    .any(|value| value == "apple-touch-icon")
+            });
+            candidates.extend(tag.attr("href").and_then(|href| {
+                icon_candidate(
+                    base,
+                    href,
+                    tag.attr("type"),
+                    tag.attr("sizes"),
+                    if touch { 180 } else { 48 },
+                )
+            }));
+        }
+        if !candidates
+            .iter()
+            .any(|(vector, size, _)| *vector || *size >= ICON_SIDE)
+        {
+            let selector = scraper::Selector::parse("head link[rel~=manifest][href]").unwrap();
+            if let Some(manifest) = html
+                .select(&selector)
+                .next()
+                .and_then(|link| base.join(link.value().attr("href")?).ok())
+            {
+                if let Some(bytes) = icon_url(agent, base, &manifest, addons, 128 << 10, false) {
+                    candidates.extend(manifest_icons(&manifest, &bytes));
+                }
             }
-            let vector = tag.attr("type") == Some("image/svg+xml")
-                || target.path().to_ascii_lowercase().ends_with(".svg");
-            let size = tag
-                .attr("sizes")
-                .unwrap_or("")
-                .split_whitespace()
-                .filter_map(|size| size.split_once('x'))
-                .filter_map(|(w, h)| Some(w.parse::<u32>().ok()?.min(h.parse::<u32>().ok()?)))
-                .max()
-                .unwrap_or_else(|| {
-                    if tag.attr("rel") == Some("apple-touch-icon") {
-                        180
-                    } else {
-                        48
-                    }
-                });
-            candidates.push((vector, size, target));
         }
     }
     candidates.sort_by_key(|(vector, size, _)| std::cmp::Reverse((*vector, *size)));
-    let default = base.join("/favicon.ico").ok()?;
-    let mut best: Option<RgbaImage> = None;
+    let defaults = ["/apple-touch-icon.png", "/favicon.ico"]
+        .into_iter()
+        .filter_map(|path| icon_candidate(base, path, None, None, 0));
+    let mut best = previous;
     let mut visited = std::collections::HashSet::new();
-    for (vector, _, url) in candidates.into_iter().take(5).chain([(false, 0, default)]) {
+    for (vector, _, url) in candidates.into_iter().take(5).chain(defaults) {
         if !visited.insert(url.clone()) {
             continue;
         }
@@ -349,17 +434,15 @@ fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
             .is_none_or(|old| side > old.width().min(old.height()))
         {
             best = Some(image);
-            if side >= 96 {
+            if side >= ICON_SIDE {
                 break;
             }
         }
     }
-    if let Some(image) = best {
+    best.map(|image| {
         cache_image(&image, &folder, &high_key);
-        Some(Bitmap::new(image))
-    } else {
-        cached(&key).map(Bitmap::new)
-    }
+        Bitmap::new(image)
+    })
 }
 
 fn client(seconds: u64) -> ureq::Agent {
@@ -442,8 +525,15 @@ pub enum Event {
     Places(Result<Vec<Location>, String>),
     Forecast(Location, Result<Reading, String>),
 }
+
+#[derive(Default)]
+struct SiteIcon {
+    loading: bool,
+    bitmap: Option<Bitmap>,
+}
+
 pub struct PageData {
-    icons: RefCell<HashMap<String, Option<Bitmap>>>,
+    icons: RefCell<HashMap<String, SiteIcon>>,
     pub weather: RefCell<Option<(Location, Result<Reading, String>)>>,
     last_forecast: RefCell<Option<(Location, Instant)>>,
     finding: Cell<bool>,
@@ -499,11 +589,33 @@ impl PageData {
         let mut urls = Vec::new();
         for url in sites.into_iter().take(48).filter_map(origin) {
             if let std::collections::hash_map::Entry::Vacant(entry) = icons.entry(url.to_string()) {
-                entry.insert(None);
+                entry.insert(SiteIcon {
+                    loading: true,
+                    bitmap: None,
+                });
                 urls.push(url);
             }
         }
         drop(icons);
+        self.fetch_icons(urls, addons, notice);
+    }
+    pub fn refresh_shortcut_icon(&self, site: &str, addons: &Addons, notice: nwg::NoticeSender) {
+        let Some(url) = origin(site) else { return };
+        let mut icons = self.icons.borrow_mut();
+        let icon = icons.entry(url.to_string()).or_default();
+        if icon.loading
+            || icon
+                .bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.width.min(bitmap.height) >= LARGE_ICON as i32)
+        {
+            return;
+        }
+        icon.loading = true;
+        drop(icons);
+        self.fetch_icons(vec![url], addons, notice);
+    }
+    fn fetch_icons(&self, urls: Vec<Url>, addons: &Addons, notice: nwg::NoticeSender) {
         if urls.is_empty() {
             return;
         }
@@ -524,7 +636,14 @@ impl PageData {
         });
     }
     pub fn store_icons(&self, icons: Vec<(String, Option<Bitmap>)>) {
-        self.icons.borrow_mut().extend(icons);
+        let mut stored = self.icons.borrow_mut();
+        for (url, bitmap) in icons {
+            let icon = stored.entry(url).or_default();
+            icon.loading = false;
+            if bitmap.is_some() {
+                icon.bitmap = bitmap;
+            }
+        }
     }
     pub fn with_icon(&self, url: &str, draw: impl FnOnce(Option<&Bitmap>)) {
         let origin = origin(url);
@@ -533,7 +652,7 @@ impl PageData {
             origin
                 .as_ref()
                 .and_then(|url| icons.get(url.as_str()))
-                .and_then(Option::as_ref),
+                .and_then(|icon| icon.bitmap.as_ref()),
         );
     }
     pub fn lookup(&self, term: String, notice: nwg::NoticeSender) {

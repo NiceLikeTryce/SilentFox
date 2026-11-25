@@ -112,7 +112,9 @@ impl Gesture {
         let dx = GetSystemMetrics(SM_CXDRAG).max(1);
         let dy = GetSystemMetrics(SM_CYDRAG).max(1);
         let p = msg.pt;
-        let moved = (p.x - drag.start.x).abs() >= dx || (p.y - drag.start.y).abs() >= dy;
+        let threshold = (8. * nwg::scale_factor()).round() as i32;
+        let moved = (p.x - drag.start.x).abs() >= dx.max(threshold)
+            || (p.y - drag.start.y).abs() >= dy.max(threshold);
         let outside = !(p.x >= window.left - dx
             && p.x < window.right + dx
             && p.y >= drag.bounds.top - dy
