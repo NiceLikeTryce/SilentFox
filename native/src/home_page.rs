@@ -224,50 +224,148 @@ fn origin(url: &str) -> Option<Url> {
     let parsed = crate::url_drop::parse(url)?;
     Url::parse(&parsed.origin().ascii_serialization()).ok()
 }
-fn icon_url(
-    agent: &ureq::Agent,
-    base: &Url,
-    target: &Url,
-    addons: &Addons,
-    limit: u64,
-    prefix: bool,
-) -> Option<Vec<u8>> {
-    let mut next = target.clone();
-    for _ in 0..4 {
-        if next.origin() != base.origin() || addons.blocked(&next) {
-            return None;
-        }
-        let mut response = agent
-            .get(next.as_str())
-            .header("User-Agent", "Mozilla/5.0")
-            .call()
-            .ok()?;
-        if response.status().is_redirection() {
-            next = next
-                .join(response.headers().get("Location")?.to_str().ok()?)
-                .ok()?;
-        } else if response.status().is_success() {
-            if prefix {
-                let mut bytes = Vec::new();
-                response
-                    .body_mut()
-                    .as_reader()
-                    .take(limit)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                return Some(bytes);
+fn icon_page(url: &str) -> Option<Url> {
+    let mut page = crate::url_drop::parse(url)?;
+    page.set_query(None);
+    page.set_fragment(None);
+    Some(page)
+}
+
+fn resource_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+struct IconRequests<'a> {
+    same_origin: &'a ureq::Agent,
+    public: Option<&'a ureq::Agent>,
+    site: &'a Url,
+    addons: &'a Addons,
+}
+
+impl IconRequests<'_> {
+    fn fetch(&self, target: &Url, limit: u64, kind: &str) -> Option<(Url, Vec<u8>)> {
+        let mut next = target.clone();
+        for _ in 0..4 {
+            if !resource_url(&next)
+                || self.addons.blocked(&next)
+                || self.addons.network_blocked(&next, self.site, kind)
+            {
+                return None;
             }
-            return response
-                .body_mut()
-                .with_config()
-                .limit(limit)
-                .read_to_vec()
-                .ok();
+            let agent = if next.origin() == self.site.origin() {
+                self.same_origin
+            } else {
+                self.public?
+            };
+            let mut response = agent
+                .get(next.as_str())
+                .header("User-Agent", "Mozilla/5.0")
+                .call()
+                .ok()?;
+            if response.status().is_redirection() {
+                next = next
+                    .join(response.headers().get("Location")?.to_str().ok()?)
+                    .ok()?;
+            } else if response.status().is_success() {
+                let bytes = if kind == "document" {
+                    let mut bytes = Vec::new();
+                    response
+                        .body_mut()
+                        .as_reader()
+                        .take(limit)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    bytes
+                } else {
+                    response
+                        .body_mut()
+                        .with_config()
+                        .limit(limit)
+                        .read_to_vec()
+                        .ok()?
+                };
+                return Some((next, bytes));
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+// Third-party image URLs can come from untrusted metadata. Restrict their
+// actual connections to public addresses without borrowing browser cookies.
+#[derive(Debug)]
+struct PublicIconResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicIconResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let resolved = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut public = self.empty();
+        for address in resolved
+            .into_iter()
+            .filter(|address| public_address(address.ip()))
+        {
+            public.push(*address);
+        }
+        if public.is_empty() {
+            Err(ureq::Error::HostNotFound)
         } else {
-            return None;
+            Ok(public)
         }
     }
-    None
+}
+
+fn public_address(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match address {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            a != 0
+                && a < 224
+                && !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return public_address(IpAddr::V4(mapped));
+            }
+            let [a, b, ..] = ip.segments();
+            a & 0xe000 == 0x2000 && a != 0x2002 && !(a == 0x2001 && (b == 0 || b == 0xdb8))
+        }
+    }
+}
+
+#[test]
+fn third_party_icon_requests_use_public_addresses() {
+    for address in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "::1",
+        "::ffff:192.168.1.5",
+        "fd00::1",
+    ] {
+        assert!(!public_address(address.parse().unwrap()));
+    }
+    for address in ["93.184.215.14", "2606:4700::1111"] {
+        assert!(public_address(address.parse().unwrap()));
+    }
 }
 const ICON_SIDE: u32 = 128;
 const LARGE_ICON: u32 = 96;
@@ -280,10 +378,7 @@ fn icon_candidate(
     fallback: u32,
 ) -> Option<(bool, u32, Url)> {
     let target = base.join(href).ok()?;
-    if target.origin() != base.origin()
-        || !target.username().is_empty()
-        || target.password().is_some()
-    {
+    if !resource_url(&target) {
         return None;
     }
     let vector =
@@ -336,85 +431,64 @@ fn shortcut_icons_resolve_manifest_paths_and_ignore_unusable_images() {
         {"src":"icon.png","sizes":"32x32 192x192"},
         {"src":"../logo.svg","sizes":"any"},
         {"src":"mono.png","sizes":"512x512","purpose":"monochrome"},
-        {"src":"https://example.org/unrelated.png","sizes":"512x512"}
+        {"src":"https://example.org/cdn.png","sizes":"512x512"},
+        {"src":"http://example.org/insecure.png","sizes":"512x512"}
     ]}"#,
     );
-    assert_eq!(icons.len(), 2);
+    assert_eq!(icons.len(), 3);
     assert_eq!(icons[0], (false, 192, base.join("icon.png").unwrap()));
     assert_eq!(icons[1], (true, 48, base.join("../logo.svg").unwrap()));
+    assert_eq!(
+        icons[2],
+        (
+            false,
+            512,
+            Url::parse("https://example.org/cdn.png").unwrap()
+        )
+    );
 }
 
-fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
-    let folder = profile_dir("cove-favicons").ok()?;
-    let key = format!("{:x}", Sha256::digest(base.as_str().as_bytes()));
-    let high_key = format!("{key}-{ICON_SIDE}");
-    let cached = |name: &str| {
-        let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;
-        decode(&bytes, ICON_SIDE, 256 << 10).map(|image| image.into_rgba8())
+fn page_icons(requests: &IconRequests<'_>, page: &Url) -> (Vec<(bool, u32, Url)>, Option<Url>) {
+    let Some((document, bytes)) = requests.fetch(page, 256 << 10, "document") else {
+        return (Vec::new(), None);
     };
-    let previous = cached(&high_key).or_else(|| cached(&key));
-    if previous
-        .as_ref()
-        .is_some_and(|image| image.width().min(image.height()) >= LARGE_ICON)
-    {
-        return previous.map(Bitmap::new);
-    }
-
-    let mut candidates = Vec::new();
-    if let Some(html) = icon_url(agent, base, base, addons, 256 << 10, true) {
-        let html = scraper::Html::parse_document(&String::from_utf8_lossy(&html));
-        let selector = scraper::Selector::parse(
-            "head link[rel~=icon][href], head link[rel~=apple-touch-icon][href]",
-        )
-        .unwrap();
-        for link in html.select(&selector).take(32) {
+    let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));
+    let selector = |css| scraper::Selector::parse(css).unwrap();
+    let base = html
+        .select(&selector("head base[href]"))
+        .next()
+        .and_then(|tag| document.join(tag.value().attr("href")?).ok())
+        .filter(resource_url)
+        .unwrap_or(document);
+    let candidates = html.select(&selector("head link[rel~=icon i][href], head link[rel~=apple-touch-icon i][href], head link[rel~=apple-touch-icon-precomposed i][href]"))
+        .take(32).filter_map(|link| {
             let tag = link.value();
-            let touch = tag.attr("rel").is_some_and(|rel| {
-                rel.split_whitespace()
-                    .any(|value| value == "apple-touch-icon")
-            });
-            candidates.extend(tag.attr("href").and_then(|href| {
-                icon_candidate(
-                    base,
-                    href,
-                    tag.attr("type"),
-                    tag.attr("sizes"),
-                    if touch { 180 } else { 48 },
-                )
-            }));
-        }
-        if !candidates
-            .iter()
-            .any(|(vector, size, _)| *vector || *size >= ICON_SIDE)
-        {
-            let selector = scraper::Selector::parse("head link[rel~=manifest][href]").unwrap();
-            if let Some(manifest) = html
-                .select(&selector)
-                .next()
-                .and_then(|link| base.join(link.value().attr("href")?).ok())
-            {
-                if let Some(bytes) = icon_url(agent, base, &manifest, addons, 128 << 10, false) {
-                    candidates.extend(manifest_icons(&manifest, &bytes));
-                }
-            }
-        }
-    }
+            let touch = tag.attr("rel").unwrap_or("").split_whitespace().any(|rel| rel.to_ascii_lowercase().starts_with("apple-touch-icon"));
+            icon_candidate(&base, tag.attr("href")?, tag.attr("type"), tag.attr("sizes"), if touch { 180 } else { 48 })
+        }).collect();
+    let manifest = html
+        .select(&selector("head link[rel~=manifest i][href]"))
+        .next()
+        .and_then(|link| base.join(link.value().attr("href")?).ok());
+    (candidates, manifest)
+}
+
+fn upgrade_icon(
+    requests: &IconRequests<'_>,
+    mut candidates: Vec<(bool, u32, Url)>,
+    best: &mut Option<RgbaImage>,
+    visited: &mut std::collections::HashSet<Url>,
+) {
     candidates.sort_by_key(|(vector, size, _)| std::cmp::Reverse((*vector, *size)));
-    let defaults = ["/apple-touch-icon.png", "/favicon.ico"]
+    for (vector, _, url) in candidates
         .into_iter()
-        .filter_map(|path| icon_candidate(base, path, None, None, 0));
-    let mut best = previous;
-    let mut visited = std::collections::HashSet::new();
-    for (vector, _, url) in candidates.into_iter().take(5).chain(defaults) {
-        if !visited.insert(url.clone()) {
-            continue;
-        }
-        let Some(bytes) = icon_url(agent, base, &url, addons, 512 << 10, false) else {
+        .filter(|(_, _, url)| visited.insert(url.clone()))
+        .take(4)
+    {
+        let Some((_, bytes)) = requests.fetch(&url, 512 << 10, "image") else {
             continue;
         };
-        let image = if vector {
-            crate::theme_artwork::svg_icon(&bytes, ICON_SIDE)
-        } else {
+        let raster = || {
             decode(&bytes, 1024, 8 << 20).map(|image| {
                 image
                     .resize(
@@ -425,24 +499,104 @@ fn favicon(agent: &ureq::Agent, base: &Url, addons: &Addons) -> Option<Bitmap> {
                     .into_rgba8()
             })
         };
-        let Some(image) = image else {
-            continue;
+        let svg = || crate::theme_artwork::svg_icon(&bytes, ICON_SIDE);
+        let image = if vector {
+            svg().or_else(raster)
+        } else {
+            raster().or_else(svg)
         };
+        let Some(image) = image else { continue };
         let side = image.width().min(image.height());
         if best
             .as_ref()
             .is_none_or(|old| side > old.width().min(old.height()))
         {
-            best = Some(image);
+            *best = Some(image);
             if side >= ICON_SIDE {
                 break;
             }
         }
     }
+}
+
+fn favicon(
+    agent: &ureq::Agent,
+    public: &ureq::Agent,
+    page: &Url,
+    addons: &Addons,
+) -> Option<Bitmap> {
+    let site = origin(page.as_str())?;
+    let folder = profile_dir("cove-favicons").ok()?;
+    let key = format!("{:x}", Sha256::digest(site.as_str().as_bytes()));
+    let high_key = format!("{key}-{ICON_SIDE}");
+    let cached = |name: &str| {
+        let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;
+        decode(&bytes, ICON_SIDE, 256 << 10).map(|image| image.into_rgba8())
+    };
+    let mut best = cached(&high_key).or_else(|| cached(&key));
+    let large = |icon: &Option<RgbaImage>| {
+        icon.as_ref()
+            .is_some_and(|image| image.width().min(image.height()) >= LARGE_ICON)
+    };
+    if large(&best) {
+        return best.map(Bitmap::new);
+    }
+
+    let requests = IconRequests {
+        same_origin: agent,
+        public: Some(public),
+        site: &site,
+        addons,
+    };
+    let mut visited = std::collections::HashSet::new();
+    for document in std::iter::once(page).chain((page != &site).then_some(&site)) {
+        let (candidates, manifest) = page_icons(&requests, document);
+        upgrade_icon(&requests, candidates, &mut best, &mut visited);
+        if !large(&best) {
+            if let Some((location, bytes)) = manifest
+                .as_ref()
+                .and_then(|url| requests.fetch(url, 128 << 10, "other"))
+            {
+                upgrade_icon(
+                    &requests,
+                    manifest_icons(&location, &bytes),
+                    &mut best,
+                    &mut visited,
+                );
+            }
+        }
+        if large(&best) {
+            break;
+        }
+    }
+    if !large(&best) {
+        let defaults = ["/apple-touch-icon.png", "/favicon.ico"]
+            .into_iter()
+            .filter_map(|path| icon_candidate(&site, path, None, None, 0))
+            .collect();
+        upgrade_icon(&requests, defaults, &mut best, &mut visited);
+    }
     best.map(|image| {
-        cache_image(&image, &folder, &high_key);
+        let side = image.width().min(image.height());
+        if cached(&high_key).is_none_or(|old| old.width().min(old.height()) <= side) {
+            cache_image(&image, &folder, &high_key);
+        }
         Bitmap::new(image)
     })
+}
+
+fn public_icon_client() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicIconResolver,
+    )
 }
 
 fn client(seconds: u64) -> ureq::Agent {
@@ -520,7 +674,7 @@ fn get_forecast(location: &Location) -> Result<Reading, String> {
 }
 
 pub enum Event {
-    Icons(Vec<(String, Option<Bitmap>)>),
+    Icon(Url, Option<Bitmap>),
     BookmarkTitle(crate::bookmarks::Bookmark, String),
     Places(Result<Vec<Location>, String>),
     Forecast(Location, Result<Reading, String>),
@@ -528,7 +682,7 @@ pub enum Event {
 
 #[derive(Default)]
 struct SiteIcon {
-    loading: bool,
+    loading: Option<Url>,
     bitmap: Option<Bitmap>,
 }
 
@@ -566,7 +720,14 @@ impl PageData {
             let Some(url) = crate::url_drop::parse(&mark.url) else {
                 return;
             };
-            let Some(bytes) = icon_url(&client(4), &url, &url, &addons, 256 << 10, true) else {
+            let agent = client(4);
+            let requests = IconRequests {
+                same_origin: &agent,
+                public: None,
+                site: &url,
+                addons: &addons,
+            };
+            let Some((_, bytes)) = requests.fetch(&url, 256 << 10, "document") else {
                 return;
             };
             let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));
@@ -581,29 +742,40 @@ impl PageData {
     }
     pub fn load_icons<'a>(
         &self,
-        sites: impl IntoIterator<Item = &'a str>,
+        shortcuts: impl IntoIterator<Item = &'a str>,
+        bookmarks: impl IntoIterator<Item = &'a str>,
         addons: &Addons,
         notice: nwg::NoticeSender,
     ) {
         let mut icons = self.icons.borrow_mut();
         let mut urls = Vec::new();
-        for url in sites.into_iter().take(48).filter_map(origin) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = icons.entry(url.to_string()) {
+        for page in shortcuts
+            .into_iter()
+            .filter_map(icon_page)
+            .chain(bookmarks.into_iter().filter_map(origin))
+            .take(48)
+        {
+            let Some(site) = origin(page.as_str()) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(entry) = icons.entry(site.to_string())
+            {
                 entry.insert(SiteIcon {
-                    loading: true,
+                    loading: Some(page.clone()),
                     bitmap: None,
                 });
-                urls.push(url);
+                urls.push(page);
             }
         }
         drop(icons);
         self.fetch_icons(urls, addons, notice);
     }
     pub fn refresh_shortcut_icon(&self, site: &str, addons: &Addons, notice: nwg::NoticeSender) {
+        let Some(page) = icon_page(site) else { return };
         let Some(url) = origin(site) else { return };
         let mut icons = self.icons.borrow_mut();
         let icon = icons.entry(url.to_string()).or_default();
-        if icon.loading
+        if icon.loading.as_ref() == Some(&page)
             || icon
                 .bitmap
                 .as_ref()
@@ -611,9 +783,9 @@ impl PageData {
         {
             return;
         }
-        icon.loading = true;
+        icon.loading = Some(page.clone());
         drop(icons);
-        self.fetch_icons(vec![url], addons, notice);
+        self.fetch_icons(vec![page], addons, notice);
     }
     fn fetch_icons(&self, urls: Vec<Url>, addons: &Addons, notice: nwg::NoticeSender) {
         if urls.is_empty() {
@@ -623,25 +795,33 @@ impl PageData {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let agent = client(2);
-            for url in urls {
-                let icon = favicon(&agent, &url, &addons);
-                if tx
-                    .send(Event::Icons(vec![(url.to_string(), icon)]))
-                    .is_err()
-                {
+            let public = public_icon_client();
+            for page in urls {
+                let icon = favicon(&agent, &public, &page, &addons);
+                if tx.send(Event::Icon(page, icon)).is_err() {
                     return;
                 }
                 notice.notice();
             }
         });
     }
-    pub fn store_icons(&self, icons: Vec<(String, Option<Bitmap>)>) {
+    pub fn store_icon(&self, page: Url, bitmap: Option<Bitmap>) {
+        let Some(site) = origin(page.as_str()) else {
+            return;
+        };
         let mut stored = self.icons.borrow_mut();
-        for (url, bitmap) in icons {
-            let icon = stored.entry(url).or_default();
-            icon.loading = false;
-            if bitmap.is_some() {
-                icon.bitmap = bitmap;
+        let icon = stored.entry(site.to_string()).or_default();
+        if icon.loading.as_ref() == Some(&page) {
+            icon.loading = None;
+        }
+        if let Some(bitmap) = bitmap {
+            let side = bitmap.width.min(bitmap.height);
+            if icon
+                .bitmap
+                .as_ref()
+                .is_none_or(|current| side > current.width.min(current.height))
+            {
+                icon.bitmap = Some(bitmap);
             }
         }
     }

@@ -632,10 +632,8 @@ impl Browser {
             &tiles,
         );
         self.home_data.load_icons(
-            tiles
-                .iter()
-                .map(|tile| tile.url.as_str())
-                .chain(visible_sites),
+            tiles.iter().map(|tile| tile.url.as_str()),
+            visible_sites,
             &self.addons.borrow(),
             self.notice.sender(),
         );
@@ -1283,8 +1281,8 @@ impl Browser {
     fn arrived(&self) {
         while let Some(event) = self.home_data.next() {
             match event {
-                home_page::Event::Icons(icons) => {
-                    self.home_data.store_icons(icons);
+                home_page::Event::Icon(page, icon) => {
+                    self.home_data.store_icon(page, icon);
                     let bookmarks = self.bookmarks.borrow();
                     for button in self
                         .surface
