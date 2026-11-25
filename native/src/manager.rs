@@ -24,6 +24,7 @@ impl Motion {
     }
 }
 pub struct Panel {
+    owner: nwg::ControlHandle,
     pub search_host: nwg::ExternCanvas,
     pub search_clip: nwg::ExternCanvas,
     pub search: nwg::TextInput,
@@ -79,6 +80,7 @@ impl Panel {
             more.push(chrome::button(w, "More options")?);
         }
         Ok(Self {
+            owner: w.handle,
             search,
             search_host,
             search_clip,
@@ -101,11 +103,13 @@ impl Panel {
         &self,
         w: u32,
         h: u32,
-        open: bool,
+        manager_host: Option<nwg::ControlHandle>,
         catalog: bool,
         offer: Option<&cove_native::catalog::Offer>,
         entries: &[Entry],
     ) {
+        let open = manager_host.is_some();
+        let header = if open { 0 } else { HEADER };
         let w = w as i32;
         let left = inset(w);
         let right = w - if w >= 760 {
@@ -114,6 +118,31 @@ impl Panel {
             16
         };
         let per = (((h as i32 - HEADER - 220) / ROW).clamp(1, self.switches.len() as i32)) as usize;
+        if open || catalog {
+            let parent = manager_host.unwrap_or(self.owner).hwnd().unwrap() as isize;
+            let move_controls = [self.search_host.handle, self.submit.handle, self.add.handle];
+            for control in move_controls.into_iter().chain(
+                [
+                    &self.installed,
+                    &self.browse,
+                    &self.themes,
+                    &self.previous,
+                    &self.next,
+                ]
+                .into_iter()
+                .chain(&self.switches)
+                .chain(&self.more)
+                .filter(|_| open)
+                .map(|button| button.handle),
+            ) {
+                let hwnd = control.hwnd().unwrap() as isize;
+                unsafe {
+                    if GetParent(hwnd) != parent {
+                        SetParent(hwnd, parent);
+                    }
+                }
+            }
+        }
         self.search_host.set_visible(open || catalog);
         self.submit.set_visible(open || catalog);
         self.add.set_visible(catalog && offer.is_some());
@@ -123,20 +152,20 @@ impl Panel {
             if catalog {
                 if offer.is_some() {
                     self.add.set_text("Add to Cove");
-                    self.add.set_position(end - 144, HEADER + 12);
+                    self.add.set_position(end - 144, header + 12);
                     self.add.set_size(144, 30);
                     end -= 152;
                 }
             }
             let width = (end - start - 85).max(58) as u32;
-            self.search_host.set_position(start, HEADER + 12);
+            self.search_host.set_position(start, header + 12);
             self.search_host.set_size(width, 30);
             self.search_clip.set_position(13, 3);
             self.search_clip
                 .set_size(width - 26, chrome::EDIT_VIEWPORT_HEIGHT);
             self.search.set_position(-5, -3);
             self.search.set_size(width - 16, 30);
-            self.submit.set_position(end - 78, HEADER + 12);
+            self.submit.set_position(end - 78, header + 12);
             self.submit.set_size(78, 30);
         }
         self.installed.set_visible(open);
@@ -147,7 +176,7 @@ impl Panel {
                 .iter()
                 .enumerate()
             {
-                button.set_position(8, HEADER + 61 + i as i32 * 49);
+                button.set_position(8, header + 61 + i as i32 * 49);
                 button.set_size((sidebar(w) - 16) as _, 42);
             }
         }
@@ -162,7 +191,7 @@ impl Panel {
             more.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                let top = HEADER + if w < 555 { 209 } else { 198 } + i as i32 * ROW;
+                let top = header + if w < 555 { 209 } else { 198 } + i as i32 * ROW;
                 more.set_position(right - 48, top);
                 more.set_size(40, 32);
                 more.set_text(&format!("More options for {} ({})", row.name, row.status));
@@ -180,7 +209,7 @@ impl Panel {
             let visible = open && entries.len() > per;
             b.set_visible(visible);
             if visible {
-                b.set_position(right - 84 + i as i32 * 42, HEADER + 148);
+                b.set_position(right - 84 + i as i32 * 42, header + 148);
                 b.set_size(36, 28);
             }
         }

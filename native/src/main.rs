@@ -5,6 +5,7 @@ mod bookmarks;
 mod dialogs;
 mod drag_preview;
 mod personalize;
+mod shortcut_drag;
 mod surface;
 mod tab_drag;
 mod tab_menu;
@@ -440,8 +441,19 @@ impl Browser {
         let px = |n: i32| (n as f64 * scale).round() as i32;
         let height = px(chrome::TAB_CONTROL_HEIGHT as i32);
         let mut positions = Vec::with_capacity(tabs.len() * 2 + 1);
+        let mut order: Vec<_> = (0..tabs.len()).collect();
+        if let Some((button, to)) = self.tab_motion.borrow().drag_order() {
+            if let Some(from) = tabs
+                .iter()
+                .position(|tab| tab.button.handle.hwnd() == Some(button as _))
+            {
+                order.remove(from);
+                order.insert(to.min(order.len()), from);
+            }
+        }
         let mut x = 8;
-        for (i, t) in tabs.iter().enumerate() {
+        for (i, index) in order.into_iter().enumerate() {
+            let t = &tabs[index];
             let shown = (first..first + visible).contains(&i);
             let flags = if shown {
                 SWP_SHOWWINDOW
@@ -607,7 +619,11 @@ impl Browser {
             Vec::new()
         };
         self.surface.layout(
-            tabs[self.active.get()].screen,
+            if manager {
+                Screen::Extensions
+            } else {
+                tabs[self.active.get()].screen
+            },
             w as i32,
             h as i32,
             top,
@@ -631,7 +647,7 @@ impl Browser {
         self.panel.layout(
             w,
             h,
-            tabs[self.active.get()].manager,
+            manager.then_some(self.surface.native_page.handle),
             catalog,
             self.view.borrow().page.offer.as_deref(),
             &self.extension_rows.borrow(),
@@ -1266,6 +1282,7 @@ impl Browser {
                     for button in self
                         .surface
                         .tiles
+                        .borrow()
                         .iter()
                         .chain(bookmarks.iter().map(|(_, button)| button))
                     {
@@ -1582,6 +1599,23 @@ impl Browser {
                     if tiles.len() >= 24 {
                         break;
                     }
+                }
+            }
+        }
+        if !p.shortcut_order.is_empty() {
+            // Reorder known tiles in their existing slots. Newly pinned tiles and
+            // recent sites keep their default positions until moved by the user.
+            let rank = |tile: &Shortcut| p.shortcut_order.iter().position(|url| url == &tile.url);
+            let mut ordered: Vec<_> = tiles
+                .iter()
+                .filter(|tile| rank(tile).is_some())
+                .cloned()
+                .collect();
+            ordered.sort_by_key(rank);
+            let mut ordered = ordered.into_iter();
+            for tile in &mut tiles {
+                if rank(tile).is_some() {
+                    *tile = ordered.next().unwrap();
                 }
             }
         }
@@ -2079,9 +2113,10 @@ impl Browser {
             .shortcuts
             .iter()
             .any(|s| s.url == tile.url);
+        let button = self.surface.tiles.borrow()[index].handle.hwnd().unwrap();
         let id = unsafe {
             chrome::menu(
-                self.surface.tiles[index].handle.hwnd().unwrap() as _,
+                button as _,
                 self.window.handle.hwnd().unwrap() as _,
                 &[
                     (1, if pinned { "Unpin" } else { "Pin" }.into(), true),
@@ -2105,17 +2140,6 @@ impl Browser {
             }),
             _ => {}
         }
-    }
-    fn reorder_shortcut(&self, from: usize, to: usize) {
-        let tiles = self.tiles();
-        let Some(tile) = tiles.get(from).cloned() else {
-            return;
-        };
-        self.edit_pref(|p| {
-            p.shortcuts.retain(|s| s.url != tile.url);
-            p.shortcuts.insert(to.min(p.shortcuts.len()), tile);
-            p.shortcuts.truncate(64)
-        });
     }
     fn edit_shortcut(&self, old: Option<Shortcut>) {
         match dialogs::shortcut(&self.window, "Edit shortcut", old.as_ref(), true) {
@@ -2864,23 +2888,35 @@ impl Browser {
         if self.busy.get() {
             return;
         }
-        let existing = self.tabs.borrow().iter().position(|t| t.manager);
-        if let Some(i) = existing {
-            self.switch_tab(i)
-        } else {
-            self.add_tab();
-            let i = self.active.get();
-            self.tabs.borrow_mut()[i].manager = true;
-            self.tabs.borrow_mut()[i].screen = Screen::Web;
-            self.tabs.borrow()[i].button.set_text("Extensions");
-        }
         if let Err(error) = self.refresh_extensions() {
             dialogs::info(&self.window, "Extensions", &error);
         }
-        self.address.set_text("about:addons");
-        self.window.set_text("Extensions — Cove Native");
-        self.resize();
-        self.redraw();
+        let existing = self.tabs.borrow().iter().position(|t| t.manager);
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            match self.append_tab(Screen::Web) {
+                Ok(index) => index,
+                Err(error) => {
+                    self.message(&error.to_string());
+                    return;
+                }
+            }
+        };
+        if index == self.active.get() {
+            self.resize();
+            self.redraw();
+            return;
+        }
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[index];
+            tab.manager = true;
+            tab.button.set_text("Extensions");
+            tab.state.address = "about:addons".into();
+            tab.state.title = "Extensions — Cove Native".into();
+        }
+        self.select_tab(index);
     }
     fn web_switch(&self, id: String, on: Option<bool>) {
         if private_window() || self.installing.replace(true) {
@@ -3358,7 +3394,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             chrome::draw(item, chrome::Face::More);
                             return Some(1);
                         }
-                        for (index, b) in a.surface.tiles.iter().chain([&a.surface.add]).enumerate()
+                        for (index, b) in a
+                            .surface
+                            .tiles
+                            .borrow()
+                            .iter()
+                            .chain([&a.surface.add])
+                            .enumerate()
                         {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 let text = b.text();
@@ -3574,6 +3616,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         &app.surface.native_page.handle,
         0x10006,
         move |raw, msg, w, l| match msg {
+            WM_PAINT if a.surface.screen.get() == Screen::Extensions => {
+                unsafe {
+                    a.panel
+                        .paint(raw as isize, a.window.size().0, &a.extension_rows.borrow())
+                };
+                Some(0)
+            }
             WM_PAINT => {
                 unsafe { a.surface.paint(raw as isize, a.window.size().0) };
                 Some(0)
@@ -3593,6 +3642,12 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 }
                 .then_some(0)
             }
+            WM_MOUSEWHEEL if a.surface.screen.get() == Screen::Extensions => {
+                a.panel.shift(((w >> 16) as i16) < 0);
+                a.resize();
+                a.redraw();
+                Some(0)
+            }
             _ => None,
         },
     )?;
@@ -3606,13 +3661,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     unsafe {
                         windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
                     }
-                    return Some(0);
-                }
-                if a.is_manager() {
-                    unsafe {
-                        a.panel
-                            .paint(hwnd, a.window.size().0, &a.extension_rows.borrow())
-                    };
                     return Some(0);
                 }
                 if a.has_presented_web() {
@@ -3659,14 +3707,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             WM_ERASEBKGND => Some(1),
             WM_MOUSEWHEEL | WM_VSCROLL => {
                 if a.surface.screen.get() != Screen::Web {
-                    return Some(0);
-                }
-                if a.is_manager() {
-                    if msg == WM_MOUSEWHEEL {
-                        a.panel.shift(((w >> 16) as i16) < 0);
-                        a.resize();
-                        a.redraw();
-                    }
                     return Some(0);
                 }
                 let mut rect: RECT = unsafe { zeroed() };
@@ -3831,7 +3871,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.choose_setting(i);
                         return;
                     }
-                    if let Some(i) = a.surface.tiles.iter().position(|b| b.handle == handle) {
+                    let tile = a
+                        .surface
+                        .tiles
+                        .borrow()
+                        .iter()
+                        .position(|b| b.handle == handle);
+                    if let Some(i) = tile {
                         if let Some(url) = a.shortcut_url(i) {
                             a.navigate(url, None, false)
                         }
@@ -3960,7 +4006,7 @@ fn run() -> Result<(), nwg::NwgError> {
             GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT,
         };
         let mut middle_down = 0;
-        let mut tile_down = None;
+        let mut shortcuts = shortcut_drag::Gesture::default();
         let mut drag = tab_drag::Gesture::default();
         let mut address_drag = url_drop::AddressDrag::default();
         let mut msg: MSG = zeroed();
@@ -3971,6 +4017,8 @@ fn run() -> Result<(), nwg::NwgError> {
                 break;
             }
             address_drag.reconcile();
+            drag.reconcile(&windows);
+            shortcuts.reconcile();
             let root = GetAncestor(msg.hwnd, GA_ROOT);
             let Some(app) = windows
                 .iter()
@@ -4005,7 +4053,10 @@ fn run() -> Result<(), nwg::NwgError> {
                     }
                 }
             }
-            if address_drag.handle(&app, &msg) || drag.handle(&app, &msg, &mut windows) {
+            if address_drag.handle(&app, &msg)
+                || drag.handle(&app, &msg, &mut windows)
+                || shortcuts.handle(&app, &msg)
+            {
                 continue;
             }
             if root == app.window.handle.hwnd().unwrap() as isize
@@ -4024,67 +4075,6 @@ fn run() -> Result<(), nwg::NwgError> {
                     app.redraw();
                 }
                 continue;
-            }
-            if root == app.window.handle.hwnd().unwrap() as isize
-                && app.surface.screen.get() == Screen::Home
-            {
-                let tile = || {
-                    app.surface
-                        .tiles
-                        .iter()
-                        .position(|b| b.handle.hwnd().unwrap() as isize == msg.hwnd)
-                };
-                match msg.message {
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        if let Some(i) = tile() {
-                            app.shortcut_menu(i);
-                            continue;
-                        }
-                    }
-                    WM_KEYDOWN
-                        if msg.wParam == 0x5d || (msg.wParam == 0x79 && GetKeyState(0x10) < 0) =>
-                    {
-                        if let Some(i) = tile() {
-                            app.shortcut_menu(i);
-                            continue;
-                        }
-                    }
-                    WM_LBUTTONDOWN => {
-                        tile_down = tile();
-                        if let Some(i) = tile_down {
-                            let mut r = zeroed();
-                            GetClientRect(msg.hwnd, &mut r);
-                            let menu = chrome::shortcut_menu_bounds(r);
-                            let x = msg.lParam as i16 as i32;
-                            let y = (msg.lParam >> 16) as i16 as i32;
-                            if (menu.left..menu.right).contains(&x)
-                                && (menu.top..menu.bottom).contains(&y)
-                            {
-                                tile_down = None;
-                                app.shortcut_menu(i);
-                                continue;
-                            }
-                        }
-                    }
-                    WM_LBUTTONUP => {
-                        if let Some(i) = tile_down.take() {
-                            let target = WindowFromPoint(msg.pt);
-                            if let Some(j) = app
-                                .surface
-                                .tiles
-                                .iter()
-                                .position(|b| b.handle.hwnd().unwrap() as isize == target)
-                            {
-                                if i != j {
-                                    SendMessageW(msg.hwnd, WM_CANCELMODE, 0, 0);
-                                    app.reorder_shortcut(i, j);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
             }
             if root == app.window.handle.hwnd().unwrap() as isize
                 && matches!(msg.message, WM_MBUTTONDOWN | WM_MBUTTONUP)
@@ -4112,6 +4102,7 @@ fn run() -> Result<(), nwg::NwgError> {
                         let shortcut = app
                             .surface
                             .tiles
+                            .borrow()
                             .iter()
                             .position(|b| b.handle.hwnd() == Some(msg.hwnd as _) && b.visible())
                             .and_then(|index| app.shortcut_url(index));

@@ -101,9 +101,37 @@ pub struct TabStrip {
     targets: Vec<Slot>,
     retired: Vec<Retiring>,
     transition: Option<Transition>,
+    dragged: Option<(isize, isize, usize)>,
+    settle_drag: bool,
 }
 
 impl TabStrip {
+    pub fn drag_order(&self) -> Option<(isize, usize)> {
+        self.dragged.map(|(tab, _, index)| (tab, index))
+    }
+
+    pub fn grab(&mut self, tab: isize, close: isize, index: usize) {
+        self.dragged = Some((tab, close, index));
+    }
+
+    pub fn move_drop_index(&mut self, center: i32) -> Option<usize> {
+        let index = self
+            .targets
+            .chunks_exact(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].3 & SWP_SHOWWINDOW != 0)
+            .min_by_key(|(_, pair)| (pair[0].1 + (pair[0].2 + pair[1].2) / 2 - center).abs())?
+            .0;
+        let (_, _, target) = self.dragged.as_mut()?;
+        let changed = *target != index;
+        *target = index;
+        changed.then_some(index)
+    }
+
+    pub fn release(&mut self) {
+        self.settle_drag = self.dragged.take().is_some();
+    }
+
     pub fn retire(&mut self, tab: nwg::Button, close: nwg::Button, label: String) {
         if enabled() && tab.visible() {
             tab.set_enabled(false);
@@ -127,7 +155,11 @@ impl TabStrip {
     }
 
     pub unsafe fn layout(&mut self, root: isize, width: i32, height: i32, slots: Vec<Slot>) {
-        if self.width == width && self.height == height && self.targets == slots {
+        if !std::mem::take(&mut self.settle_drag)
+            && self.width == width
+            && self.height == height
+            && self.targets == slots
+        {
             return;
         }
         let animate = self.width == width
@@ -213,6 +245,12 @@ impl TabStrip {
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW;
         let mut batch = BeginDeferWindowPos(slots.len() as i32);
         for &(hwnd, x, width, visible) in slots {
+            if self
+                .dragged
+                .is_some_and(|(tab, close, _)| hwnd == tab || hwnd == close)
+            {
+                continue;
+            }
             if batch == 0 {
                 break;
             }
@@ -220,7 +258,12 @@ impl TabStrip {
         }
         if batch == 0 || EndDeferWindowPos(batch) == 0 {
             for &(hwnd, x, width, visible) in slots {
-                SetWindowPos(hwnd, 0, x, 0, width, self.height, flags | visible);
+                if !self
+                    .dragged
+                    .is_some_and(|(tab, close, _)| hwnd == tab || hwnd == close)
+                {
+                    SetWindowPos(hwnd, 0, x, 0, width, self.height, flags | visible);
+                }
             }
         }
         RedrawWindow(

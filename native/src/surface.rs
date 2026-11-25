@@ -7,7 +7,7 @@ use native_windows_gui as nwg;
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::*,
+    Graphics::{Dwm::DwmFlush, Gdi::*},
     UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
 };
 #[derive(Clone, Copy, PartialEq)]
@@ -15,6 +15,7 @@ pub enum Screen {
     Web,
     Home,
     Settings,
+    Extensions,
 }
 pub struct Surface {
     pub screen: Cell<Screen>,
@@ -24,7 +25,7 @@ pub struct Surface {
     search_clip: chrome::SearchClip,
     pub settings_offset: Cell<usize>,
     pub max_offset: Cell<usize>,
-    pub tiles: Vec<nwg::Button>,
+    pub tiles: RefCell<Vec<nwg::Button>>,
     pub add: nwg::Button,
     pub customize: nwg::Button,
     pub weather: nwg::Button,
@@ -113,9 +114,11 @@ impl Surface {
             search_clip,
             settings_offset: Cell::new(0),
             max_offset: Cell::new(0),
-            tiles: (0..24)
-                .map(|_| chrome::button(parent, "Shortcut"))
-                .collect::<Result<Vec<_>, _>>()?,
+            tiles: RefCell::new(
+                (0..24)
+                    .map(|_| chrome::button(parent, "Shortcut"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
             add: chrome::button(parent, "Add shortcut")?,
             customize: chrome::button(parent, "Customize")?,
             weather: chrome::button(parent, "Set weather location")?,
@@ -135,6 +138,13 @@ impl Surface {
         let settings = screen == Screen::Settings;
         if screen == Screen::Web && previous != Screen::Web {
             self.native_page.set_visible(false);
+            let hwnd = self.native_page.handle.hwnd().unwrap() as isize;
+            unsafe {
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if style & WS_EX_LAYERED as i32 != 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+                }
+            }
         }
         self.customize.set_visible(home);
         self.weather.set_visible(home && p.show_weather);
@@ -167,7 +177,8 @@ impl Surface {
         let y = brand_y + 132;
         self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
-        let cap = (columns * p.shortcut_rows).min(self.tiles.len());
+        let buttons = self.tiles.borrow();
+        let cap = (columns * p.shortcut_rows).min(buttons.len());
         let n = tiles.len().min(cap);
         let total = n + usize::from(n < cap);
         let tile_position = |i: usize| {
@@ -179,7 +190,7 @@ impl Surface {
                 y + row as i32 * (chrome::SHORTCUT_HEIGHT as i32 + 4),
             )
         };
-        for (i, b) in self.tiles.iter().enumerate() {
+        for (i, b) in buttons.iter().enumerate() {
             let on = home && i < n;
             if on {
                 let s = &tiles[i];
@@ -264,6 +275,17 @@ impl Surface {
         let hwnd = self.native_page.handle.hwnd().unwrap() as isize;
         unsafe {
             let revealing = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0;
+            let mut staged = false;
+            if revealing && matches!(self.screen.get(), Screen::Settings | Screen::Extensions) {
+                // Commit the complete native panel before making it opaque.
+                // The old webpage can remain visible while the child controls paint.
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+                staged = SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) != 0;
+                if !staged {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style);
+                }
+            }
             if revealing {
                 SetWindowPos(
                     hwnd,
@@ -284,6 +306,19 @@ impl Surface {
                     | RDW_ALLCHILDREN
                     | if revealing { RDW_UPDATENOW } else { 0 },
             );
+            if staged {
+                let _ = DwmFlush();
+                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+                    RedrawWindow(
+                        hwnd,
+                        std::ptr::null(),
+                        0,
+                        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
+            }
         }
     }
     fn place_search(&self, x: i32, y: i32, width: i32, height: i32) {
@@ -329,7 +364,7 @@ impl Surface {
         }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        chrome::buffered(dc, r, |buffer| self.paint_contents(buffer, r, w));
+        chrome::buffered(dc, ps.rcPaint, |buffer| self.paint_contents(buffer, r, w));
         EndPaint(h, &ps);
     }
     pub unsafe fn paint_home_behind(&self, control: isize, dc: isize, rect: RECT) {

@@ -36,6 +36,7 @@ pub struct Prefs {
     pub swipe_navigation: bool,
     pub blocked_permissions: [bool; 4],
     pub shortcuts: Vec<Shortcut>,
+    pub shortcut_order: Vec<String>,
     pub dismissed_shortcuts: Vec<String>,
 }
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
@@ -77,6 +78,7 @@ impl Default for Prefs {
             swipe_navigation: true,
             blocked_permissions: [false; 4],
             dismissed_shortcuts: Vec::new(),
+            shortcut_order: Vec::new(),
             shortcuts: [
                 ("YouTube", "https://www.youtube.com/"),
                 ("Mozilla", "https://www.mozilla.org/"),

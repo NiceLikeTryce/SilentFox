@@ -3,7 +3,8 @@ use crate::drag_preview::Preview;
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, RedrawWindow, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE,
     },
     UI::Input::KeyboardAndMouse::GetCapture,
 };
@@ -11,8 +12,11 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy)]
 struct Drag {
     button: isize,
+    close: isize,
     start: POINT,
     grip: POINT,
+    bounds: RECT,
+    close_bounds: RECT,
 }
 
 #[derive(Default)]
@@ -23,6 +27,20 @@ pub(super) struct Gesture {
 }
 
 impl Gesture {
+    pub(super) unsafe fn reconcile(&mut self, windows: &[BrowserWindow]) {
+        let Some(drag) = self.pressed.filter(|drag| GetCapture() != drag.button) else {
+            return;
+        };
+        self.pressed = None;
+        self.preview.take();
+        if let Some(source) = windows
+            .iter()
+            .find(|w| tab_index(&w.app, drag.button).is_some())
+        {
+            Self::finish_reorder(&source.app, drag, false);
+        }
+    }
+
     pub(super) unsafe fn handle(
         &mut self,
         app: &Browser,
@@ -31,17 +49,23 @@ impl Gesture {
     ) -> bool {
         if msg.message == WM_LBUTTONDOWN {
             self.preview.take();
-            self.pressed = tab_index(app, msg.hwnd).map(|_| {
+            self.pressed = tab_index(app, msg.hwnd).map(|index| {
+                let close = app.tabs.borrow()[index].close.handle.hwnd().unwrap() as isize;
                 let mut rect = zeroed();
+                let mut close_bounds = zeroed();
                 GetWindowRect(msg.hwnd, &mut rect);
-                let start = pointer_position(msg);
+                GetWindowRect(close, &mut close_bounds);
+                let start = msg.pt;
                 Drag {
                     button: msg.hwnd,
+                    close,
                     start,
                     grip: POINT {
                         x: start.x - rect.left,
                         y: start.y - rect.top,
                     },
+                    bounds: rect,
+                    close_bounds,
                 }
             });
             return false;
@@ -49,16 +73,11 @@ impl Gesture {
         let Some(drag) = self.pressed else {
             return false;
         };
-        // The native tab button owns capture until release, including outside Cove.
-        if GetCapture() != drag.button {
-            self.preview.take();
-            self.pressed = None;
-            return false;
-        }
         if msg.message == WM_KEYDOWN && msg.wParam == 0x1b {
             self.preview.take();
             self.pressed = None;
             SendMessageW(drag.button, WM_CANCELMODE, 0, 0);
+            Self::finish_reorder(app, drag, false);
             return true;
         }
         if !matches!(msg.message, WM_LBUTTONUP | WM_MOUSEMOVE) || msg.hwnd != drag.button {
@@ -67,24 +86,24 @@ impl Gesture {
         let Some(index) = tab_index(app, drag.button) else {
             return false;
         };
-        let mut strip = zeroed();
         let mut window = zeroed();
-        GetWindowRect(drag.button, &mut strip);
-        GetWindowRect(app.window.handle.hwnd().unwrap() as _, &mut window);
+        let root = app.window.handle.hwnd().unwrap() as isize;
+        GetWindowRect(root, &mut window);
         let dx = GetSystemMetrics(SM_CXDRAG).max(1);
         let dy = GetSystemMetrics(SM_CYDRAG).max(1);
-        let p = pointer_position(msg);
+        let p = msg.pt;
+        let moved = (p.x - drag.start.x).abs() >= dx || (p.y - drag.start.y).abs() >= dy;
         let outside = !(p.x >= window.left - dx
             && p.x < window.right + dx
-            && p.y >= strip.top - dy
-            && p.y < strip.bottom + dy)
-            && ((p.x - drag.start.x).abs() >= dx || (p.y - drag.start.y).abs() >= dy);
+            && p.y >= drag.bounds.top - dy
+            && p.y < drag.bounds.bottom + dy)
+            && moved;
         if msg.message == WM_MOUSEMOVE && outside {
             if self.preview.is_none() {
                 self.preview = Preview::new(
                     drag.button,
-                    strip.right - strip.left,
-                    strip.bottom - strip.top,
+                    drag.bounds.right - drag.bounds.left,
+                    drag.bounds.bottom - drag.bounds.top,
                     220,
                     |dc| {
                         SendMessageW(drag.button, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
@@ -97,20 +116,111 @@ impl Gesture {
             return true;
         }
         self.preview.take();
+        let reordering = app.tab_motion.borrow().drag_order().is_some();
         if msg.message == WM_MOUSEMOVE {
-            return false;
+            if !moved && !reordering {
+                return false;
+            }
+            if !reordering {
+                app.tab_motion
+                    .borrow_mut()
+                    .grab(drag.button, drag.close, index);
+            }
+            Self::follow(app, root, drag, p);
+            return true;
         }
         self.pressed = None;
         if !outside {
-            return false;
+            if reordering {
+                Self::follow(app, root, drag, p);
+                SendMessageW(drag.button, WM_CANCELMODE, 0, 0);
+                Self::finish_reorder(app, drag, true);
+            }
+            return reordering;
         }
         SendMessageW(drag.button, WM_CANCELMODE, 0, 0);
+        Self::finish_reorder(app, drag, false);
         if app.tabs.borrow().len() > 1 && (app.busy.get() || app.installing.get()) {
             self.deferred = Some((drag, p));
         } else {
             detach(app, index, drag, p, windows);
         }
         true
+    }
+
+    unsafe fn follow(app: &Browser, root: isize, drag: Drag, cursor: POINT) {
+        let mut anchor = POINT {
+            x: cursor.x - drag.grip.x,
+            y: drag.bounds.top,
+        };
+        MapWindowPoints(0, root, &mut anchor, 1);
+        let width = drag.close_bounds.right - drag.bounds.left;
+        let offset = drag.close_bounds.left - drag.bounds.left;
+        let changed = app
+            .tab_motion
+            .borrow_mut()
+            .move_drop_index(anchor.x + width / 2)
+            .is_some();
+        let mut bounds: RECT = zeroed();
+        GetWindowRect(app.minimize.handle.hwnd().unwrap() as _, &mut bounds);
+        MapWindowPoints(0, root, (&mut bounds as *mut RECT).cast(), 2);
+        let x = anchor.x.clamp(0, (bounds.left - width).max(0));
+        let mut dirty = drag.bounds;
+        GetWindowRect(drag.button, &mut dirty);
+        MapWindowPoints(0, root, (&mut dirty as *mut RECT).cast(), 2);
+        let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOREDRAW;
+        let batch = BeginDeferWindowPos(2);
+        let batch = DeferWindowPos(batch, drag.button, HWND_TOP, x, anchor.y, 0, 0, flags);
+        let batch = DeferWindowPos(
+            batch,
+            drag.close,
+            HWND_TOP,
+            x + offset,
+            anchor.y,
+            0,
+            0,
+            flags,
+        );
+        if batch == 0 || EndDeferWindowPos(batch) == 0 {
+            SetWindowPos(drag.button, HWND_TOP, x, anchor.y, 0, 0, flags);
+            SetWindowPos(drag.close, HWND_TOP, x + offset, anchor.y, 0, 0, flags);
+        }
+        dirty.right = (dirty.left + width).max(x + width);
+        dirty.left = dirty.left.min(x);
+        RedrawWindow(
+            root,
+            &dirty,
+            0,
+            RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+        );
+        if changed {
+            app.refresh_tab_strip();
+        }
+    }
+
+    fn finish_reorder(app: &Browser, drag: Drag, dropped: bool) {
+        let Some((button, to)) = app.tab_motion.borrow().drag_order() else {
+            return;
+        };
+        if button != drag.button {
+            return;
+        }
+        app.tab_motion.borrow_mut().release();
+        if dropped {
+            if let Some(from) = tab_index(app, button) {
+                let mut tabs = app.tabs.borrow_mut();
+                let to = to.min(tabs.len() - 1);
+                let active = tabs[app.active.get()].button.handle;
+                let tab = tabs.remove(from);
+                tabs.insert(to, tab);
+                app.active.set(
+                    tabs.iter()
+                        .position(|tab| tab.button.handle == active)
+                        .unwrap(),
+                );
+            }
+        }
+        app.refresh_tab_strip();
     }
 
     pub(super) unsafe fn finish_deferred(&mut self, windows: &mut Vec<BrowserWindow>) {
@@ -137,15 +247,6 @@ fn tab_index(app: &Browser, button: isize) -> Option<usize> {
         .borrow()
         .iter()
         .position(|t| t.button.handle.hwnd().unwrap() as isize == button)
-}
-
-unsafe fn pointer_position(msg: &MSG) -> POINT {
-    let mut p = POINT {
-        x: msg.lParam as i16 as i32,
-        y: (msg.lParam >> 16) as i16 as i32,
-    };
-    ClientToScreen(msg.hwnd, &mut p);
-    p
 }
 
 unsafe fn place(hwnd: isize, source: isize, drag: Drag, point: POINT) {
