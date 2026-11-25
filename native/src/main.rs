@@ -133,6 +133,7 @@ struct Browser {
     recent: RefCell<Vec<Url>>,
     recent_titles: RefCell<std::collections::HashMap<String, String>>,
     completion: Option<autocomplete::Completion>,
+    bookmark_library: RefCell<Option<bookmark_library::Window>>,
     window: nwg::Window,
     fullscreen: Cell<Option<(i32, WINDOWPLACEMENT)>>,
     address_host: nwg::ExternCanvas,
@@ -292,6 +293,7 @@ impl Browser {
             completion,
             prefs: RefCell::new(prefs),
             saved: Default::default(),
+            bookmark_library: Default::default(),
             recent: Default::default(),
             recent_titles: RefCell::new(
                 source.map_or_else(Default::default, |app| app.recent_titles.borrow().clone()),
@@ -4048,6 +4050,12 @@ fn run() -> Result<(), nwg::NwgError> {
             drag.reconcile(&windows);
             shortcuts.reconcile();
             let root = GetAncestor(msg.hwnd, GA_ROOT);
+            if windows
+                .iter()
+                .any(|window| bookmark_library::dispatch(&window.app, root, &mut msg))
+            {
+                continue;
+            }
             let Some(app) = windows
                 .iter()
                 .find(|w| w.app.window.handle.hwnd().unwrap() as isize == root)

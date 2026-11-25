@@ -32,6 +32,7 @@ impl Row {
 enum Action {
     Close,
     Resize,
+    Reload,
     Folder,
     Search,
     Details,
@@ -68,14 +69,57 @@ struct Manager {
     sort: Option<(usize, bool)>,
     dirty: bool,
     drag: Vec<Row>,
+    rounded_size: Cell<(u32, u32)>,
 }
 
 fn hwnd(handle: nwg::ControlHandle) -> isize {
     handle.hwnd().unwrap() as isize
 }
 
+const WAKE: u32 = WM_APP + 0x59;
+
+pub(super) struct Window {
+    events: nwg::EventHandler,
+    handlers: [Option<nwg::RawEventHandler>; 3],
+    queue: Rc<RefCell<VecDeque<Action>>>,
+    manager: Manager,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        for handler in self.handlers.iter().flatten() {
+            let _ = nwg::unbind_raw_event_handler(handler);
+        }
+        nwg::unbind_event_handler(&self.events);
+    }
+}
+
+enum Effect {
+    None,
+    Close,
+    Open(usize, Bookmark),
+}
+
+fn enqueue(queue: &RefCell<VecDeque<Action>>, window: isize, action: Action) {
+    queue.borrow_mut().push_back(action);
+    unsafe {
+        PostMessageW(window, WAKE, 0, 0);
+    }
+}
+
 pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(window) = app.bookmark_library.borrow().as_ref() {
+        let handle = hwnd(window.manager.window.handle);
+        unsafe {
+            if IsIconic(handle) != 0 {
+                ShowWindow(handle, SW_RESTORE);
+            }
+            SetForegroundWindow(handle);
+        }
+        return Ok(());
+    }
     let mut manager = Manager::new(app)?;
+    let handle = hwnd(manager.window.handle);
     let queue = Rc::new(RefCell::new(VecDeque::new()));
     let events = {
         let queue = queue.clone();
@@ -87,7 +131,12 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
         nwg::full_bind_event_handler(&manager.window.handle, move |event, data, control| {
             use nwg::Event::*;
             let action = match event {
-                OnWindowClose => Action::Close,
+                OnWindowClose => {
+                    if let nwg::EventData::OnWindowClose(close) = data {
+                        close.close(false);
+                    }
+                    Action::Close
+                }
                 OnResize => Action::Resize,
                 OnTextInput if control == search => Action::Search,
                 OnListViewItemChanged if control == list => Action::Details,
@@ -111,7 +160,7 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 _ => return,
             };
-            queue.borrow_mut().push_back(action);
+            enqueue(&queue, handle, action);
         })
     };
     let painting = dialogs::themed_popup(&manager.window, hwnd(manager.save.handle)).ok();
@@ -126,9 +175,7 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
                 HDN_ITEMCLICKA | HDN_ITEMCLICKW => {
                     let clicked = &*(l as *const NMHEADERW);
                     if clicked.iButton == 0 && (0..4).contains(&clicked.iItem) {
-                        header_queue
-                            .borrow_mut()
-                            .push_back(Action::Sort(clicked.iItem as usize));
+                        enqueue(&header_queue, handle, Action::Sort(clicked.iItem as usize));
                     }
                     Some(0)
                 }
@@ -143,7 +190,10 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
         nwg::bind_raw_event_handler(
             &manager.window.handle,
             0x10042,
-            move |_, message, _, l| unsafe {
+            move |_, message, w, l| unsafe {
+                if message == WM_ACTIVATE && w as u16 != WA_INACTIVE as u16 {
+                    enqueue(&queue, handle, Action::Reload);
+                }
                 if message == WM_GETMINMAXINFO && l != 0 {
                     let info = &mut *(l as *mut MINMAXINFO);
                     let scale = nwg::scale_factor();
@@ -155,9 +205,9 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
                     if note.hwndFrom == tree
                         && matches!(note.code, TVN_SELCHANGEDA | TVN_SELCHANGEDW)
                     {
-                        queue.borrow_mut().push_back(Action::Folder);
+                        enqueue(&queue, handle, Action::Folder);
                     } else if note.hwndFrom == list && note.code == LVN_BEGINDRAG {
-                        queue.borrow_mut().push_back(Action::Drag);
+                        enqueue(&queue, handle, Action::Drag);
                     }
                 }
                 None
@@ -167,25 +217,54 @@ pub(super) fn open(app: &Browser) -> Result<(), Box<dyn std::error::Error>> {
     };
     manager.rebuild_tree();
     manager.refresh_rows();
-    let result = unsafe { manager.run(&app.window, &queue) };
-    if let Some(handler) = notifications {
-        let _ = nwg::unbind_raw_event_handler(&handler);
-    }
-    if let Some(handler) = painting {
-        let _ = nwg::unbind_raw_event_handler(&handler);
-    }
-    if let Some(handler) = header_painting {
-        let _ = nwg::unbind_raw_event_handler(&handler);
-    }
-    nwg::unbind_event_handler(&events);
-    if manager.dirty {
-        app.show_bookmarks(manager.library.entries)?;
-        app.resize();
-    }
-    if let Some((mode, mark)) = result {
-        app.bookmark_action(mode, mark);
+    app.bookmark_library.replace(Some(Window {
+        events,
+        handlers: [notifications, painting, header_painting],
+        queue,
+        manager,
+    }));
+    unsafe {
+        ShowWindow(handle, SW_SHOWNORMAL);
+        SetForegroundWindow(handle);
     }
     Ok(())
+}
+
+pub(super) unsafe fn dispatch(app: &Browser, root: isize, message: &mut MSG) -> bool {
+    let mut slot = app.bookmark_library.borrow_mut();
+    let Some(window) = slot.as_mut() else {
+        return false;
+    };
+    if hwnd(window.manager.window.handle) != root {
+        return false;
+    }
+    if message.message != WAKE {
+        window.manager.message(app, &window.queue, message);
+    }
+    loop {
+        let action = window.queue.borrow_mut().pop_front();
+        let Some(action) = action else {
+            break;
+        };
+        match window.manager.action(action) {
+            Effect::None => {}
+            Effect::Close => {
+                if GetCapture() == root {
+                    ReleaseCapture();
+                }
+                slot.take();
+                return true;
+            }
+            Effect::Open(mode, mark) => app.bookmark_action(mode, mark),
+        }
+    }
+    if std::mem::take(&mut window.manager.dirty) {
+        match app.show_bookmarks(window.manager.library.entries.clone()) {
+            Ok(()) => app.resize(),
+            Err(error) => window.manager.error(&error.to_string()),
+        }
+    }
+    true
 }
 
 impl Manager {
@@ -209,7 +288,6 @@ impl Manager {
         };
         let mut window = nwg::Window::default();
         nwg::Window::builder()
-            .parent(Some(&app.window))
             .title("Bookmark Library")
             .size((985, 646))
             .center(true)
@@ -334,6 +412,7 @@ impl Manager {
             sort: None,
             dirty: false,
             drag: Vec::new(),
+            rounded_size: Cell::new((0, 0)),
         };
         manager.layout();
         Ok(manager)
@@ -341,6 +420,9 @@ impl Manager {
 
     fn layout(&self) {
         let (w, h) = self.window.size();
+        if self.rounded_size.replace((w, h)) != (w, h) {
+            dialogs::round_window(&self.window);
+        }
         let (w, h) = (w.max(650) as i32, h.max(400) as i32);
         let sidebar = (w / 4).clamp(185, 250);
         let (left, width) = (sidebar + 12, w - sidebar - 23);
@@ -705,6 +787,10 @@ impl Manager {
         self.changed(|lib| lib.move_items(&marks, &paths, &destination));
     }
 
+    fn move_to_toolbar(&mut self, marks: &[Bookmark], before: Option<&Url>) {
+        self.changed(|library| library.move_to_toolbar(marks, before));
+    }
+
     fn move_menu(&mut self, selection: &[Row]) {
         let paths = self.library.paths();
         let items = paths
@@ -888,295 +974,296 @@ impl Manager {
         }
     }
 
-    unsafe fn run(
-        &mut self,
-        owner: &nwg::Window,
-        queue: &RefCell<VecDeque<Action>>,
-    ) -> Option<(usize, Bookmark)> {
+    fn reload(&mut self) {
+        if let Ok(current) = bookmarks::library(&self.directory) {
+            if current.entries != self.library.entries || current.folders != self.library.folders {
+                self.accept(current);
+            }
+        }
+    }
+
+    unsafe fn action(&mut self, action: Action) -> Effect {
         let window = hwnd(self.window.handle);
-        let parent = hwnd(owner.handle);
-        let tree = hwnd(self.tree.handle);
-        let mut outcome = None;
-        EnableWindow(parent, 0);
-        ShowWindow(window, SW_SHOWNORMAL);
-        SetForegroundWindow(window);
-        let mut message: MSG = zeroed();
-        'modal: loop {
-            loop {
-                let action = queue.borrow_mut().pop_front();
-                let Some(action) = action else { break };
-                let mut point = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut point);
-                match action {
-                    Action::Close => break 'modal,
-                    Action::Resize => self.layout(),
-                    Action::Folder => {
-                        if let Some(path) = self
-                            .tree
-                            .selected_item()
-                            .and_then(|item| self.tree.item_param(&item))
-                            .and_then(|index| self.folders.get(index as usize))
-                            .map(|(path, _)| path.clone())
-                        {
-                            self.go(path);
-                        }
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        match action {
+            Action::Close => return Effect::Close,
+            Action::Resize => self.layout(),
+            Action::Reload => self.reload(),
+            Action::Folder => {
+                if let Some(path) = self
+                    .tree
+                    .selected_item()
+                    .and_then(|item| self.tree.item_param(&item))
+                    .and_then(|index| self.folders.get(index as usize))
+                    .map(|(path, _)| path.clone())
+                {
+                    self.go(path);
+                }
+            }
+            Action::Search => self.refresh_rows(),
+            Action::Details => self.details(),
+            Action::Save => self.save(&self.selection()),
+            Action::Delete => self.delete(&self.selection()),
+            Action::Open => match self.selection().into_iter().next() {
+                Some(Row::Folder(path)) => self.go(path),
+                Some(Row::Bookmark(mark)) => {
+                    return Effect::Open(10, mark);
+                }
+                _ => {}
+            },
+            Action::Sort(column) => self.sort(column),
+            Action::Back | Action::Forward => {
+                self.position = if matches!(action, Action::Back) {
+                    self.position.saturating_sub(1)
+                } else {
+                    (self.position + 1).min(self.trail.len() - 1)
+                };
+                self.path = self.trail[self.position].clone();
+                self.search.set_text("");
+                self.select_folder();
+                self.refresh_rows();
+            }
+            Action::Drag => {
+                self.drag = self.selection();
+                if !self.drag.is_empty() {
+                    SetCapture(window);
+                }
+            }
+            Action::View => {
+                let choice = chrome::menu(
+                    hwnd(self.bar[3].handle),
+                    window,
+                    &[
+                        (1, "Unsorted".into(), true),
+                        (2, "Sort by Name".into(), true),
+                        (3, "Sort by Address".into(), true),
+                        (4, "Sort by Tags".into(), true),
+                        (5, "Sort by Folder".into(), true),
+                    ],
+                );
+                if choice == 1 {
+                    self.sort = None;
+                    for i in 0..4 {
+                        self.list.set_column_sort_arrow(i, None);
                     }
-                    Action::Search => self.refresh_rows(),
-                    Action::Details => self.details(),
-                    Action::Save => self.save(&self.selection()),
-                    Action::Delete => self.delete(&self.selection()),
-                    Action::Open => match self.selection().into_iter().next() {
-                        Some(Row::Folder(path)) => self.go(path),
-                        Some(Row::Bookmark(mark)) => {
-                            outcome = Some((10, mark));
-                            break 'modal;
+                    self.refresh_rows();
+                } else if choice > 1 {
+                    self.sort(choice - 2);
+                }
+            }
+            Action::Transfer => {
+                let choice = chrome::menu(
+                    hwnd(self.bar[4].handle),
+                    window,
+                    &[
+                        (1, "Import Bookmarks…".into(), true),
+                        (2, "Export Bookmarks to HTML…".into(), true),
+                        (3, "Back Up…".into(), true),
+                        (4, "Restore Backup (Merge)…".into(), true),
+                    ],
+                );
+                self.transfer(choice);
+            }
+            Action::Organize | Action::Context(_) => {
+                let context = matches!(action, Action::Context(_));
+                let selection = if matches!(action, Action::Context(true)) {
+                    let path = self
+                        .tree_at(point)
+                        .map(|(_, path)| path)
+                        .unwrap_or_else(|| self.path.clone());
+                    vec![Row::Folder(path)]
+                } else if let Some(index) = self
+                    .list_at(point)
+                    .filter(|index| context && !self.list.selected_items().contains(index))
+                {
+                    for selected in self.list.selected_items() {
+                        self.list.select_item(selected, false);
+                    }
+                    self.list.select_item(index, true);
+                    self.details();
+                    vec![self.rows[index].clone()]
+                } else {
+                    self.selection()
+                };
+                let first = selection.first().cloned();
+                let bookmark = matches!(first, Some(Row::Bookmark(_)));
+                let editable =
+                    bookmark || matches!(first, Some(Row::Folder(ref path)) if path.len()>1);
+                let items = [
+                    (10, "Open".into(), first.is_some()),
+                    (11, "Open in New Tab".into(), bookmark),
+                    (12, "Open in New Window".into(), bookmark),
+                    (16, "Open in New Private Window".into(), bookmark),
+                    (13, "Copy Link".into(), bookmark),
+                    (0, String::new(), false),
+                    (1, "New Bookmark…".into(), true),
+                    (2, "New Folder…".into(), true),
+                    (3, "Edit…".into(), editable && selection.len() == 1),
+                    (4, "Move to Folder…".into(), editable),
+                    (5, "Delete".into(), editable),
+                    (6, "Show in Folder".into(), bookmark),
+                ];
+                let choice = if context {
+                    chrome::context_menu(window, &items, (point.x, point.y))
+                } else {
+                    chrome::menu(hwnd(self.bar[2].handle), window, &items)
+                };
+                match choice {
+                    1 => self.add_bookmark(),
+                    2 => self.add_folder(),
+                    4 => self.move_menu(&selection),
+                    5 => self.delete(&selection),
+                    3 => match first {
+                        Some(Row::Bookmark(_)) => self.fields[0].set_focus(),
+                        Some(Row::Folder(path)) => {
+                            let current = path.last().unwrap();
+                            if let Ok(Some(name)) = dialogs::text_entry(
+                                &self.window,
+                                "Rename Folder",
+                                "Folder name",
+                                current,
+                                "Save",
+                                |name| {
+                                    if name.is_empty() {
+                                        Err("Enter a folder name.")
+                                    } else {
+                                        Ok(name.chars().take(100).collect::<String>())
+                                    }
+                                },
+                            ) {
+                                self.changed(|lib| lib.rename_folder(&path, name));
+                            }
                         }
                         _ => {}
                     },
-                    Action::Sort(column) => self.sort(column),
-                    Action::Back | Action::Forward => {
-                        self.position = if matches!(action, Action::Back) {
-                            self.position.saturating_sub(1)
-                        } else {
-                            (self.position + 1).min(self.trail.len() - 1)
-                        };
-                        self.path = self.trail[self.position].clone();
-                        self.search.set_text("");
-                        self.select_folder();
-                        self.refresh_rows();
-                    }
-                    Action::Drag => {
-                        self.drag = self.selection();
-                        if !self.drag.is_empty() {
-                            SetCapture(window);
+                    13 => {
+                        if let Some(Row::Bookmark(mark)) = first {
+                            nwg::Clipboard::set_data_text(&self.window, &mark.url);
                         }
                     }
-                    Action::View => {
-                        let choice = chrome::menu(
-                            hwnd(self.bar[3].handle),
-                            window,
-                            &[
-                                (1, "Unsorted".into(), true),
-                                (2, "Sort by Name".into(), true),
-                                (3, "Sort by Address".into(), true),
-                                (4, "Sort by Tags".into(), true),
-                                (5, "Sort by Folder".into(), true),
-                            ],
-                        );
-                        if choice == 1 {
-                            self.sort = None;
-                            for i in 0..4 {
-                                self.list.set_column_sort_arrow(i, None);
+                    6 => {
+                        if let Some(Row::Bookmark(mark)) = first {
+                            if self.path == folder_path(&mark.folders)
+                                && !self.search.text().is_empty()
+                            {
+                                self.search.set_text("");
+                                self.refresh_rows();
                             }
-                            self.refresh_rows();
-                        } else if choice > 1 {
-                            self.sort(choice - 2);
+                            self.go(folder_path(&mark.folders));
+                            if let Some(index) = self
+                                .rows
+                                .iter()
+                                .position(|row| matches!(row, Row::Bookmark(item) if *item == mark))
+                            {
+                                self.list.select_item(index, true);
+                            }
                         }
                     }
-                    Action::Transfer => {
-                        let choice = chrome::menu(
-                            hwnd(self.bar[4].handle),
-                            window,
-                            &[
-                                (1, "Import Bookmarks…".into(), true),
-                                (2, "Export Bookmarks to HTML…".into(), true),
-                                (3, "Back Up…".into(), true),
-                                (4, "Restore Backup (Merge)…".into(), true),
-                            ],
-                        );
-                        self.transfer(choice);
-                    }
-                    Action::Organize | Action::Context(_) => {
-                        let context = matches!(action, Action::Context(_));
-                        let selection = if matches!(action, Action::Context(true)) {
-                            let path = self
-                                .tree_at(point)
-                                .map(|(_, path)| path)
-                                .unwrap_or_else(|| self.path.clone());
-                            vec![Row::Folder(path)]
-                        } else if let Some(index) = self
-                            .list_at(point)
-                            .filter(|index| context && !self.list.selected_items().contains(index))
-                        {
-                            for selected in self.list.selected_items() {
-                                self.list.select_item(selected, false);
-                            }
-                            self.list.select_item(index, true);
-                            self.details();
-                            vec![self.rows[index].clone()]
-                        } else {
-                            self.selection()
-                        };
-                        let first = selection.first().cloned();
-                        let bookmark = matches!(first, Some(Row::Bookmark(_)));
-                        let editable = bookmark
-                            || matches!(first, Some(Row::Folder(ref path)) if path.len()>1);
-                        let items = [
-                            (10, "Open".into(), first.is_some()),
-                            (11, "Open in New Tab".into(), bookmark),
-                            (12, "Open in New Window".into(), bookmark),
-                            (16, "Open in New Private Window".into(), bookmark),
-                            (13, "Copy Link".into(), bookmark),
-                            (0, String::new(), false),
-                            (1, "New Bookmark…".into(), true),
-                            (2, "New Folder…".into(), true),
-                            (3, "Edit…".into(), editable && selection.len() == 1),
-                            (4, "Move to Folder…".into(), editable),
-                            (5, "Delete".into(), editable),
-                            (6, "Show in Folder".into(), bookmark),
-                        ];
-                        let choice = if context {
-                            chrome::context_menu(window, &items, (point.x, point.y))
-                        } else {
-                            chrome::menu(hwnd(self.bar[2].handle), window, &items)
-                        };
-                        match choice {
-                            1 => self.add_bookmark(),
-                            2 => self.add_folder(),
-                            4 => self.move_menu(&selection),
-                            5 => self.delete(&selection),
-                            3 => match first {
-                                Some(Row::Bookmark(_)) => self.fields[0].set_focus(),
-                                Some(Row::Folder(path)) => {
-                                    let current = path.last().unwrap();
-                                    if let Ok(Some(name)) = dialogs::text_entry(
-                                        &self.window,
-                                        "Rename Folder",
-                                        "Folder name",
-                                        current,
-                                        "Save",
-                                        |name| {
-                                            if name.is_empty() {
-                                                Err("Enter a folder name.")
-                                            } else {
-                                                Ok(name.chars().take(100).collect::<String>())
-                                            }
-                                        },
-                                    ) {
-                                        self.changed(|lib| lib.rename_folder(&path, name));
-                                    }
-                                }
-                                _ => {}
-                            },
-                            13 => {
-                                if let Some(Row::Bookmark(mark)) = first {
-                                    nwg::Clipboard::set_data_text(&self.window, &mark.url);
-                                }
-                            }
-                            6 => {
-                                if let Some(Row::Bookmark(mark)) = first {
-                                    if self.path == folder_path(&mark.folders)
-                                        && !self.search.text().is_empty()
-                                    {
-                                        self.search.set_text("");
-                                        self.refresh_rows();
-                                    }
-                                    self.go(folder_path(&mark.folders));
-                                    if let Some(index) = self.rows.iter().position(
-                                        |row| matches!(row, Row::Bookmark(item) if *item == mark),
-                                    ) {
-                                        self.list.select_item(index, true);
-                                    }
-                                }
-                            }
-                            mode @ (10 | 11 | 12 | 16) => match first {
-                                Some(Row::Bookmark(mark)) => {
-                                    outcome = Some((mode, mark));
-                                    break 'modal;
-                                }
-                                Some(Row::Folder(path)) => self.go(path),
-                                _ => {}
-                            },
-                            _ => {}
+                    mode @ (10 | 11 | 12 | 16) => match first {
+                        Some(Row::Bookmark(mark)) => {
+                            return Effect::Open(mode, mark);
                         }
-                    }
-                }
-            }
-            let status = GetMessageW(&mut message, 0, 0, 0);
-            if status <= 0 {
-                if status == 0 {
-                    PostQuitMessage(message.wParam as i32);
-                }
-                break;
-            }
-            if !self.drag.is_empty() && GetCapture() != window {
-                self.drag.clear();
-                SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
-            }
-            if !self.drag.is_empty()
-                && matches!(
-                    message.message,
-                    WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
-                )
-            {
-                let hovered = self
-                    .tree_at(message.pt)
-                    .filter(|(_, path)| !path.is_empty());
-                SendMessageW(
-                    tree,
-                    TVM_SELECTITEM,
-                    TVGN_DROPHILITE as usize,
-                    hovered.as_ref().map_or(0, |(item, _)| *item),
-                );
-                if message.message != WM_MOUSEMOVE {
-                    let selection = std::mem::take(&mut self.drag);
-                    if GetCapture() == window {
-                        ReleaseCapture();
-                    }
-                    SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
-                    if message.message == WM_LBUTTONUP {
-                        if let Some(destination) = self.folder_at(message.pt) {
-                            self.move_items(&selection, destination);
-                        }
-                    }
-                }
-                continue;
-            }
-            if GetAncestor(message.hwnd, GA_ROOT) == window && message.message == WM_KEYDOWN {
-                match message.wParam {
-                    27 if !self.drag.is_empty() => {
-                        self.drag.clear();
-                        ReleaseCapture();
-                        SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
-                        continue;
-                    }
-                    27 => break,
-                    0x46 if GetKeyState(VK_CONTROL as i32) < 0 => {
-                        self.search.set_focus();
-                        continue;
-                    }
-                    46 if message.hwnd == hwnd(self.list.handle) => {
-                        queue.borrow_mut().push_back(Action::Delete);
-                        continue;
-                    }
-                    13 if self
-                        .fields
-                        .iter()
-                        .any(|field| hwnd(field.handle) == message.hwnd) =>
-                    {
-                        queue.borrow_mut().push_back(Action::Save);
-                        continue;
-                    }
-                    13 if message.hwnd == hwnd(self.list.handle) => {
-                        queue.borrow_mut().push_back(Action::Open);
-                        continue;
-                    }
+                        Some(Row::Folder(path)) => self.go(path),
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
-            chrome::blur_text_on_click(window, &message);
-            if IsDialogMessageW(window, &message) == 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+        }
+
+        Effect::None
+    }
+
+    unsafe fn message(
+        &mut self,
+        app: &Browser,
+        queue: &RefCell<VecDeque<Action>>,
+        message: &mut MSG,
+    ) {
+        let window = hwnd(self.window.handle);
+        let parent = hwnd(app.window.handle);
+        let tree = hwnd(self.tree.handle);
+        if !self.drag.is_empty() && GetCapture() != window {
+            self.drag.clear();
+            SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+        }
+        if !self.drag.is_empty()
+            && matches!(
+                message.message,
+                WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED
+            )
+        {
+            let hovered = self
+                .tree_at(message.pt)
+                .filter(|(_, path)| !path.is_empty());
+            SendMessageW(
+                tree,
+                TVM_SELECTITEM,
+                TVGN_DROPHILITE as usize,
+                hovered.as_ref().map_or(0, |(item, _)| *item),
+            );
+            if message.message != WM_MOUSEMOVE {
+                let selection = std::mem::take(&mut self.drag);
+                if GetCapture() == window {
+                    ReleaseCapture();
+                }
+                SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+                if message.message == WM_LBUTTONUP {
+                    if let Some(destination) = self.folder_at(message.pt) {
+                        self.move_items(&selection, destination);
+                    } else if GetAncestor(WindowFromPoint(message.pt), GA_ROOT) == parent
+                        && selection.iter().all(|row| matches!(row, Row::Bookmark(_)))
+                    {
+                        if let Some(before) = url_drop::toolbar_position(app, message.pt) {
+                            let (marks, _) = split(&selection);
+                            self.move_to_toolbar(&marks, before.as_ref());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if GetAncestor(message.hwnd, GA_ROOT) == window && message.message == WM_KEYDOWN {
+            match message.wParam {
+                27 if !self.drag.is_empty() => {
+                    self.drag.clear();
+                    ReleaseCapture();
+                    SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+                    return;
+                }
+                27 => {
+                    queue.borrow_mut().push_back(Action::Close);
+                    return;
+                }
+                0x46 if GetKeyState(VK_CONTROL as i32) < 0 => {
+                    self.search.set_focus();
+                    return;
+                }
+                46 if message.hwnd == hwnd(self.list.handle) => {
+                    queue.borrow_mut().push_back(Action::Delete);
+                    return;
+                }
+                13 if self
+                    .fields
+                    .iter()
+                    .any(|field| hwnd(field.handle) == message.hwnd) =>
+                {
+                    queue.borrow_mut().push_back(Action::Save);
+                    return;
+                }
+                13 if message.hwnd == hwnd(self.list.handle) => {
+                    queue.borrow_mut().push_back(Action::Open);
+                    return;
+                }
+                _ => {}
             }
         }
-        if GetCapture() == window {
-            ReleaseCapture();
+        chrome::blur_text_on_click(window, message);
+        if IsDialogMessageW(window, message) == 0 {
+            TranslateMessage(message);
+            DispatchMessageW(message);
         }
-        EnableWindow(parent, 1);
-        self.window.set_visible(false);
-        SetForegroundWindow(parent);
-        outcome
     }
 }
 

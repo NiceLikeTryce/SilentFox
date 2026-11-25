@@ -717,16 +717,10 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
     assert!(!install(&owner, "Preview extension", "Local test", &permissions).unwrap());
     assert!(PROBE.get());
 }
-pub fn shortcut(
-    owner: &nwg::Window,
-    title: &str,
-    old: Option<&Shortcut>,
-    use_host_default: bool,
-) -> Result<Option<Shortcut>, nwg::NwgError> {
-    let w = window(owner, title, (420, 214))?;
+pub(super) fn round_window(window: &nwg::Window) {
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-        let hwnd = w.handle.hwnd().unwrap() as isize;
+        let hwnd = window.handle.hwnd().unwrap() as isize;
         let mut bounds: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut bounds) != 0 {
             let diameter = (14. * nwg::scale_factor()).round() as i32;
@@ -743,6 +737,16 @@ pub fn shortcut(
             }
         }
     }
+}
+
+pub fn shortcut(
+    owner: &nwg::Window,
+    title: &str,
+    old: Option<&Shortcut>,
+    use_host_default: bool,
+) -> Result<Option<Shortcut>, nwg::NwgError> {
+    let w = window(owner, title, (420, 214))?;
+    round_window(&w);
     let mut name = nwg::TextInput::default();
     let mut url = nwg::TextInput::default();
     let mut labels = Vec::new();

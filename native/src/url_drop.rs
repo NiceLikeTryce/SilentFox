@@ -57,17 +57,23 @@ fn position(app: &Browser, point: POINT) -> Option<Destination> {
         {
             return Some(Destination::Home);
         }
+    }
+    toolbar_position(app, point).map(Destination::Bookmarks)
+}
+
+pub(super) fn toolbar_position(app: &Browser, point: POINT) -> Option<Option<Url>> {
+    unsafe {
         if PtInRect(&app.bookmark_toolbar_bounds()?, point) == 0 {
             return None;
         }
-        let before = app.bookmarks.borrow().iter().find_map(|(url, button)| {
+        let mut rect: RECT = std::mem::zeroed();
+        Some(app.bookmarks.borrow().iter().find_map(|(url, button)| {
             let hwnd = button.handle.hwnd()? as isize;
             (IsWindowVisible(hwnd) != 0
                 && GetWindowRect(hwnd, &mut rect) != 0
                 && point.x < rect.left + (rect.right - rect.left) / 2)
                 .then(|| url.clone())
-        });
-        Some(Destination::Bookmarks(before))
+        }))
     }
 }
 

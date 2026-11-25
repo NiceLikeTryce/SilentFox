@@ -1774,6 +1774,50 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         crate::theme::mix(base, palette.ink, 17 * hover_fade / 100)
     };
+    if let Face::BookmarkFolder(name) = face {
+        let font = chrome_font(-13);
+        SelectObject(dc, font);
+        let label = wide(name);
+        let mut text = RECT {
+            left: r.left + 29,
+            right: r.right - 7,
+            ..r
+        };
+        if hover_fade != 0 || pressed || focused {
+            let mut size: SIZE = zeroed();
+            GetTextExtentPoint32W(dc, label.as_ptr(), (label.len() - 1) as i32, &mut size);
+            let left = r.left + 2;
+            let right = ((text.left + size.cx).min(text.right) + 5).min(r.right - 2);
+            capsule_alpha(
+                dc,
+                left,
+                r.top + 2,
+                (right - left).max(1),
+                r.bottom - r.top - 4,
+                if artwork { palette.ink } else { shade },
+                if artwork { 30 } else { 255 },
+                true,
+            );
+        }
+        let ink = if disabled {
+            crate::theme::mix(base, palette.ink, 44)
+        } else {
+            palette.ink
+        };
+        crate::icons::Icon::Folder.paint(dc, r, ink);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, ink);
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            -1,
+            &mut text,
+            DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS | DT_VCENTER | DT_SINGLELINE,
+        );
+        RestoreDC(dc, saved);
+        DeleteObject(font);
+        return;
+    }
     let brush = CreateSolidBrush(shade);
     SelectObject(dc, brush);
     let outline = CreatePen(PS_SOLID, 1, if selected { 0x004e3e31 } else { shade });
@@ -1983,7 +2027,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::NewTab => Some(Icon::Plus),
         Face::Customize => Some(Icon::Pencil),
         Face::Bookmark(..) => Some(Icon::Globe),
-        Face::BookmarkFolder(_) => Some(Icon::Folder),
         _ => None,
     };
     let favicon = if let Face::Bookmark(_, Some(image)) = face {

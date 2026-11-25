@@ -147,6 +147,69 @@ pub struct Library {
 }
 
 impl Library {
+    pub fn move_to_toolbar(&mut self, marks: &[Bookmark], before: Option<&Url>) -> io::Result<()> {
+        let mut selected = HashSet::new();
+        let mut urls = HashSet::new();
+        for mark in marks {
+            let index = self
+                .entries
+                .iter()
+                .position(|entry| entry == mark)
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "The bookmark selection has changed. Reopen the Library and try again.",
+                    )
+                })?;
+            if !urls.insert(mark.url.as_str()) {
+                return Err(io::Error::other(
+                    "Select one bookmark per address to move to the toolbar.",
+                ));
+            }
+            selected.insert(index);
+        }
+        if self.entries.iter().enumerate().any(|(index, mark)| {
+            mark.on_toolbar() && !selected.contains(&index) && urls.contains(mark.url.as_str())
+        }) {
+            return Err(io::Error::other(
+                "A bookmark with this address already exists on the toolbar.",
+            ));
+        }
+        // If the drop lands on a selected bookmark, use the next surviving
+        // toolbar item as the anchor. Matching only toolbar entries avoids
+        // placing the selection next to an identically named link in a folder.
+        let anchor = before.and_then(|url| {
+            self.entries
+                .iter()
+                .position(|mark| mark.on_toolbar() && mark.url == url.as_str())
+        });
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut insert_at = None;
+        for (index, mark) in std::mem::take(&mut self.entries).into_iter().enumerate() {
+            if selected.contains(&index) {
+                let source = folder_path(&mark.folders);
+                if source.len() > 1 && !self.folders.contains(&source) {
+                    self.folders.push(source);
+                }
+            } else {
+                if insert_at.is_none() && mark.on_toolbar() && anchor.is_some_and(|at| index >= at)
+                {
+                    insert_at = Some(entries.len());
+                }
+                entries.push(mark);
+            }
+        }
+        let index = insert_at.unwrap_or(entries.len());
+        entries.splice(
+            index..index,
+            marks.iter().cloned().map(|mark| Bookmark {
+                folders: Vec::new(),
+                ..mark
+            }),
+        );
+        self.entries = entries;
+        Ok(())
+    }
+
     pub fn paths(&self) -> Vec<Folder> {
         let mut paths: Vec<_> = ROOTS.into_iter().map(|name| vec![name.into()]).collect();
         for path in self
@@ -638,6 +701,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_bookmarks_to_toolbar_keeps_order_tags_and_empty_source_folder() {
+        let folder = vec![ROOTS[2].into(), "Reading".into()];
+        let bookmark = |suffix| {
+            Bookmark::from_url(&Url::parse(&format!("https://example.com/{suffix}")).unwrap())
+        };
+        let anchor = bookmark("first");
+        let mut moved = bookmark("moved");
+        moved.title = "Keep my title".into();
+        moved.folders = folder.clone();
+        moved.tags = vec!["reading".into()];
+        let other = bookmark("last");
+        let mut library = Library {
+            entries: vec![anchor.clone(), moved.clone(), other.clone()],
+            folders: Vec::new(),
+        };
+        library
+            .move_to_toolbar(
+                std::slice::from_ref(&moved),
+                Some(&Url::parse(&anchor.url).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            library
+                .entries
+                .iter()
+                .map(|entry| entry.url.as_str())
+                .collect::<Vec<_>>(),
+            [&moved.url, &anchor.url, &other.url]
+        );
+        assert!(library.entries[0].on_toolbar());
+        assert_eq!(library.entries[0].tags, moved.tags);
+        assert_eq!(library.entries[0].title, moved.title);
+        assert!(library.folders.contains(&folder));
+        library.entries.push(moved.clone());
+        assert!(library.move_to_toolbar(&[moved], None).is_err());
+        assert_eq!(library.entries.len(), 4);
+    }
+
+    #[test]
     fn library_keeps_empty_folders_and_moves_nested_bookmarks_safely() {
         let directory = tempfile::tempdir().unwrap();
         let source = vec![ROOTS[0].into(), "Samples".to_owned()];
@@ -666,10 +768,12 @@ mod tests {
         assert!(moved
             .move_items(&[], std::slice::from_ref(&source), &source)
             .is_err());
-        assert!(read_library(&directory.path().join("silentfox-bookmarks.json"))
-            .unwrap()
-            .folders
-            .contains(&source));
+        assert!(
+            read_library(&directory.path().join("silentfox-bookmarks.json"))
+                .unwrap()
+                .folders
+                .contains(&source)
+        );
         let html_path = directory.path().join("export.html");
         fs::write(&html_path, html(&moved)).unwrap();
         let from_export = from_html(&html_path).unwrap();
