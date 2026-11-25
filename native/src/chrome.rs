@@ -1160,6 +1160,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Tab(..) | Face::NewTab | Face::CloseTab(..) | Face::Caption(..)
     );
     let closing = matches!(face, Face::CloseTab(..));
+    let extensions = matches!(face, Face::Glyph("⊞"));
     let base = if matches!(face, Face::More) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
     } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
@@ -1424,17 +1425,18 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
             }
         }
-    } else if matches!(face, Face::Glyph("⊞")) {
+    } else if extensions {
         if interacted {
-            capsule_alpha(
+            let diameter = ((r.right - r.left).min(r.bottom - r.top) - 4).max(0) as f32;
+            // Center on the visible weight of the asymmetric puzzle glyph.
+            let left = (r.left + r.right) as f32 / 2.0 - diameter / 2.0 - 1.5;
+            let top = (r.top + r.bottom) as f32 / 2.0 - diameter / 2.0;
+            rounded_fill(
                 dc,
-                r.left + 1,
-                r.top + 1,
-                r.right - r.left - 2,
-                r.bottom - r.top - 2,
+                (left, top, diameter, diameter),
+                Some(diameter),
                 if artwork { palette.ink } else { shade },
                 if artwork { 30 } else { 255 },
-                true,
             );
         }
     } else if artwork || field_glyph {
@@ -1518,6 +1520,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ink
     };
     let mut glyph_bounds = r;
+    if extensions {
+        // Keep the glyph aligned with the menu in the taller click target.
+        OffsetRect(&mut glyph_bounds, 0, -2);
+    }
     if closing {
         OffsetRect(&mut glyph_bounds, -2, 0);
         SetPropW(item.hwndItem, CLOSE_HOVER_STATE, if hover { 2 } else { 1 });

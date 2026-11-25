@@ -525,9 +525,10 @@ impl Browser {
         self.go.set_size(24, 24);
         self.star.set_position(address_x + width as i32 + 37, 50);
         self.star.set_size(24, 24);
-        self.extensions.set_position(w as i32 - 77, 42);
+        let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
+        self.extensions.set_position(w as i32 - 77, toolbar_top);
         self.extensions.set_size(36, 36);
-        self.menu.set_position(w as i32 - 41, 44);
+        self.menu.set_position(w as i32 - 41, toolbar_top);
         self.menu.set_size(33, 32);
         if let Some(completion) = &self.completion {
             completion.reposition();
