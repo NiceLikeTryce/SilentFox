@@ -1,4 +1,5 @@
 use crate::chrome::Face;
+use crate::drag_preview::Preview;
 use crate::home_page::Bitmap;
 use native_windows_gui as nwg;
 use std::{mem::zeroed, rc::Rc, time::Instant};
@@ -104,7 +105,7 @@ pub struct TabStrip {
     retired: Vec<Retiring>,
     transition: Option<Transition>,
     dragged: Option<(isize, isize, usize)>,
-    settling_drag: Option<(isize, isize)>,
+    settling_drag: Option<(isize, isize, Option<Preview>)>,
     restart_transition: bool,
 }
 
@@ -119,28 +120,44 @@ impl TabStrip {
     }
 
     pub fn move_drop_index(&mut self, center: i32) -> Option<usize> {
-        let index = self
+        let (_, _, target) = self.dragged.as_mut()?;
+        let slot_center = |pair: &[Slot]| pair[0].1 + (pair[0].2 + pair[1].2) / 2;
+        let (index, pair) = self
             .targets
             .chunks_exact(2)
             .enumerate()
             .filter(|(_, pair)| pair[0].3 & SWP_SHOWWINDOW != 0)
-            .min_by_key(|(_, pair)| (pair[0].1 + (pair[0].2 + pair[1].2) / 2 - center).abs())?
-            .0;
-        let (_, _, target) = self.dragged.as_mut()?;
-        let changed = *target != index;
+            .min_by_key(|(_, pair)| slot_center(pair).abs_diff(center))?;
+        if *target == index {
+            return None;
+        }
+        if let Some(current) = self.targets.chunks_exact(2).nth(*target) {
+            // A neighbor has to be clearly closer before the reordering reverses.
+            let margin = (self.height / 5).max(2) as u32 * 2;
+            if slot_center(current).abs_diff(center) <= slot_center(pair).abs_diff(center) + margin
+            {
+                return None;
+            }
+        }
         *target = index;
-        changed.then_some(index)
+        Some(index)
     }
 
-    pub fn release(&mut self) {
+    pub fn release(&mut self, preview: Option<Preview>) {
         if let Some((tab, close, _)) = self.dragged.take() {
-            self.settling_drag = Some((tab, close));
+            if preview.is_none() {
+                unsafe {
+                    SetWindowRgn(tab, 0, 0);
+                    SetWindowRgn(close, 0, 0);
+                }
+            }
+            self.settling_drag = Some((tab, close, preview));
             self.restart_transition = true;
         }
     }
 
     fn clear_drag_clip(&mut self) {
-        if let Some((tab, close)) = self.settling_drag.take() {
+        if let Some((tab, close, _)) = self.settling_drag.take() {
             unsafe {
                 SetWindowRgn(tab, 0, 0);
                 SetWindowRgn(close, 0, 0);
@@ -246,12 +263,16 @@ impl TabStrip {
             self.finish(root);
             return;
         }
+        let t = if self.dragged.is_some() || self.settling_drag.is_some() {
+            t * t * (3. - 2. * t)
+        } else {
+            ease(t)
+        };
         let positions: Vec<_> = motion
             .from
             .iter()
             .zip(&motion.to)
             .map(|(from, to)| {
-                let t = ease(t);
                 let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
                 let x = lerp(from.1, to.1);
                 let width = lerp(from.2, if to.3 & SWP_HIDEWINDOW != 0 { 0 } else { to.2 });
@@ -270,8 +291,26 @@ impl TabStrip {
         KillTimer(root, TAB_TIMER);
         self.transition = None;
         self.retired.clear();
-        self.clear_drag_clip();
         self.arrange(root, &self.targets);
+        if let Some((tab, close, preview)) = self.settling_drag.take() {
+            SetWindowRgn(tab, 0, 0);
+            SetWindowRgn(close, 0, 0);
+            if preview.is_some() {
+                let strip = RECT {
+                    left: 0,
+                    top: 0,
+                    right: self.width,
+                    bottom: self.height,
+                };
+                RedrawWindow(
+                    root,
+                    &strip,
+                    0,
+                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+            drop(preview);
+        }
     }
 
     unsafe fn arrange(&self, root: isize, slots: &[Slot]) {
@@ -299,6 +338,12 @@ impl TabStrip {
                 }
             }
         }
+        if let Some((tab, _, Some(preview))) = &self.settling_drag {
+            let mut bounds: RECT = zeroed();
+            if GetWindowRect(*tab, &mut bounds) != 0 {
+                preview.move_to(bounds.left, bounds.top);
+            }
+        }
         RedrawWindow(
             root,
             &RECT {
@@ -323,4 +368,27 @@ unsafe fn read_slot(root: isize, hwnd: isize) -> Option<Slot> {
     }
     MapWindowPoints(0, root, (&mut rect as *mut RECT).cast(), 2);
     Some((hwnd, rect.left, rect.right - rect.left, SWP_SHOWWINDOW))
+}
+
+#[test]
+fn drag_target_stays_put_during_small_movement_across_a_boundary() {
+    let mut strip = TabStrip {
+        height: 42,
+        targets: vec![
+            (1, 0, 73, SWP_SHOWWINDOW),
+            (2, 73, 27, SWP_SHOWWINDOW),
+            (3, 102, 73, SWP_SHOWWINDOW),
+            (4, 175, 27, SWP_SHOWWINDOW),
+        ],
+        ..Default::default()
+    };
+    strip.grab(1, 2, 0);
+    for center in [100, 102, 99, 103, 101] {
+        assert_eq!(strip.move_drop_index(center), None);
+    }
+    assert_eq!(strip.move_drop_index(110), Some(1));
+    for center in [102, 98, 102, 97, 101] {
+        assert_eq!(strip.move_drop_index(center), None);
+    }
+    assert_eq!(strip.move_drop_index(92), Some(0));
 }

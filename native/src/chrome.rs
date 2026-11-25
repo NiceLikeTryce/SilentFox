@@ -1177,15 +1177,7 @@ unsafe fn paint_tab_pill(
         (pill.right - pill.left) as f32,
         height,
     );
-    let ink = palette.tab_ink;
-    let light_ink =
-        (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
-    let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
-    let surface = if selected {
-        crate::theme::mix(palette.selected, neutral, 12 * hover / 100)
-    } else {
-        crate::theme::mix(base, neutral, 22)
-    };
+    let surface = tab_color(palette, base, selected, hover);
     let alpha = if selected {
         128
     } else if artwork {
@@ -1199,6 +1191,18 @@ unsafe fn paint_tab_pill(
     }
 }
 
+fn tab_color(palette: crate::theme::Palette, base: u32, selected: bool, hover: u32) -> u32 {
+    let ink = palette.tab_ink;
+    let light_ink =
+        (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
+    let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
+    if selected {
+        crate::theme::mix(palette.selected, neutral, 12 * hover / 100)
+    } else {
+        crate::theme::mix(base, neutral, 22)
+    }
+}
+
 pub unsafe fn draw_tab_preview(
     dc: HDC,
     rect: RECT,
@@ -1208,8 +1212,29 @@ pub unsafe fn draw_tab_preview(
     favicon: Option<&crate::home_page::Bitmap>,
 ) {
     let palette = crate::theme::current();
-    fill(dc, &rect, palette.frame);
-    paint_tab_pill(dc, rect, palette.frame, selected, 100, false);
+    let color = tab_color(palette, palette.frame, selected, 100);
+    let color = if selected {
+        crate::theme::mix(palette.frame, color, 50)
+    } else {
+        color
+    };
+    fill(dc, &rect, color);
+    let pill = tab_pill(rect);
+    let edge = if selected {
+        crate::theme::mix(palette.frame, palette.accent, 86)
+    } else {
+        crate::theme::mix(color, palette.tab_ink, 16)
+    };
+    tab_outline(
+        dc,
+        (
+            pill.left as f32,
+            pill.top as f32,
+            (pill.right - pill.left) as f32,
+            (pill.bottom - pill.top) as f32,
+        ),
+        edge,
+    );
     let ink = if selected {
         palette.selected_ink
     } else {
