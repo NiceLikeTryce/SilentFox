@@ -11,7 +11,7 @@ const RESUME: &str = "--resume-silentfox-proxy";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
-    config: proxy::Config,
+    proxy_enabled: bool,
     host: u32,
     web_processes: Vec<u32>,
     pub windows: Vec<SavedWindow>,
@@ -40,13 +40,13 @@ pub(super) fn configure(app: &Browser) -> io::Result<()> {
         &app.window,
         "Configure Browser Proxy",
         "https://proxy.example:8443",
-        config.endpoint.as_deref().unwrap_or(""),
+        config.address().unwrap_or(""),
         "Save",
         proxy::endpoint,
     )
     .map_err(io::Error::other)?
     {
-        config.endpoint = Some(address);
+        config.set_address(address);
         config.save(&folder)?;
     }
     Ok(())
@@ -59,7 +59,7 @@ pub(super) fn request(app: &Browser) -> io::Result<()> {
         ));
     }
     let mut config = proxy::Config::load(&directory()?)?;
-    if config.endpoint.is_none() {
+    if config.address().is_none() {
         return configure(app);
     }
     config.enabled = !proxy::enabled();
@@ -126,7 +126,7 @@ pub(super) fn restart(config: proxy::Config, windows: &[BrowserWindow]) -> io::R
         });
     }
     let session = Session {
-        config,
+        proxy_enabled: config.enabled,
         host,
         web_processes,
         windows: saved,
@@ -175,8 +175,10 @@ pub(super) fn startup() -> io::Result<Option<Session>> {
     for &pid in &session.web_processes {
         wait_for(pid)?;
     }
-    proxy::initialize(&session.config)?;
-    session.config.save(&folder)?;
+    let mut config = proxy::Config::load(&folder)?;
+    config.enabled = session.proxy_enabled;
+    proxy::initialize(&config)?;
+    config.save(&folder)?;
     fs::remove_file(path)?;
     Ok(Some(session))
 }

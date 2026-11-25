@@ -5,8 +5,10 @@ use url::{Host, Url};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub endpoint: Option<String>,
+    endpoint: Option<String>,
     pub enabled: bool,
+    #[serde(skip)]
+    default_endpoint: Option<String>,
 }
 
 struct Active {
@@ -46,29 +48,60 @@ pub fn endpoint(input: &str) -> Result<String, &'static str> {
 
 impl Config {
     pub fn load(directory: &Path) -> io::Result<Self> {
+        let runtime_endpoint = std::env::var("SILENTFOX_PROXY_URL").ok();
+        Self::load_with_defaults(
+            directory,
+            option_env!("SILENTFOX_RELEASE_PROXY_URL"),
+            runtime_endpoint.as_deref(),
+        )
+    }
+
+    fn load_with_defaults(
+        directory: &Path,
+        release_endpoint: Option<&str>,
+        runtime_endpoint: Option<&str>,
+    ) -> io::Result<Self> {
         let path = directory.join("silentfox-proxy.json");
         let mut config = match fs::read(path) {
             Ok(raw) => serde_json::from_slice::<Self>(&raw)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
-                endpoint: std::env::var("SILENTFOX_PROXY_URL")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty()),
-                enabled: false,
-            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error),
         };
-        config.endpoint = config
-            .endpoint
-            .as_deref()
-            .map(endpoint)
-            .transpose()
-            .map_err(io::Error::other)?;
-        if config.enabled && config.endpoint.is_none() {
+        match (config.endpoint.as_deref(), release_endpoint) {
+            (Some(address), _) => {
+                config.endpoint = Some(endpoint(address).map_err(io::Error::other)?)
+            }
+            (None, Some(address)) => {
+                let address = endpoint(address).map_err(io::Error::other)?;
+                if !address.starts_with("https://") {
+                    return Err(io::Error::other("A preloaded proxy must use HTTPS."));
+                }
+                config.default_endpoint = Some(address);
+            }
+            (None, None) => {
+                config.endpoint = runtime_endpoint
+                    .filter(|value| !value.trim().is_empty())
+                    .map(endpoint)
+                    .transpose()
+                    .map_err(io::Error::other)?;
+            }
+        }
+        if config.enabled && config.address().is_none() {
             return Err(io::Error::other(
                 "The enabled proxy is missing its address.",
             ));
         }
         Ok(config)
+    }
+
+    pub fn address(&self) -> Option<&str> {
+        self.endpoint
+            .as_deref()
+            .or(self.default_endpoint.as_deref())
+    }
+
+    pub fn set_address(&mut self, address: String) {
+        self.endpoint = Some(address);
     }
 
     pub fn save(&self, directory: &Path) -> io::Result<()> {
@@ -84,7 +117,7 @@ impl Config {
         if !self.enabled {
             return Ok(());
         }
-        if self.endpoint.is_none() {
+        if self.address().is_none() {
             return Err(io::Error::other("Configure a proxy address first."));
         }
         if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
@@ -101,8 +134,7 @@ impl Config {
 pub fn initialize(config: &Config) -> io::Result<()> {
     config.check_enable()?;
     let active = if config.enabled {
-        let endpoint =
-            endpoint(config.endpoint.as_deref().unwrap_or("")).map_err(io::Error::other)?;
+        let endpoint = endpoint(config.address().unwrap_or("")).map_err(io::Error::other)?;
         let proxy = ureq::Proxy::new(&endpoint).map_err(io::Error::other)?;
         Some(Active { endpoint, proxy })
     } else {
@@ -156,4 +188,29 @@ fn accepts_proxy_addresses_without_paths_or_credentials() {
     ] {
         assert!(endpoint(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn preloaded_proxy_is_off_by_default_and_respects_the_saved_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let release = Some("https://proxy.example:8443");
+    let runtime = Some("http://localhost:8080");
+    let mut config = Config::load_with_defaults(directory.path(), release, runtime).unwrap();
+    assert_eq!(config.address(), release);
+    assert!(!config.enabled);
+    assert!(!directory.path().join("silentfox-proxy.json").exists());
+    assert!(Config::load_with_defaults(directory.path(), runtime, None).is_err());
+
+    config.enabled = true;
+    config.save(directory.path()).unwrap();
+    let new_release = Some("https://other-proxy.example:8443");
+    let mut config = Config::load_with_defaults(directory.path(), new_release, None).unwrap();
+    assert_eq!(config.address(), new_release);
+    assert!(config.enabled);
+
+    config.set_address(runtime.unwrap().into());
+    config.save(directory.path()).unwrap();
+    let config = Config::load_with_defaults(directory.path(), new_release, None).unwrap();
+    assert_eq!(config.address(), runtime);
+    assert!(config.enabled);
 }

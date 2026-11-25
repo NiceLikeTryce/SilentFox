@@ -4,6 +4,8 @@
 
 The **Proxy** toolbar button and browser menu switch apply to SilentFox web traffic. **Configure browser proxy** accepts a trusted HTTP or HTTPS CONNECT endpoint. Distributors can provide `silentfox-proxy.json` beside the executable with `{"endpoint":"https://proxy.example:8443","enabled":false}` so users can switch with one click. SilentFox needs a reachable proxy server to use this feature.
 
+For a single-executable release, set `SILENTFOX_RELEASE_PROXY_URL` to the authorized HTTPS CONNECT relay when running `cargo build --release --locked`. A fresh installation starts with the proxy off and can enable it straight from the toolbar. Saved proxy settings take precedence. The compiled address is public information, so keep credentials and enrollment secrets out of it.
+
 Switching relaunches SilentFox and reloads the open tabs. The lightweight external video player is unavailable while the proxy is on.
 
 Normal HTTPS tabs embed the installed Microsoft Edge WebView2 runtime inside the Rust window. Pages run their own HTML, CSS, JavaScript, media and sign-in flows. Each open site tab has a live web view. Tabs share one environment and a private SilentFox-specific profile at `silentfox-web-profile` beside the executable. Site cookies and logins can persist there. Hidden tabs request a lower memory budget. Closing the last web tab releases the controllers and the environment.
