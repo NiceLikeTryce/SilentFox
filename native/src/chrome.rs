@@ -102,10 +102,11 @@ struct HoverFade {
     start: Instant,
     from: u32,
     target: u32,
+    duration_seconds: f32,
 }
 impl HoverFade {
     fn value(&self) -> u32 {
-        let t = crate::motion::ease(self.start.elapsed().as_secs_f32() / 0.12);
+        let t = crate::motion::ease(self.start.elapsed().as_secs_f32() / self.duration_seconds);
         (self.from as f32 + (self.target as f32 - self.from as f32) * t).round() as u32
     }
 }
@@ -137,6 +138,11 @@ unsafe fn hover_strength(hwnd: HWND, hovering: bool, animate: bool) -> u32 {
                 start: Instant::now(),
                 from,
                 target,
+                duration_seconds: if GetPropW(hwnd, SHORTCUT_CURSOR) != 0 {
+                    0.15
+                } else {
+                    0.12
+                },
             },
         );
         from
@@ -655,9 +661,6 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
     rect.left = formatting.left;
     rect.right = formatting.right;
     let address_hint = length == 0 && style == EditStyle::Blended as usize;
-    if address_hint {
-        OffsetRect(&mut rect, 0, 2);
-    }
     let saved = SaveDC(dc);
     let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
     if font != 0 {
@@ -1451,7 +1454,28 @@ pub unsafe fn draw_shortcut_preview(
     name: &str,
     icon: Option<&crate::home_page::Bitmap>,
 ) {
-    draw_shortcut(dc, r, name, icon, true, true);
+    draw_shortcut(dc, r, name, icon, 100, true, true);
+}
+
+fn shortcut_highlight(r: RECT, progress: u32) -> (f32, f32, f32, f32) {
+    let side = shortcut_pixels(r, 76) as f32
+        + (shortcut_pixels(r, 88) - shortcut_pixels(r, 76)) as f32 * progress as f32 / 100.;
+    let x = (r.left + r.right) as f32 / 2.;
+    let y = (r.top + shortcut_pixels(r, 45)) as f32;
+    (x - side / 2., y - side / 2., side, side)
+}
+
+#[test]
+fn shortcut_hover_grows_from_the_center() {
+    let tile = RECT {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 128,
+    };
+    assert_eq!(shortcut_highlight(tile, 0), (12., 7., 76., 76.));
+    assert_eq!(shortcut_highlight(tile, 50), (9., 4., 82., 82.));
+    assert_eq!(shortcut_highlight(tile, 100), (6., 1., 88., 88.));
 }
 
 unsafe fn draw_shortcut(
@@ -1459,22 +1483,17 @@ unsafe fn draw_shortcut(
     r: RECT,
     name: &str,
     icon: Option<&crate::home_page::Bitmap>,
+    hover_progress: u32,
     hover: bool,
     floating: bool,
 ) {
     let saved = SaveDC(dc);
     SetBkMode(dc, TRANSPARENT as i32);
-    let card = shortcut_square(r, if hover { 88 } else { 76 });
     rounded_fill(
         dc,
-        (
-            card.left as f32,
-            card.top as f32,
-            (card.right - card.left) as f32,
-            (card.bottom - card.top) as f32,
-        ),
+        shortcut_highlight(r, hover_progress),
         Some(shortcut_pixels(r, 30) as f32),
-        if hover { 0x002a2727 } else { 0x00232222 },
+        crate::theme::mix(0x00232222, 0x002a2727, hover_progress),
         128,
     );
     let mut picture = shortcut_square(r, 48);
@@ -1648,7 +1667,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.y >= r.top
         && point.y < r.bottom;
     if let Face::Tile(name, icon) = face {
-        draw_shortcut(dc, r, name, icon, hover, false);
+        let progress = hover_strength(item.hwndItem, hover, true);
+        draw_shortcut(dc, r, name, icon, progress, hover, false);
         RestoreDC(dc, saved);
         return;
     }
