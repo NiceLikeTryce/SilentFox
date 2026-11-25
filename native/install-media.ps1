@@ -3,8 +3,8 @@ param(
     [string]$Tar = 'tar.exe'
 )
 $ErrorActionPreference = 'Stop'
-$destination = Join-Path (Resolve-Path -LiteralPath $AppDirectory) 'cove-media'
-$stage = Join-Path ([IO.Path]::GetTempPath()) ('cove-media-' + [guid]::NewGuid())
+$destination = Join-Path (Resolve-Path -LiteralPath $AppDirectory) 'silentfox-media'
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('silentfox-media-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage | Out-Null
 function Get-PinnedFile($url, $name, $hash) {
     $file = Join-Path $stage $name
@@ -21,7 +21,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $stage $name) -Destination $destination -Force
     }
 } finally {
-    if ((Resolve-Path -LiteralPath $stage).Path -eq $stage -and (Split-Path $stage -Leaf) -match '^cove-media-[0-9a-f-]{36}$') {
+    if ((Resolve-Path -LiteralPath $stage).Path -eq $stage -and (Split-Path $stage -Leaf) -match '^silentfox-media-[0-9a-f-]{36}$') {
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
 }

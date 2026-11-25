@@ -82,10 +82,10 @@ fn build_button(
     }
     Result::Ok(b)
 }
-const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("CoveHoverPeer");
-const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabHighlighted");
-const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabCloseHover");
-const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("CoveDraggedTab");
+const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxHoverPeer");
+const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabHighlighted");
+const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabCloseHover");
+const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxDraggedTab");
 const HOVER_TIMER: usize = 0xC077;
 struct HoverFade {
     start: Instant,
@@ -279,7 +279,7 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
         let h = window.handle.hwnd().unwrap() as isize;
         let on = 1i32;
         DwmSetWindowAttribute(h, 20, &on as *const _ as _, 4);
-        // Cove draws its own frame. Keep DWM's non-client theme off this window.
+        // SilentFox draws its own frame. Keep DWM's non-client theme off this window.
         DwmSetWindowAttribute(h, 2, &on as *const _ as _, 4); // DWMNCRP_DISABLED
         SetWindowLongW(
             h,
@@ -351,7 +351,7 @@ fn address_background() -> u32 {
 }
 fn address_ink() -> u32 {
     let palette = crate::theme::current();
-    let ink = if palette.field_ink == crate::theme::COVE.field_ink {
+    let ink = if palette.field_ink == crate::theme::SILENTFOX.field_ink {
         0x00ffffff
     } else {
         palette.field_ink
@@ -680,7 +680,7 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
 }
 
 const ADDRESS_CARET_TIMER: usize = 0xC0CA;
-const ADDRESS_CARET: windows_sys::core::PCWSTR = windows_sys::w!("CoveAddressCaret");
+const ADDRESS_CARET: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressCaret");
 
 unsafe fn address_caret_rect(hwnd: HWND) -> Option<RECT> {
     let mut state: GUITHREADINFO = zeroed();
@@ -795,7 +795,7 @@ unsafe extern "system" fn flat_edit(
             if blended && (message != WM_MOUSEMOVE || w & 1 != 0) && IsWindowVisible(hwnd) != 0 =>
         {
             // An empty EDIT has nothing to select. Running its mouse handler
-            // would paint over Cove's cue before the next buffered frame.
+            // would paint over SilentFox's cue before the next buffered frame.
             let result = if GetWindowTextLengthW(hwnd) == 0 {
                 if message == WM_LBUTTONDOWN {
                     SetFocus(hwnd);

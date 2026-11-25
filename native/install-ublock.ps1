@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$AppDirectory)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $AppDirectory).Path
-if (!(Test-Path -LiteralPath (Join-Path $root 'Cove Native.exe'))) { throw 'Select the installed Cove Native directory.' }
+if (!(Test-Path -LiteralPath (Join-Path $root 'SilentFox.exe'))) { throw 'Select the installed SilentFox directory.' }
 $extensions = Join-Path $root 'full-extensions'
 $destination = Join-Path $extensions 'uBlock0.chromium'
 if (Test-Path -LiteralPath $destination) { throw 'The uBlock Origin package is already present.' }

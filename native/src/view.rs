@@ -1,5 +1,5 @@
-use cove_native::document::{Page, Style};
-use cove_native::styling::Alignment;
+use silentfox::document::{Page, Style};
+use silentfox::styling::Alignment;
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT, SIZE},
@@ -208,7 +208,7 @@ impl View {
             }
             SelectObject(dc, self.font(i));
             let surface = self.page.blocks[i].paint.background.unwrap_or(background);
-            let light = cove_native::styling::brightness(surface) > 135;
+            let light = silentfox::styling::brightness(surface) > 135;
             let fallback = if light { 0x181818 } else { 0xf3f3f3 };
             let ink = self.page.blocks[i].paint.color.unwrap_or(
                 if matches!(self.page.blocks[i].style, Style::Link(_) | Style::Play(_)) {
@@ -223,8 +223,8 @@ impl View {
             );
             SetTextColor(
                 dc,
-                if (cove_native::styling::brightness(ink)
-                    - cove_native::styling::brightness(surface))
+                if (silentfox::styling::brightness(ink)
+                    - silentfox::styling::brightness(surface))
                 .abs()
                     < 60
                 {

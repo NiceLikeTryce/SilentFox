@@ -8,7 +8,7 @@ use std::{
 };
 type Changes = BTreeMap<String, bool>;
 pub fn pending(profile: &Path) -> io::Result<Changes> {
-    match fs::read(profile.join("cove-switches.json")) {
+    match fs::read(profile.join("silentfox-switches.json")) {
         Ok(b) => Ok(serde_json::from_slice(&b)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Changes::new()),
         Err(e) => Err(e),
@@ -68,7 +68,7 @@ fn guard(profile: &Path) -> io::Result<File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(profile.join("cove-switches.lock"))?;
+        .open(profile.join("silentfox-switches.lock"))?;
     f.lock()?;
     Ok(f)
 }
@@ -93,11 +93,11 @@ pub fn request(profile: &Path, id: &str, on: bool) -> io::Result<()> {
     } else {
         queue.insert(id.to_owned(), on);
     }
-    atomic_json(&profile.join("cove-switches.json"), &queue)?;
+    atomic_json(&profile.join("silentfox-switches.json"), &queue)?;
     apply(profile, queue)
 }
 pub fn apply_pending(profile: &Path) -> io::Result<()> {
-    if !profile.join("cove-switches.json").is_file() {
+    if !profile.join("silentfox-switches.json").is_file() {
         return Ok(());
     }
     let _guard = guard(profile)?;
@@ -105,7 +105,7 @@ pub fn apply_pending(profile: &Path) -> io::Result<()> {
 }
 fn apply(profile: &Path, queue: Changes) -> io::Result<()> {
     if queue.is_empty() {
-        return match fs::remove_file(profile.join("cove-switches.json")) {
+        return match fs::remove_file(profile.join("silentfox-switches.json")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         };
@@ -156,5 +156,5 @@ fn apply(profile: &Path, queue: Changes) -> io::Result<()> {
         }
         atomic_json(&path, &db)?;
     }
-    fs::remove_file(profile.join("cove-switches.json"))
+    fs::remove_file(profile.join("silentfox-switches.json"))
 }

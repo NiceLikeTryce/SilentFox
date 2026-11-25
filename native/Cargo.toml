@@ -1,6 +1,6 @@
 [package]
-name = "cove-native"
-version = "0.1.0"
+name = "silentfox"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]

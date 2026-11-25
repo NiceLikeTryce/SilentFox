@@ -42,7 +42,7 @@ fn browser_arguments(args: impl IntoIterator<Item = OsString>) -> io::Result<Vec
             || s.chars().any(char::is_control)
         {
             return Err(io::Error::other(
-                "Cove Native accepts HTTPS addresses, about:addons, and about:preferences.",
+                "SilentFox accepts HTTPS addresses, about:addons, and about:preferences.",
             ));
         }
         result.push(d);
@@ -79,10 +79,10 @@ unsafe fn browser_window(runtime: &Path) -> HWND {
 
 fn run() -> io::Result<()> {
     let args = browser_arguments(env::args_os().skip(1))?;
-    let native = env::current_exe()?.with_file_name("Cove Native.exe");
+    let native = env::current_exe()?.with_file_name("SilentFox.exe");
     if !native.is_file() {
         return Err(io::Error::other(
-            "Place Cove Native.exe beside this launcher.",
+            "Place SilentFox.exe beside this launcher.",
         ));
     }
     if args.is_empty() {
@@ -109,7 +109,7 @@ fn main() {
             MessageBoxW(
                 0,
                 wide(&e.to_string()).as_ptr(),
-                wide("Cove Browser").as_ptr(),
+                wide("SilentFox").as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
         }

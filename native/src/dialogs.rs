@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
-const PROMPT_TEXT: windows_sys::core::PCWSTR = windows_sys::w!("CovePromptText");
+const PROMPT_TEXT: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxPromptText");
 
 pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -575,7 +575,7 @@ pub fn install(
     const FOOTER_SPACE: i32 = 30 + 14;
     let w = window(
         owner,
-        "Add to Cove",
+        "Add to SilentFox",
         (WIDTH as i32, COLLAPSED_HEIGHT as i32),
     )?;
     // The builder sizes the outer frame; the controls use client-area coordinates.
@@ -586,7 +586,7 @@ pub fn install(
         .parent(&w)
         .position((18, 15))
         .size((444, 45))
-        .text(&format!("Add {name} to Cove web tabs?\r\n{build}"))
+        .text(&format!("Add {name} to SilentFox web tabs?\r\n{build}"))
         .build(&mut question)?;
     let mut details = nwg::TextBox::default();
     nwg::TextBox::builder()
@@ -603,7 +603,7 @@ pub fn install(
         .build(&mut details)?;
     details.set_visible(false);
     let cancel = button(&w, "Cancel", 367, footer_y)?;
-    let primary = button(&w, "Add to Cove", 226, footer_y)?;
+    let primary = button(&w, "Add to SilentFox", 226, footer_y)?;
     primary.set_size(130, 30);
     let more = button(&w, "Permissions", 18, 62)?;
     more.set_visible(!permissions.is_empty());
@@ -699,7 +699,7 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
     nwg::Font::set_global_family("Segoe UI").unwrap();
     let mut owner = nwg::Window::default();
     nwg::Window::builder()
-        .title("Cove prompt test")
+        .title("SilentFox prompt test")
         .size((540, 320))
         .build(&mut owner)
         .unwrap();
@@ -791,7 +791,7 @@ pub fn shortcut(
     let h = nwg::full_bind_event_handler(&w.handle, move |ev, _, c| match ev {
         nwg::Event::OnWindowClose => d.set(true),
         nwg::Event::OnButtonClick if c == cancel => d.set(true),
-        nwg::Event::OnButtonClick if c == ok => match cove_native::destination(&url.text(), None) {
+        nwg::Event::OnButtonClick if c == ok => match silentfox::destination(&url.text(), None) {
             Ok(u) => {
                 let n = name.text();
                 *r.borrow_mut() = Some(Shortcut {

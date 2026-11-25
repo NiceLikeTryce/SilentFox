@@ -1,4 +1,4 @@
-// Cove only loads HTTPS resources on the document origin. Policies that
+// SilentFox only loads HTTPS resources on the document origin. Policies that
 // require a nonce, hash, different host or an unsupported source stay closed.
 #[derive(Clone, Copy)]
 pub struct PagePolicy {

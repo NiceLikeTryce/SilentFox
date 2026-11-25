@@ -230,7 +230,7 @@ pub fn youtube(dom: &Html, url: &Url) -> Option<Page> {
             if url.path() == "/results" {
                 "YouTube returned no readable video results for this request."
             } else {
-                "Search for a video to play in Cove."
+                "Search for a video to play in SilentFox."
             },
             Style::Text,
         ));
@@ -254,7 +254,7 @@ pub fn google(dom: &Html, url: &Url) -> Option<Page> {
         if (fallback || dom.select(&retry).next().is_some())
             && dom.select(&Selector::parse("h3").unwrap()).next().is_none()
         {
-            let mut p=Page::message("Google requires JavaScript verification for this request. Cove cannot yet complete that verification or display these results.");
+            let mut p=Page::message("Google requires JavaScript verification for this request. SilentFox cannot yet complete that verification or display these results.");
             p.blocks.insert(0, block("Google Search", Style::Heading));
             p.form = Some(form);
             return Some(p);

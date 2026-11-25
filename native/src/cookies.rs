@@ -11,7 +11,7 @@ pub fn clear_tracking(profile: &Path) -> rusqlite::Result<()> {
     }
 
     // Wait for WebView2 to release its database lock after closing the last view.
-    // If another Cove process still holds the profile, cleanup runs when it exits.
+    // If another SilentFox process still holds the profile, cleanup runs when it exits.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match delete_tracking(&database) {

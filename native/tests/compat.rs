@@ -1,10 +1,10 @@
-use cove_native::{document::fetch, extensions::Addons};
+use silentfox::{document::fetch, extensions::Addons};
 use std::{io::Write, path::Path};
 use url::Url;
 
 #[test]
 fn firefox_rules_apply_before_the_network_request() {
-    let file = std::env::temp_dir().join(format!("cove-rules-{}.xpi", std::process::id()));
+    let file = std::env::temp_dir().join(format!("silentfox-rules-{}.xpi", std::process::id()));
     let mut archive = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
     let options = zip::write::SimpleFileOptions::default();
     archive.start_file("manifest.json", options).unwrap();
@@ -26,7 +26,7 @@ fn firefox_rules_apply_before_the_network_request() {
 fn mozilla_discogs_search_provider() {
     let mut addons = Addons::default();
     addons
-        .install(Path::new(&std::env::var_os("COVE_TEST_XPI").unwrap()))
+        .install(Path::new(&std::env::var_os("SILENTFOX_TEST_XPI").unwrap()))
         .unwrap();
     assert_eq!(
         addons.address("disc a&b").unwrap().as_str(),
@@ -43,5 +43,5 @@ fn live_https_page() {
     )
     .unwrap();
     assert!(page.blocks.iter().any(|b| b.text == "World Wide Web"));
-    assert!(page.blocks.iter().any(|b| matches!(&b.style,cove_native::document::Style::Link(u) if u.as_str()=="https://info.cern.ch/hypertext/WWW/WhatIs.html")));
+    assert!(page.blocks.iter().any(|b| matches!(&b.style,silentfox::document::Style::Link(u) if u.as_str()=="https://info.cern.ch/hypertext/WWW/WhatIs.html")));
 }

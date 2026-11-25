@@ -40,7 +40,7 @@ pub struct Prefs {
     pub dismissed_shortcuts: Vec<String>,
 }
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
-// Positions are stored in cove-settings.json. Append new providers to preserve saved choices.
+// Positions are stored in silentfox-settings.json. Append new providers to preserve saved choices.
 const ENGINES: [(&str, &str, &str); 5] = [
     ("DuckDuckGo", "https://duckduckgo.com/", "q"),
     ("Google", "https://www.google.com/search", "q"),
@@ -96,7 +96,7 @@ impl Default for Prefs {
 }
 impl Prefs {
     pub fn load(dir: &Path) -> io::Result<Self> {
-        match fs::read(dir.join("cove-settings.json")) {
+        match fs::read(dir.join("silentfox-settings.json")) {
             Ok(bytes) => {
                 let p: Self = serde_json::from_slice(&bytes)?;
                 if p.search >= ENGINES.len()
@@ -112,9 +112,9 @@ impl Prefs {
                         .is_some_and(|url| crate::url_drop::parse(url).is_none())
                     || p.shortcuts
                         .iter()
-                        .any(|s| cove_native::destination(&s.url, None).is_err())
+                        .any(|s| silentfox::destination(&s.url, None).is_err())
                 {
-                    return Err(io::Error::other("Invalid Cove settings."));
+                    return Err(io::Error::other("Invalid SilentFox settings."));
                 }
                 Ok(p)
             }
@@ -128,13 +128,13 @@ impl Prefs {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join("cove-settings.lock"))?;
+            .open(dir.join("silentfox-settings.lock"))?;
         lock.lock()?;
         let mut p = Self::load(dir)?;
         change(&mut p);
-        let temp = dir.join(format!("cove-settings-{}.tmp", std::process::id()));
+        let temp = dir.join(format!("silentfox-settings-{}.tmp", std::process::id()));
         fs::write(&temp, serde_json::to_vec_pretty(&p)?)?;
-        fs::rename(temp, dir.join("cove-settings.json"))?;
+        fs::rename(temp, dir.join("silentfox-settings.json"))?;
         Ok(p)
     }
     pub fn search_hint(&self) -> String {
@@ -157,14 +157,14 @@ impl Prefs {
         match self.toolbar_theme {
             1 => DARK,
             2 => LIGHT,
-            3.. => self.active_theme().map_or(COVE, |theme| {
+            3.. => self.active_theme().map_or(SILENTFOX, |theme| {
                 if self.appearance == 2 {
                     theme.dark_palette.unwrap_or(theme.palette)
                 } else {
                     theme.palette
                 }
             }),
-            _ => COVE,
+            _ => SILENTFOX,
         }
     }
     pub fn query(&self, term: &str) -> Url {
@@ -244,7 +244,7 @@ pub const GROUP: [usize; 23] = [
     0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
-    let mut themes = ["Cove", "Dark", "Light"].map(String::from).to_vec();
+    let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
     themes.extend(
         prefs
             .imported_theme
@@ -260,9 +260,9 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
         THEME => theme_choices(prefs)
             .get(prefs.toolbar_theme)
             .cloned()
-            .unwrap_or_else(|| "Cove".into()),
+            .unwrap_or_else(|| "SilentFox".into()),
         IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME => return label.into(),
-        HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "Cove Home".into()),
+        HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "SilentFox Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };
     format!("{label}   ·   {value}")

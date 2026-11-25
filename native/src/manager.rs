@@ -85,7 +85,7 @@ impl Panel {
             search_host,
             search_clip,
             submit: chrome::button(w, "Search")?,
-            add: chrome::button(w, "Add to Cove")?,
+            add: chrome::button(w, "Add to SilentFox")?,
             browse: chrome::button(w, "Browse extensions")?,
             installed: chrome::button(w, "My extensions")?,
             themes: chrome::button(w, "Themes")?,
@@ -105,7 +105,7 @@ impl Panel {
         h: u32,
         manager_host: Option<nwg::ControlHandle>,
         catalog: bool,
-        offer: Option<&cove_native::catalog::Offer>,
+        offer: Option<&silentfox::catalog::Offer>,
         entries: &[Entry],
     ) {
         let open = manager_host.is_some();
@@ -151,7 +151,7 @@ impl Panel {
             let mut end = if open { right } else { w - 16 };
             if catalog {
                 if offer.is_some() {
-                    self.add.set_text("Add to Cove");
+                    self.add.set_text("Add to SilentFox");
                     self.add.set_position(end - 144, header + 12);
                     self.add.set_size(144, 30);
                     end -= 152;
@@ -407,7 +407,7 @@ impl Panel {
         );
         if entries.is_empty() {
             text(
-                "Search Mozilla Add-ons above to add an extension to Cove.",
+                "Search Mozilla Add-ons above to add an extension to SilentFox.",
                 left + 12,
                 187,
                 right - 8,

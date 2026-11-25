@@ -1,4 +1,4 @@
-use cove_native::{
+use silentfox::{
     document::{fetch, Style},
     extensions::Addons,
 };
@@ -8,7 +8,7 @@ use url::Url;
 #[ignore = "live public websites"]
 fn named_sites() {
     let mut addons = Addons::default();
-    if let Some(dir) = std::env::var_os("COVE_FILTER_PACK") {
+    if let Some(dir) = std::env::var_os("SILENTFOX_FILTER_PACK") {
         addons.load_filter_pack(std::path::Path::new(&dir)).unwrap();
     }
     for s in [
@@ -71,7 +71,7 @@ fn named_sites() {
 fn native_search_respects_method_origin_and_csp() {
     let here = Url::parse("https://example.org/start").unwrap();
     let html = r#"<base href="/docs/"><form action="find"><input type="search" name="q"><input type="hidden" name="lang" value="en"></form>"#;
-    let page = cove_native::document::render(html, &here);
+    let page = silentfox::document::render(html, &here);
     assert_eq!(
         page.form.unwrap().submit("x&y").as_str(),
         "https://example.org/docs/find?lang=en&q=x%26y"
@@ -81,7 +81,7 @@ fn native_search_respects_method_origin_and_csp() {
         html.replace("action=\"find\"", "action=\"https://other.test/\""),
         format!("<meta http-equiv='Content-Security-Policy' content=\"form-action 'none'\">{html}"),
     ] {
-        assert!(cove_native::document::render(&candidate, &here)
+        assert!(silentfox::document::render(&candidate, &here)
             .form
             .is_none());
     }

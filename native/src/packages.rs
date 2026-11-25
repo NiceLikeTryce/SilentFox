@@ -1,4 +1,4 @@
-use cove_native::extensions::Addons;
+use silentfox::extensions::Addons;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,14 +19,14 @@ mod tests {
     #[ignore = "requires the Discogs Firefox example"]
     fn package_survives_restart_and_can_be_disabled_and_removed() {
         let dir = std::env::temp_dir().join(format!(
-            "cove-package-test-{}",
+            "silentfox-package-test-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
         let mut p = Packages::new(dir.clone());
-        let xpi = PathBuf::from(std::env::var_os("COVE_TEST_XPI").unwrap());
+        let xpi = PathBuf::from(std::env::var_os("SILENTFOX_TEST_XPI").unwrap());
         assert!(p.install(&xpi).unwrap().address("disc test").is_ok());
         let mut reopened = Packages::new(dir.clone());
         assert!(reopened.refresh().unwrap().address("disc test").is_ok());
@@ -109,7 +109,7 @@ pub fn bundled_entries(root: &Path) -> Vec<Entry> {
             id: "web:ubo".into(),
             name: "uBlock Origin".into(),
             version: v["version"].as_str().unwrap_or("").into(),
-            status: "Cove web tabs".into(),
+            status: "SilentFox web tabs".into(),
             enabled: !crate::private_window() && crate::webpackages::bundled_enabled(),
         });
     }
@@ -192,7 +192,7 @@ impl Packages {
         let _lock = self.lock()?;
         let mut probe = self.scan()?;
         if self.entries.len() >= 32 {
-            return Err("Cove supports 32 installed packages.".into());
+            return Err("SilentFox supports 32 installed packages.".into());
         }
         let key = SystemTime::now()
             .duration_since(UNIX_EPOCH)

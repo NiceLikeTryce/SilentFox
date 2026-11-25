@@ -461,7 +461,7 @@ mod tests {
         let mut addons = Addons::default();
         addons
             .install(std::path::Path::new(
-                &std::env::var_os("COVE_BORDERIFY").unwrap(),
+                &std::env::var_os("SILENTFOX_BORDERIFY").unwrap(),
             ))
             .unwrap();
         for (url, expected) in [

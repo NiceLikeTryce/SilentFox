@@ -6,7 +6,7 @@ use windows_sys::Win32::{
 };
 
 pub const ACCEPT: u32 = WM_APP + 0x51;
-const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("CoveAddressSuggestions");
+const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressSuggestions");
 const ROW: i32 = 44;
 const EDGE: i32 = 5;
 const LIMIT: usize = 7;

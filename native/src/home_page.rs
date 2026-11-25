@@ -1,4 +1,4 @@
-use cove_native::extensions::Addons;
+use silentfox::extensions::Addons;
 use image::{ImageFormat, ImageReader, RgbaImage};
 use native_windows_gui as nwg;
 use serde::{Deserialize, Serialize};
@@ -64,8 +64,8 @@ impl Bitmap {
         Some(Self::new(image.into_rgba8()))
     }
 
-    pub fn cove_logo() -> Option<Self> {
-        image::load_from_memory_with_format(include_bytes!("../../cove.ico"), ImageFormat::Ico)
+    pub fn silentfox_logo() -> Option<Self> {
+        image::load_from_memory_with_format(include_bytes!("../../silentfox.ico"), ImageFormat::Ico)
             .ok()
             .map(|logo| Self::new(logo.into_rgba8()))
     }
@@ -198,7 +198,7 @@ pub fn save_wallpaper(path: &Path) -> Option<String> {
     }
     let bytes = fs::read(path).ok()?;
     let key = format!("{:x}", Sha256::digest(&bytes));
-    let folder = profile_dir("cove-new-tab-images").ok()?;
+    let folder = profile_dir("silentfox-new-tab-images").ok()?;
     let image = decode(&bytes, 8000, 96 << 20)?
         .thumbnail(1920, 1920)
         .into_rgba8();
@@ -209,7 +209,7 @@ pub fn wallpaper(key: &str) -> Option<Bitmap> {
     if key.len() != 64 || !key.bytes().all(|value| value.is_ascii_hexdigit()) {
         return None;
     }
-    let path = profile_dir("cove-new-tab-images")
+    let path = profile_dir("silentfox-new-tab-images")
         .ok()?
         .join(format!("{key}.png"));
     if fs::metadata(&path).ok()?.len() > 18 << 20 {
@@ -526,7 +526,7 @@ fn favicon(
     addons: &Addons,
 ) -> Option<Bitmap> {
     let site = origin(page.as_str())?;
-    let folder = profile_dir("cove-favicons").ok()?;
+    let folder = profile_dir("silentfox-favicons").ok()?;
     let key = format!("{:x}", Sha256::digest(site.as_str().as_bytes()));
     let high_key = format!("{key}-{ICON_SIDE}");
     let cached = |name: &str| {

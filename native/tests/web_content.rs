@@ -1,9 +1,9 @@
-use cove_native::document::render;
+use silentfox::document::render;
 use url::Url;
 
 #[test]
 fn video_links_require_a_valid_public_watch_address() {
-    use cove_native::media::watch_url;
+    use silentfox::media::watch_url;
     for bad in [
         "https://youtube.com.fake.org/watch?v=aqz-KE-bpKQ",
         "https://youtube.com:999/watch?v=aqz-KE-bpKQ",
@@ -22,10 +22,10 @@ fn video_links_require_a_valid_public_watch_address() {
 #[test]
 #[ignore = "requires the real uBlock Origin Firefox XPI"]
 fn real_ublock_hosts_import() {
-    let mut addons = cove_native::extensions::Addons::default();
+    let mut addons = silentfox::extensions::Addons::default();
     let msg = addons
         .install(std::path::Path::new(
-            &std::env::var_os("COVE_UBO_XPI").unwrap(),
+            &std::env::var_os("SILENTFOX_UBO_XPI").unwrap(),
         ))
         .unwrap();
     assert!(msg.contains("Peter Lowe"));
@@ -43,8 +43,8 @@ fn real_ublock_hosts_import() {
 #[test]
 #[ignore = "requires the staged community filter downloads"]
 fn installed_filter_pack_adds_cosmetic_and_network_rules() {
-    let folder = std::path::PathBuf::from(std::env::var_os("COVE_FILTER_PACK").unwrap());
-    let mut base = cove_native::extensions::Addons::default();
+    let folder = std::path::PathBuf::from(std::env::var_os("SILENTFOX_FILTER_PACK").unwrap());
+    let mut base = silentfox::extensions::Addons::default();
     base.install(&folder.join("ublock-origin.xpi")).unwrap();
     let mut configured = base.clone();
     configured.load_filter_pack(&folder).unwrap();
@@ -63,7 +63,7 @@ fn installed_filter_pack_adds_cosmetic_and_network_rules() {
         .unwrap();
     assert!(configured.blocked(&badware));
     let cern = Url::parse("https://info.cern.ch/hypertext/WWW/TheProject.html").unwrap();
-    assert!(cove_native::document::fetch(cern, &configured).is_ok());
+    assert!(silentfox::document::fetch(cern, &configured).is_ok());
 }
 
 #[test]

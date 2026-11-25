@@ -6,6 +6,7 @@ mod bookmarks;
 mod dialogs;
 mod drag_preview;
 mod personalize;
+mod profile_migration;
 mod shortcut_drag;
 mod surface;
 mod tab_drag;
@@ -28,11 +29,11 @@ mod variant;
 mod view;
 mod webpackages;
 mod window_state;
-use cove_native::{
+use native_windows_gui as nwg;
+use silentfox::{
     document::{fetch_with_assets, Page, Style},
     extensions::Addons,
 };
-use native_windows_gui as nwg;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -82,7 +83,7 @@ enum Destination {
     Popup(PopupTarget),
 }
 struct InstallPreview {
-    offer: Arc<cove_native::catalog::Offer>,
+    offer: Arc<silentfox::catalog::Offer>,
     selection: AddonSelection,
 }
 enum AddonSelection {
@@ -203,7 +204,7 @@ impl Browser {
         nwg::Window::builder()
             .flags(nwg::WindowFlags::MAIN_WINDOW)
             .size((920, 650))
-            .title("Cove Native")
+            .title("SilentFox")
             .build(&mut window)?;
         let mut address_host = Default::default();
         nwg::ExternCanvas::builder()
@@ -259,7 +260,7 @@ impl Browser {
         let panel = manager::Panel::new(&window)?;
         let directory = std::env::current_exe()
             .map_err(|e| nwg::NwgError::control_create(e.to_string()))?
-            .with_file_name("cove-extensions");
+            .with_file_name("silentfox-extensions");
         let (web_tx, web_rx) = mpsc::channel();
         let (prime_tx, prime_rx) = mpsc::channel();
         let web_events = engine::Events(web_tx, notice.sender());
@@ -385,7 +386,7 @@ impl Browser {
         }
         if let Ok(executable) = std::env::current_exe() {
             if let Some(folder) = executable.parent() {
-                let pack = folder.join("cove-filters");
+                let pack = folder.join("silentfox-filters");
                 if pack.exists() {
                     match app.addons.borrow_mut().load_filter_pack(&pack) {
                         Ok(()) => {}
@@ -870,7 +871,7 @@ impl Browser {
         self.runtime.set(RuntimeState::Starting);
         let result = std::env::current_exe().and_then(|p| {
             engine::prime_runtime(
-                p.with_file_name("cove-web-profile"),
+                p.with_file_name("silentfox-web-profile"),
                 self.prime_tx.clone(),
                 self.notice.sender(),
             )
@@ -920,7 +921,7 @@ impl Browser {
             Ok(p) => engine::Tab::start(
                 id,
                 self.web_staging.handle.hwnd().unwrap() as _,
-                &p.with_file_name("cove-web-profile"),
+                &p.with_file_name("silentfox-web-profile"),
                 shared,
                 self.addons.clone(),
                 self.web_events.clone(),
@@ -1078,7 +1079,7 @@ impl Browser {
                             .take(160)
                             .collect::<String>();
                         let window_title = format!(
-                            "{label} — {}Cove Native",
+                            "{label} — {}SilentFox",
                             if private_window() {
                                 "Private window · "
                             } else {
@@ -1147,7 +1148,7 @@ impl Browser {
         self.address.set_text(url.as_str());
         self.show_loading();
         self.resize();
-        self.window.set_text(&format!("{LOADING} — Cove Native"));
+        self.window.set_text(&format!("{LOADING} — SilentFox"));
         let addons = self.addons.borrow().clone();
         let sender = self.send.clone();
         let notify = self.notice.sender();
@@ -1158,7 +1159,7 @@ impl Browser {
     }
     fn request_install(&self, id: u64, listing: Url) {
         if private_window() {
-            self.extension_status("Open a regular Cove window to install add-ons.");
+            self.extension_status("Open a regular SilentFox window to install add-ons.");
             return;
         }
         if self.installing.replace(true) {
@@ -1181,7 +1182,7 @@ impl Browser {
                     "Mozilla did not offer a compatible download for this listing.".to_string()
                 })?;
                 if offer.is_theme {
-                    let archive = cove_native::catalog::download(&offer, &addons)?;
+                    let archive = silentfox::catalog::download(&offer, &addons)?;
                     return Ok(InstallPreview {
                         offer,
                         selection: AddonSelection::Theme(archive),
@@ -1189,7 +1190,7 @@ impl Browser {
                 }
                 if webpackages::entries().iter().any(|e| e.id == offer.guid) {
                     return Err(format!(
-                        "{} is already installed in Cove web tabs.",
+                        "{} is already installed in SilentFox web tabs.",
                         offer.name
                     ));
                 }
@@ -1201,7 +1202,7 @@ impl Browser {
                     })
                     && !webpackages::bundled_removed()
                 {
-                    return Err("uBlock Origin is already installed in Cove web tabs.".into());
+                    return Err("uBlock Origin is already installed in SilentFox web tabs.".into());
                 }
                 let selection = variant::select(&offer, &addons, &runtime)?;
                 Ok(InstallPreview {
@@ -1398,7 +1399,7 @@ impl Browser {
         };
         self.busy.set(false);
         self.go.set_enabled(true);
-        self.window.set_text("Cove Native");
+        self.window.set_text("SilentFox");
         match result {
             Ok((url, page)) => {
                 if let Some(form) = &page.form {
@@ -1428,10 +1429,8 @@ impl Browser {
                     self.position.set(history.len() - 1);
                 }
                 self.address.set_text(url.as_str());
-                self.window.set_text(&format!(
-                    "{} — Cove Native",
-                    url.host_str().unwrap_or("Page")
-                ));
+                self.window
+                    .set_text(&format!("{} — SilentFox", url.host_str().unwrap_or("Page")));
                 self.view.borrow_mut().replace(page);
                 self.tabs.borrow()[self.active.get()]
                     .button
@@ -1461,7 +1460,7 @@ impl Browser {
                 return;
             }
         }
-        self.open_catalog(cove_native::catalog::search_url(q.trim(), 1));
+        self.open_catalog(silentfox::catalog::search_url(q.trim(), 1));
     }
     fn open_catalog(&self, url: Url) {
         if self.busy.get() {
@@ -1497,14 +1496,14 @@ impl Browser {
         }
         if matches!(
             self.address.text().trim(),
-            "about:preferences" | "cove:settings"
+            "about:preferences" | "silentfox:settings"
         ) {
             self.open_settings();
             return;
         }
         if matches!(
             self.address.text().trim(),
-            "about:addons" | "cove:extensions"
+            "about:addons" | "silentfox:extensions"
         ) {
             self.open_extensions();
             return;
@@ -1516,7 +1515,7 @@ impl Browser {
                 let input = input.trim();
                 if input.contains(['.', ':', '/'])
                     && !input.contains(char::is_whitespace)
-                    && cove_native::destination(input, None).is_ok_and(|typed| typed == url)
+                    && silentfox::destination(input, None).is_ok_and(|typed| typed == url)
                 {
                     self.remember_address_selection(&url);
                 }
@@ -1544,7 +1543,7 @@ impl Browser {
             return;
         };
         let Some(parent) = exe.parent() else { return };
-        let folder = parent.join("cove-media");
+        let folder = parent.join("silentfox-media");
         let id = Arc::new(AtomicBool::new(false));
         *self.media.borrow_mut() = Some(id.clone());
         self.back.set_text("Stop");
@@ -1554,7 +1553,7 @@ impl Browser {
         let hwnd = self.canvas.handle.hwnd().unwrap() as isize;
         let addons = self.addons.borrow().clone();
         std::thread::spawn(move || {
-            let result = cove_native::media::play(&url, &folder, hwnd, &addons, &id);
+            let result = silentfox::media::play(&url, &folder, hwnd, &addons, &id);
             if sender.send((id, result)).is_ok() {
                 notice.notice();
             }
@@ -1818,7 +1817,7 @@ impl Browser {
                 .chain(choices.iter().map(|(url, _)| url.as_str()))
                 .take(4096)
             {
-                let Ok(address) = cove_native::destination(url, None) else {
+                let Ok(address) = silentfox::destination(url, None) else {
                     continue;
                 };
                 if !seen.insert(address.to_string()) {
@@ -1959,16 +1958,18 @@ impl Browser {
     }
     fn choose_setting(&self, i: usize) {
         if i == personalize::REMOVE_THEME {
-            if dialogs::confirm(&self.window, "Remove theme", "Remove this theme from Cove?") {
+            if dialogs::confirm(
+                &self.window,
+                "Remove theme",
+                "Remove this theme from SilentFox?",
+            ) {
                 self.edit_pref(Prefs::remove_active_theme);
             }
             return;
         }
         if i == personalize::BROWSE_THEMES {
             match dialogs::theme_search(&self.window) {
-                Ok(Some(query)) => {
-                    self.open_catalog(cove_native::catalog::theme_search_url(&query))
-                }
+                Ok(Some(query)) => self.open_catalog(silentfox::catalog::theme_search_url(&query)),
                 Ok(None) => {}
                 Err(error) => {
                     dialogs::info(&self.window, "Search Firefox Themes", &error.to_string());
@@ -1985,7 +1986,7 @@ impl Browser {
             match i {
                 personalize::THEME => (personalize::theme_choices(&prefs), prefs.toolbar_theme),
                 personalize::HOME_PAGE => (
-                    vec!["Cove Home".into(), "Custom URL…".into()],
+                    vec!["SilentFox Home".into(), "Custom URL…".into()],
                     usize::from(prefs.home_url.is_some()),
                 ),
                 _ => (personalize::choices(i), personalize::index(&prefs, i)),
@@ -2078,7 +2079,7 @@ impl Browser {
         };
         if index == self.active.get() {
             self.address.set_text("about:preferences");
-            self.window.set_text("Settings — Cove Native");
+            self.window.set_text("Settings — SilentFox");
             self.resize();
             return;
         }
@@ -2087,7 +2088,7 @@ impl Browser {
             let tab = &mut tabs[index];
             tab.button.set_text("Settings");
             tab.state.address = "about:preferences".into();
-            tab.state.title = "Settings — Cove Native".into();
+            tab.state.title = "Settings — SilentFox".into();
         }
         self.select_tab(index);
     }
@@ -2641,7 +2642,7 @@ impl Browser {
             button,
             close,
             state: TabState {
-                title: "Cove Native".into(),
+                title: "SilentFox".into(),
                 page: if screen == Screen::Web {
                     Page::loading()
                 } else {
@@ -2775,15 +2776,15 @@ impl Browser {
                 "Browser task manager".into(),
                 self.current_web().is_some(),
             ),
-            (23, "About Cove".into(), true),
+            (23, "About SilentFox".into(), true),
             (24, "Exit".into(), true),
         ]);
         let listing = self
             .current_web()
             .and_then(|w| Url::parse(&w.state().0).ok())
-            .filter(cove_native::catalog::is_listing);
+            .filter(silentfox::catalog::is_listing);
         if listing.is_some() {
-            items.push((6, "Add to Cove…".into(), ready));
+            items.push((6, "Add to SilentFox…".into(), ready));
         }
         if self.tabs.borrow().len() > 1 {
             items.push((26, "List all tabs…".into(), ready));
@@ -2814,7 +2815,7 @@ impl Browser {
             9 => self.library(false),
             10 => self.import_bookmarks(),
             23 => {
-                dialogs::info(&self.window, "About Cove",concat!("Cove Native ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
+                dialogs::info(&self.window, "About SilentFox",concat!("SilentFox ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
             }
             24 => unsafe {
                 PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_CLOSE, 0, 0);
@@ -2879,7 +2880,7 @@ impl Browser {
         let mut rows = self.packages.borrow().entries.clone();
         for e in &mut rows {
             if !e.status.starts_with("Inactive:") {
-                e.status = "Cove native reader".into()
+                e.status = "SilentFox reader".into()
             }
         }
         if let Ok(path) = std::env::current_exe() {
@@ -2932,7 +2933,7 @@ impl Browser {
             tab.manager = true;
             tab.button.set_text("Extensions");
             tab.state.address = "about:addons".into();
-            tab.state.title = "Extensions — Cove Native".into();
+            tab.state.title = "Extensions — SilentFox".into();
         }
         self.select_tab(index);
     }
@@ -3025,7 +3026,7 @@ impl Browser {
                 let n = self.notice.sender();
                 let addons = self.addons.borrow().clone();
                 std::thread::spawn(move || {
-                    let result = cove_native::catalog::listing_for_id(&id, &addons);
+                    let result = silentfox::catalog::listing_for_id(&id, &addons);
                     if tx.send(result).is_ok() {
                         n.notice()
                     }
@@ -3815,7 +3816,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.panel.installed => a.open_extensions(),
                 OnButtonClick if handle == a.panel.themes => a.open_theme_settings(),
                 OnButtonClick if handle == a.panel.browse => {
-                    a.open_catalog(cove_native::catalog::home())
+                    a.open_catalog(silentfox::catalog::home())
                 }
                 OnButtonClick if handle == a.panel.previous || handle == a.panel.next => {
                     a.panel.shift(handle == a.panel.next);
@@ -3993,7 +3994,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     }
     app.prime_runtime();
     if private_window() {
-        app.window.set_text("Private window — Cove Native");
+        app.window.set_text("Private window — SilentFox");
     }
     Ok(BrowserWindow {
         app,
@@ -4016,6 +4017,7 @@ unsafe fn paint_edit(dc: isize) -> isize {
     GetStockObject(DC_BRUSH)
 }
 fn run() -> Result<(), nwg::NwgError> {
+    profile_migration::run().map_err(|error| nwg::NwgError::control_create(error.to_string()))?;
     nwg::init()?;
     let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
@@ -4250,9 +4252,9 @@ fn run() -> Result<(), nwg::NwgError> {
     if !private_window() {
         drop(windows);
         if let Ok(exe) = std::env::current_exe() {
-            let profile = exe.with_file_name("cove-web-profile");
+            let profile = exe.with_file_name("silentfox-web-profile");
             if let Err(error) = cookies::clear_tracking(&profile) {
-                eprintln!("Could not clear Cove tracking cookies: {error}");
+                eprintln!("Could not clear SilentFox tracking cookies: {error}");
             }
         }
     }
@@ -4260,6 +4262,6 @@ fn run() -> Result<(), nwg::NwgError> {
 }
 fn main() {
     if let Err(error) = run() {
-        nwg::error_message("Cove Native", &error.to_string());
+        nwg::error_message("SilentFox", &error.to_string());
     }
 }

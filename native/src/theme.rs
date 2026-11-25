@@ -26,7 +26,7 @@ pub struct Palette {
     pub panel_ink: u32,
 }
 
-pub const COVE: Palette = Palette {
+pub const SILENTFOX: Palette = Palette {
     frame: 0,
     inactive: 0,
     toolbar: 0x00121110,
@@ -70,11 +70,11 @@ pub const LIGHT: Palette = Palette {
 };
 impl Default for Palette {
     fn default() -> Self {
-        COVE
+        SILENTFOX
     }
 }
 thread_local! {
-    static PALETTE: Cell<Palette> = const { Cell::new(COVE) };
+    static PALETTE: Cell<Palette> = const { Cell::new(SILENTFOX) };
     static ARTWORK: RefCell<Option<ThemeArtwork>> = const { RefCell::new(None) };
 }
 struct ThemeArtwork {
@@ -200,29 +200,29 @@ fn palette_from(theme: &Value) -> Option<Palette> {
     };
     let theme_frame = ["frame", "accentcolor"]
         .into_iter()
-        .find_map(|key| colors.get(key).and_then(|v| color(v, COVE.frame)));
-    let frame = theme_frame.unwrap_or(COVE.frame);
-    let toolbar = get("toolbar", theme_frame.unwrap_or(COVE.toolbar));
+        .find_map(|key| colors.get(key).and_then(|v| color(v, SILENTFOX.frame)));
+    let frame = theme_frame.unwrap_or(SILENTFOX.frame);
+    let toolbar = get("toolbar", theme_frame.unwrap_or(SILENTFOX.toolbar));
     let ink = get(
         "toolbar_text",
         get(
             "bookmark_text",
-            get("tab_background_text", get("textcolor", COVE.ink)),
+            get("tab_background_text", get("textcolor", SILENTFOX.ink)),
         ),
     );
     let field = colors
         .get("toolbar_field")
-        .and_then(|value| color(value, COVE.field))
+        .and_then(|value| color(value, SILENTFOX.field))
         .unwrap_or_else(|| {
             if theme_frame.is_some() || colors.contains_key("toolbar") {
                 mix(toolbar, ink, 12)
             } else {
-                COVE.field
+                SILENTFOX.field
             }
         });
     let tab_ink = get("tab_background_text", ink);
     let selected = get("tab_selected", toolbar);
-    let panel = get("ntp_background", COVE.panel);
+    let panel = get("ntp_background", SILENTFOX.panel);
     Some(Palette {
         frame,
         inactive: get("frame_inactive", frame),
@@ -235,7 +235,7 @@ fn palette_from(theme: &Value) -> Option<Palette> {
         selected_ink: get("tab_text", tab_ink),
         tab_ink,
         panel,
-        panel_ink: get("ntp_text", COVE.panel_ink),
+        panel_ink: get("ntp_text", SILENTFOX.panel_ink),
     })
 }
 pub fn import(path: &Path) -> Result<Imported, String> {
@@ -260,7 +260,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
 }
 
 fn theme_directory() -> std::io::Result<std::path::PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("cove-themes"))
+    Ok(std::env::current_exe()?.with_file_name("silentfox-themes"))
 }
 pub fn install(path: &Path) -> Result<Imported, String> {
     use sha2::{Digest, Sha256};
@@ -349,7 +349,7 @@ fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer>
 }
 
 pub const ARTWORK_TIMER: usize = 0xC072;
-const TOOLBAR_BOTTOM: windows_sys::core::PCWSTR = windows_sys::w!("CoveThemeToolbarBottom");
+const TOOLBAR_BOTTOM: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxThemeToolbarBottom");
 
 pub unsafe fn set_toolbar_edge(hwnd: isize, bottom: i32) {
     windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd, TOOLBAR_BOTTOM, bottom as isize);
@@ -551,14 +551,14 @@ fn firefox_theme_colors_use_the_native_palette_and_keep_default_fallbacks() {
     assert_eq!(imported.palette.frame, 0x563412);
     assert_eq!(imported.palette.inactive, imported.palette.frame);
     assert_eq!(imported.palette.toolbar, 0x102040);
-    assert_eq!(imported.palette.field, mix(COVE.field, 0x0000ff, 50));
+    assert_eq!(imported.palette.field, mix(SILENTFOX.field, 0x0000ff, 50));
     assert_eq!(imported.palette.ink, 0xffffff);
     assert_eq!(imported.palette.accent, 0x00ff00);
-    assert_eq!(imported.palette.panel, COVE.panel);
+    assert_eq!(imported.palette.panel, SILENTFOX.panel);
     let legacy =
         palette_from(&serde_json::json!({"colors": {"accentcolor":"#26527f","textcolor":"#fff"}}))
             .unwrap();
     assert_eq!(legacy.toolbar, legacy.frame);
-    assert_ne!(legacy.field, COVE.field);
+    assert_ne!(legacy.field, SILENTFOX.field);
     assert_eq!(legacy.ink, 0xffffff);
 }

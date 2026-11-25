@@ -179,7 +179,7 @@ impl Addons {
                 filters,
             )));
             self.hosts = std::sync::Arc::new(domains.into_iter().collect());
-            let mut message = "Imported EasyList, EasyPrivacy and the Peter Lowe host list into Cove’s native filter engine.".to_owned();
+            let mut message = "Imported EasyList, EasyPrivacy and the Peter Lowe host list into SilentFox’s native filter engine.".to_owned();
             if self.filter_pack.is_some() {
                 message.push_str(
                     " Privacy, Badware risks, Unbreak and Cookie Notices are also active.",
@@ -230,7 +230,7 @@ impl Addons {
                         &mut zip, e, &mut total,
                     )?));
             }
-            labels.push("Scoped content scripts and styles (Cove DOM subset).".into());
+            labels.push("Scoped content scripts and styles (SilentFox DOM subset).".into());
         }
         if let Some(perms) = obj.get("permissions") {
             if perms

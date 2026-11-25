@@ -205,7 +205,7 @@ fn offer(v: &Value) -> Result<Offer, String> {
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(
-            "This download exceeds Cove’s limits or lacks verified Mozilla package metadata."
+            "This download exceeds SilentFox’s limits or lacks verified Mozilla package metadata."
                 .into(),
         );
     }
@@ -431,7 +431,7 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
                     page.offer = Some(Arc::new(o));
                     row(
                         &mut page,
-                        "Open the Mozilla listing to review this add-on in Cove.",
+                        "Open the Mozilla listing to review this add-on in SilentFox.",
                         Style::Text,
                     );
                 }

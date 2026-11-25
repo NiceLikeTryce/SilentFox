@@ -81,7 +81,7 @@ pub fn entries() -> Vec<Entry> {
                         id: rec.guid,
                         name: rec.name,
                         version: rec.version,
-                        status: "Cove web tabs".into(),
+                        status: "SilentFox web tabs".into(),
                         enabled: rec.enabled,
                     });
                 }
@@ -252,7 +252,7 @@ pub fn install_lock(guid: &str) -> Result<File, String> {
         .open(dir.join("install.lock"))
         .map_err(|e| e.to_string())?;
     lock.try_lock()
-        .map_err(|_| "Another Cove extension installation is in progress.".to_owned())?;
+        .map_err(|_| "Another SilentFox extension installation is in progress.".to_owned())?;
     if entries().iter().any(|e| e.id == guid) {
         return Err("This extension is already installed.".into());
     }

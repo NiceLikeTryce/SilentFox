@@ -124,7 +124,7 @@ impl Surface {
             weather: chrome::button(parent, "Set weather location")?,
             native_page,
             background: Default::default(),
-            logo: Bitmap::cove_logo(),
+            logo: Bitmap::silentfox_logo(),
             brand_y: Cell::new(0),
             search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
@@ -472,7 +472,7 @@ impl Surface {
     }
 
     unsafe fn paint_brand(&self, dc: HDC, width: i32, y: i32, side: i32, gap: i32, font_size: i32) {
-        let text = chrome::wide("Cove Native");
+        let text = chrome::wide("SilentFox");
         let font = CreateFontW(
             -font_size,
             0,

@@ -573,7 +573,7 @@ impl Manager {
                 self.changed(|lib| lib.rename_folder(path, name));
             }
             [Row::Bookmark(old)] => {
-                let Ok(url) = cove_native::destination(self.fields[1].text().trim(), None) else {
+                let Ok(url) = silentfox::destination(self.fields[1].text().trim(), None) else {
                     self.error("Enter a valid HTTPS address.");
                     return;
                 };
@@ -752,13 +752,13 @@ impl Manager {
             3 => (
                 "Back Up Bookmarks",
                 "json",
-                "Cove bookmark backup (*.json)",
+                "SilentFox bookmark backup (*.json)",
                 nwg::FileDialogAction::Save,
             ),
             4 => (
                 "Restore Bookmark Backup",
                 "json",
-                "Cove bookmark backup (*.json)",
+                "SilentFox bookmark backup (*.json)",
                 nwg::FileDialogAction::Open,
             ),
             _ => return,

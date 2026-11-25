@@ -1,4 +1,4 @@
-use cove_native::{
+use silentfox::{
     catalog,
     document::{fetch, Style},
     extensions::Addons,

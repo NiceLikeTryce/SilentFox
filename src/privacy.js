@@ -1,4 +1,4 @@
-// Managed by Cove Browser in its dedicated Firefox profile.
+// Managed by SilentFox in its dedicated Firefox profile.
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("datareporting.healthreport.uploadEnabled", false);
 user_pref("datareporting.usage.uploadEnabled", false);

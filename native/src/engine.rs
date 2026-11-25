@@ -1,5 +1,5 @@
 use crate::home_page::Bitmap;
-use cove_native::extensions::Addons;
+use silentfox::extensions::Addons;
 use std::result::Result;
 use std::{
     cell::{Cell, RefCell},
@@ -320,7 +320,7 @@ pub fn prime_runtime(
     notice: native_windows_gui::NoticeSender,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("Cove WebView startup".into())
+        .name("SilentFox WebView startup".into())
         .spawn(move || {
             let status = prime_on_sta(&folder);
 
@@ -471,7 +471,7 @@ impl Tab {
             })),
             &mut token,
         )?;
-        // Keep Cove's native loading surface visible until this controller has a document.
+        // Keep SilentFox's native loading surface visible until this controller has a document.
         // Older runtimes and error pages can deliver NavigationCompleted without DOMContentLoaded.
         let first = Rc::new(std::cell::Cell::new(true));
         let present = {
@@ -576,8 +576,8 @@ impl Tab {
                         }
                         startup.borrow_mut().take();
                         if let Some(target) = https(&s).filter(|u| {
-                            cove_native::catalog::is_listing(u)
-                                && u.query() == Some("cove-action=install")
+                            silentfox::catalog::is_listing(u)
+                                && u.query() == Some("silentfox-action=install")
                         }) {
                             a.SetCancel(true)?;
                             let mut user = BOOL::default();
@@ -585,7 +585,7 @@ impl Tab {
                             if user.as_bool() {
                                 if let Some(mut current) =
                                     v.and_then(|v| https(&text(|p| v.Source(p)))).filter(|u| {
-                                        cove_native::catalog::is_listing(u)
+                                        silentfox::catalog::is_listing(u)
                                             && u.path() == target.path()
                                     })
                                 {
@@ -706,7 +706,7 @@ impl Tab {
                         let denied = env.CreateWebResourceResponse(
                             None,
                             403,
-                            windows::core::w!("Blocked by Cove"),
+                            windows::core::w!("Blocked by SilentFox"),
                             windows::core::w!("Content-Length: 0"),
                         )?;
                         a.SetResponse(&denied)?;
@@ -773,7 +773,7 @@ impl Tab {
     }
     pub fn listing_progress(&self, listing: &Url, busy: bool) {
         let detail = serde_json::json!({"path": listing.path(), "busy": busy});
-        let script = format!("if(location.origin==='https://addons.mozilla.org')window.dispatchEvent(new CustomEvent('cove-install-progress',{{detail:{detail}}}))");
+        let script = format!("if(location.origin==='https://addons.mozilla.org')window.dispatchEvent(new CustomEvent('silentfox-install-progress',{{detail:{detail}}}))");
         let _ = unsafe { self.core.ExecuteScript(&HSTRING::from(script), None) };
     }
     pub fn open_options(&self, page: &crate::webpackages::OptionsPage) -> Result<(), String> {
@@ -860,7 +860,7 @@ impl Tab {
                             .to_string_lossy()
                             .into_owned();
                         crate::webpackages::remember(&record)?;
-                        Ok(format!("{} installed in Cove web tabs.", record.name))
+                        Ok(format!("{} installed in SilentFox web tabs.", record.name))
                     })();
                     drop(lock);
                     events.post(Event::ExtensionResult(status));

@@ -39,7 +39,7 @@ pub fn parse(text: &str) -> Option<Url> {
     if url.scheme() != "https" {
         return None;
     }
-    cove_native::destination(text, None).ok()
+    silentfox::destination(text, None).ok()
 }
 
 fn position(app: &Browser, point: POINT) -> Option<Destination> {

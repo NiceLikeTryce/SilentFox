@@ -74,7 +74,7 @@ fn resolve(
     cancel: &AtomicBool,
 ) -> Result<Vec<Url>, String> {
     let mut child=Command::new(folder.join("yt-dlp.exe")).args(["--ignore-config","--no-plugin-dirs","--no-js-runtimes","--no-cache-dir","--no-playlist","--no-warnings","--socket-timeout","8","--retries","0","-f","bv[ext=mp4][vcodec^=avc1][height<=720][protocol=https]+ba[ext=m4a][protocol=https]/best[ext=mp4][protocol=https]","-g","--",url.as_str()])
-        .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"Install the pinned Cove media helpers to play video.")?;
+        .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"Install the pinned SilentFox media helpers to play video.")?;
     job.attach(&mut child)?;
     let mut pipe = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {

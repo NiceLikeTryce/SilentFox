@@ -261,7 +261,7 @@ impl Library {
 }
 
 pub fn library(folder: &Path) -> io::Result<Library> {
-    read_library(&folder.join("cove-bookmarks.json"))
+    read_library(&folder.join("silentfox-bookmarks.json"))
 }
 
 pub fn read_library(path: &Path) -> io::Result<Library> {
@@ -283,11 +283,11 @@ pub fn read_library(path: &Path) -> io::Result<Library> {
             }
         } else {
             let mut b = if let Some(s) = v.as_str() {
-                Bookmark::from_url(&cove_native::destination(s, None).map_err(io::Error::other)?)
+                Bookmark::from_url(&silentfox::destination(s, None).map_err(io::Error::other)?)
             } else {
                 serde_json::from_value(v)?
             };
-            b.url = cove_native::destination(&b.url, None)
+            b.url = silentfox::destination(&b.url, None)
                 .map_err(io::Error::other)?
                 .to_string();
             library.entries.push(b);
@@ -312,7 +312,7 @@ pub fn edit_library(
         .truncate(false)
         .read(true)
         .write(true)
-        .open(folder.join("cove-bookmarks.lock"))?;
+        .open(folder.join("silentfox-bookmarks.lock"))?;
     lock.lock()?;
     let mut values = library(folder)?;
     edit(&mut values)?;
@@ -320,9 +320,9 @@ pub fn edit_library(
     if bytes.len() > 16 << 20 {
         return Err(io::Error::other("Bookmark file exceeds 16 MiB."));
     }
-    let tmp = folder.join(format!("cove-bookmarks-{}.tmp", std::process::id()));
+    let tmp = folder.join(format!("silentfox-bookmarks-{}.tmp", std::process::id()));
     fs::write(&tmp, bytes)?;
-    fs::rename(tmp, folder.join("cove-bookmarks.json"))?;
+    fs::rename(tmp, folder.join("silentfox-bookmarks.json"))?;
     Ok(values)
 }
 
@@ -666,7 +666,7 @@ mod tests {
         assert!(moved
             .move_items(&[], std::slice::from_ref(&source), &source)
             .is_err());
-        assert!(read_library(&directory.path().join("cove-bookmarks.json"))
+        assert!(read_library(&directory.path().join("silentfox-bookmarks.json"))
             .unwrap()
             .folders
             .contains(&source));
@@ -682,12 +682,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(
-            root.join("cove-bookmarks.json"),
+            root.join("silentfox-bookmarks.json"),
             r#"["https://existing.example/"]"#,
         )
         .unwrap();
         let html = root.join("bookmarks.html");
-        fs::write(&html,r#"<DL><p><DT><H3>Projects</H3><DL><p><DT><A HREF="https://cove.example/">Cove &amp; tools</A></DL><p></DL>"#).unwrap();
+        fs::write(&html,r#"<DL><p><DT><H3>Projects</H3><DL><p><DT><A HREF="https://silentfox.example/">SilentFox &amp; tools</A></DL><p></DL>"#).unwrap();
         let (_, count) = import(root, &html).unwrap();
         assert_eq!(count, 1);
         assert_eq!(import(root, &html).unwrap().1, 0);
@@ -699,7 +699,7 @@ mod tests {
         let (all, added) = import(root, &db_path).unwrap();
         assert_eq!(added, 1);
         assert_eq!(all.len(), 3);
-        assert_eq!(all[1].title, "Cove & tools");
+        assert_eq!(all[1].title, "SilentFox & tools");
         assert_eq!(all[1].folders, ["Projects"]);
         assert_eq!(all[2].title, "From Firefox");
         assert_eq!(all[2].folders, ["Toolbar"]);

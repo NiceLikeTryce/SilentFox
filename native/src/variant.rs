@@ -1,6 +1,6 @@
-//! Choose a current, verified package for Cove's WebView2 profile before prompting.
+//! Choose a current, verified package for SilentFox's WebView2 profile before prompting.
 use crate::webpackages;
-use cove_native::{
+use silentfox::{
     catalog::{self, Offer},
     extensions::Addons,
 };
@@ -49,7 +49,7 @@ fn fetch(url: &str, limit: u64, addons: &Addons) -> Result<Vec<u8>, String> {
         }
         let mut resp = agent
             .get(url.as_str())
-            .header("User-Agent", "Cove-Native")
+            .header("User-Agent", "SilentFox")
             .call()
             .map_err(|e| e.to_string())?;
         if resp.status().is_redirection() {
@@ -152,7 +152,7 @@ fn published_zip(offer: &Offer, addons: &Addons) -> Result<Option<NamedTempFile>
     {
         return Ok(None);
     }
-    // This release's native artifact is independently pinned in Cove's original distribution.
+    // This release's native artifact is independently pinned in SilentFox's original distribution.
     if offer.guid == "uBlock0@raymondhill.net"
         && repo.eq_ignore_ascii_case("gorhill/uBlock")
         && offer.version == "1.77.0"
@@ -299,7 +299,7 @@ pub fn select(offer: &Offer, addons: &Addons, runtime: &str) -> Result<Selection
         return Err(match preferred {
             Err(e) => format!("Could not verify a compatible build of {}: {e}", offer.name),
             _ => format!(
-                "No verified build of {} is compatible with Cove Native.",
+                "No verified build of {} is compatible with SilentFox.",
                 offer.name
             ),
         });

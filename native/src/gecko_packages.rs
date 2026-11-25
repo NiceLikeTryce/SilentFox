@@ -1,4 +1,4 @@
-//! Schedule add-on operations for Cove's packaged Firefox using its distribution policy.
+//! Schedule add-on operations for SilentFox's packaged Firefox using its distribution policy.
 use crate::packages::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ struct Record {
     remove: bool,
 }
 fn directory(root: &Path) -> PathBuf {
-    root.join("profile").join("cove-addon-requests")
+    root.join("profile").join("silentfox-addon-requests")
 }
 fn digest(path: &Path) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
@@ -383,7 +383,7 @@ pub fn show_pending(root: &Path, rows: &mut Vec<Entry>) {
         });
         if let Some(row) = row {
             if removal {
-                row.status = "Cove Firefox Edition · Removal queued".into()
+                row.status = "SilentFox Firefox Edition · Removal queued".into()
             }
         } else if install && !removal {
             rows.push(Entry {
@@ -391,7 +391,7 @@ pub fn show_pending(root: &Path, rows: &mut Vec<Entry>) {
                 id: r.id,
                 name: r.name,
                 version: r.version,
-                status: "Cove Firefox Edition · Installation queued".into(),
+                status: "SilentFox Firefox Edition · Installation queued".into(),
                 enabled: false,
             })
         }
