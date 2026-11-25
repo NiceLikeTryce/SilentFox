@@ -661,6 +661,9 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
     rect.left = formatting.left;
     rect.right = formatting.right;
     let address_hint = length == 0 && style == EditStyle::Blended as usize;
+    if address_hint {
+        OffsetRect(&mut rect, 0, 1);
+    }
     let saved = SaveDC(dc);
     let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
     if font != 0 {
