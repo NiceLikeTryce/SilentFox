@@ -1203,14 +1203,7 @@ fn tab_color(palette: crate::theme::Palette, base: u32, selected: bool, hover: u
     }
 }
 
-pub unsafe fn draw_tab_preview(
-    dc: HDC,
-    rect: RECT,
-    close_left: i32,
-    title: &str,
-    selected: bool,
-    favicon: Option<&crate::home_page::Bitmap>,
-) {
+pub fn tab_preview_colors(selected: bool) -> (u32, u32, u32) {
     let palette = crate::theme::current();
     let color = tab_color(palette, palette.frame, selected, 100);
     let color = if selected {
@@ -1218,28 +1211,29 @@ pub unsafe fn draw_tab_preview(
     } else {
         color
     };
-    fill(dc, &rect, color);
-    let pill = tab_pill(rect);
     let edge = if selected {
         crate::theme::mix(palette.frame, palette.accent, 86)
     } else {
         crate::theme::mix(color, palette.tab_ink, 16)
     };
-    tab_outline(
-        dc,
-        (
-            pill.left as f32,
-            pill.top as f32,
-            (pill.right - pill.left) as f32,
-            (pill.bottom - pill.top) as f32,
-        ),
-        edge,
-    );
     let ink = if selected {
         palette.selected_ink
     } else {
         palette.tab_ink
     };
+    (color, edge, ink)
+}
+
+pub unsafe fn draw_tab_preview(
+    dc: HDC,
+    rect: RECT,
+    close_left: i32,
+    title: &str,
+    favicon: Option<&crate::home_page::Bitmap>,
+    color: u32,
+    ink: u32,
+) {
+    fill(dc, &rect, color);
     draw_tab_label(
         dc,
         RECT {
@@ -1435,6 +1429,110 @@ pub fn shortcut_menu_bounds(r: RECT) -> RECT {
     }
 }
 
+pub unsafe fn draw_shortcut_preview(
+    dc: HDC,
+    r: RECT,
+    name: &str,
+    icon: Option<&crate::home_page::Bitmap>,
+) {
+    draw_shortcut(dc, r, name, icon, true, true);
+}
+
+unsafe fn draw_shortcut(
+    dc: HDC,
+    r: RECT,
+    name: &str,
+    icon: Option<&crate::home_page::Bitmap>,
+    hover: bool,
+    floating: bool,
+) {
+    let saved = SaveDC(dc);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let card = shortcut_square(r, if hover { 88 } else { 76 });
+    rounded_fill(
+        dc,
+        (
+            card.left as f32,
+            card.top as f32,
+            (card.right - card.left) as f32,
+            (card.bottom - card.top) as f32,
+        ),
+        Some(shortcut_pixels(r, 30) as f32),
+        if hover { 0x002a2727 } else { 0x00232222 },
+        128,
+    );
+    let mut picture = shortcut_square(r, 48);
+    let tile_ink = 0x00f5f4f3;
+    let add = name == "Add shortcut";
+    let pictured = if add {
+        crate::icons::Icon::Plus.paint(dc, picture, tile_ink)
+    } else {
+        icon.is_some_and(|image| image.paint_icon(dc, picture))
+    };
+    let quality = if floating { 4 } else { 5 };
+    let font = |size, weight| {
+        CreateFontW(
+            size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            quality,
+            0,
+            wide("Segoe UI").as_ptr(),
+        )
+    };
+    let centered = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+    SetTextColor(dc, tile_ink);
+    if !pictured {
+        let glyph = font(-shortcut_pixels(r, 28), 600);
+        let previous = SelectObject(dc, glyph);
+        let text = name
+            .chars()
+            .next()
+            .unwrap_or('+')
+            .to_uppercase()
+            .to_string();
+        let text = if add { "+" } else { &text };
+        DrawTextW(dc, wide(text).as_ptr(), -1, &mut picture, centered);
+        SelectObject(dc, previous);
+        DeleteObject(glyph);
+    }
+    let label = font(-13, 400);
+    SelectObject(dc, label);
+    if hover && !add && !floating {
+        DrawTextW(
+            dc,
+            wide("⋯").as_ptr(),
+            -1,
+            &mut shortcut_menu_bounds(r),
+            centered,
+        );
+    }
+    let mut text = RECT {
+        left: r.left + shortcut_pixels(r, 2),
+        right: r.right - shortcut_pixels(r, 2),
+        top: r.top + shortcut_pixels(r, 93),
+        ..r
+    };
+    let mut shadow = text;
+    OffsetRect(&mut shadow, 1, 2);
+    let format = DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_WORDBREAK | DT_EDITCONTROL;
+    let name = wide(name);
+    SetTextColor(dc, 0x00070503);
+    DrawTextW(dc, name.as_ptr(), -1, &mut shadow, format);
+    SetTextColor(dc, crate::theme::current().panel_ink);
+    DrawTextW(dc, name.as_ptr(), -1, &mut text, format);
+    RestoreDC(dc, saved);
+    DeleteObject(label);
+}
+
 pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     if matches!(
         face,
@@ -1533,6 +1631,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.x < r.right
         && point.y >= r.top
         && point.y < r.bottom;
+    if let Face::Tile(name, icon) = face {
+        draw_shortcut(dc, r, name, icon, hover, false);
+        RestoreDC(dc, saved);
+        return;
+    }
     let hit_top = r.top;
     let r = if matches!(face, Face::Tab(..) | Face::CloseTab(..) | Face::NewTab) {
         tab_body(r)
@@ -1886,7 +1989,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let favicon = if let Face::Bookmark(_, Some(image)) = face {
         let side = (r.bottom - r.top) * 2 / 3;
         let top = (r.top + r.bottom - side) / 2;
-        image.paint(
+        image.paint_bookmark_icon(
             dc,
             RECT {
                 left: r.left + 7,
@@ -1894,7 +1997,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 right: r.left + 7 + side,
                 bottom: top + side,
             },
-            false,
         )
     } else {
         false
@@ -1958,79 +2060,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         }
     }
     let text = if drawn && !label { "" } else { text };
-    if let Face::Tile(name, icon) = face {
-        let card = shortcut_square(r, if hover { 88 } else { 76 });
-        rounded_fill(
-            dc,
-            (
-                card.left as f32,
-                card.top as f32,
-                (card.right - card.left) as f32,
-                (card.bottom - card.top) as f32,
-            ),
-            Some(shortcut_pixels(r, 30) as f32),
-            if hover { 0x002a2727 } else { 0x00232222 },
-            128,
-        );
-        let mut picture = shortcut_square(r, 48);
-        let glyph = CreateFontW(
-            -shortcut_pixels(r, 28),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let prev_font = SelectObject(dc, glyph);
-        let tile_ink = 0x00f5f4f3;
-        SetTextColor(dc, tile_ink);
-        let pictured = if name == "Add shortcut" {
-            Icon::Plus.paint(dc, picture, tile_ink)
-        } else {
-            icon.is_some_and(|image| image.paint_icon(dc, picture))
-        };
-        if !pictured {
-            DrawTextW(
-                dc,
-                wide(&if name == "Add shortcut" {
-                    "+".into()
-                } else {
-                    name.chars()
-                        .next()
-                        .unwrap_or('+')
-                        .to_uppercase()
-                        .to_string()
-                })
-                .as_ptr(),
-                -1,
-                &mut picture,
-                DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-            );
-        }
-        SelectObject(dc, prev_font);
-        DeleteObject(glyph);
-        if hover && name != "Add shortcut" {
-            let mut more = shortcut_menu_bounds(r);
-            DrawTextW(
-                dc,
-                wide("⋯").as_ptr(),
-                -1,
-                &mut more,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
-        }
-        content.left += shortcut_pixels(r, 2);
-        content.right -= shortcut_pixels(r, 2);
-        content.top = r.top + shortcut_pixels(r, 93);
-    }
     let left_aligned = label
         && !matches!(
             face,
@@ -2041,22 +2070,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         content.right -= 7;
     }
     let align = if left_aligned { DT_LEFT } else { DT_CENTER };
-    let format = align
-        | DT_NOPREFIX
-        | DT_END_ELLIPSIS
-        | if matches!(face, Face::Tile(..)) {
-            DT_WORDBREAK | DT_EDITCONTROL
-        } else {
-            DT_VCENTER | DT_SINGLELINE
-        };
+    let format = align | DT_NOPREFIX | DT_END_ELLIPSIS | DT_VCENTER | DT_SINGLELINE;
     let text = wide(text);
-    if matches!(face, Face::Tile(..)) {
-        let mut shadow = content;
-        OffsetRect(&mut shadow, 1, 2);
-        SetTextColor(dc, 0x00070503);
-        DrawTextW(dc, text.as_ptr(), -1, &mut shadow, format);
-        SetTextColor(dc, palette.panel_ink);
-    }
     DrawTextW(dc, text.as_ptr(), -1, &mut content, format);
     RestoreDC(dc, saved);
     DeleteObject(font);

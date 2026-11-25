@@ -131,17 +131,25 @@ impl Gesture {
                     )
                 };
                 let rect = drag.preview_bounds();
-                self.preview =
-                    Preview::rounded_tab(drag.button, rect.right, rect.bottom, drag.pill(), |dc| {
+                let (color, edge, ink) = chrome::tab_preview_colors(index == app.active.get());
+                self.preview = Preview::rounded_tab(
+                    drag.button,
+                    rect.right,
+                    rect.bottom,
+                    drag.pill(),
+                    edge,
+                    |dc| {
                         chrome::draw_tab_preview(
                             dc,
                             rect,
                             drag.close_offset(),
                             &label,
-                            index == app.active.get(),
                             favicon.as_deref(),
+                            color,
+                            ink,
                         );
-                    });
+                    },
+                );
             }
         }
         if msg.message == WM_MOUSEMOVE && outside {

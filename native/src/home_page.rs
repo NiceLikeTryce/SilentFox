@@ -93,6 +93,14 @@ impl Bitmap {
         self.paint(dc, slot, false)
     }
     pub unsafe fn paint(&self, dc: isize, rect: RECT, cover: bool) -> bool {
+        self.draw(dc, rect, cover, false)
+    }
+
+    pub unsafe fn paint_bookmark_icon(&self, dc: isize, rect: RECT) -> bool {
+        self.draw(dc, rect, false, true)
+    }
+
+    unsafe fn draw(&self, dc: isize, rect: RECT, cover: bool, sample_edges: bool) -> bool {
         let mut image = std::ptr::null_mut();
         if GdipCreateBitmapFromScan0(
             self.width,
@@ -123,14 +131,33 @@ impl Bitmap {
                 CombineModeIntersect,
             );
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            let painted = GdipDrawImageRectI(
-                graphics,
-                image,
-                rect.left + (width - w) / 2,
-                rect.top + (height - h) / 2,
-                w,
-                h,
-            ) == 0;
+            let x = rect.left + (width - w) / 2;
+            let y = rect.top + (height - h) / 2;
+            let mut attributes = std::ptr::null_mut();
+            let painted = if sample_edges && GdipCreateImageAttributes(&mut attributes) == 0 {
+                GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+                GdipSetImageAttributesWrapMode(attributes, WrapModeTileFlipXY, 0, 0);
+                let result = GdipDrawImageRectRectI(
+                    graphics,
+                    image,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    UnitPixel,
+                    attributes,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                GdipDisposeImageAttributes(attributes);
+                result == 0
+            } else {
+                GdipDrawImageRectI(graphics, image, x, y, w, h) == 0
+            };
             GdipDeleteGraphics(graphics);
             painted
         } else {

@@ -1,9 +1,10 @@
 use super::*;
+use crate::drag_preview::Preview;
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
-        InflateRect, MapWindowPoints, OffsetRect, PtInRect, RedrawWindow, UnionRect,
-        RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE,
+        CreateRectRgn, DeleteObject, InflateRect, MapWindowPoints, OffsetRect, PtInRect,
+        RedrawWindow, SetWindowRgn, UnionRect, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE,
     },
     UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState},
 };
@@ -25,6 +26,7 @@ struct Drag {
     from: usize,
     to: usize,
     moved: bool,
+    preview: Option<ShortcutPreview>,
 }
 
 struct Slide {
@@ -32,6 +34,81 @@ struct Slide {
     viewport: (i32, i32),
     started: Instant,
     targets: Vec<(Tile, POINT)>,
+    preview: Option<ShortcutPreview>,
+}
+
+struct ShortcutPreview {
+    image: Preview,
+    button: isize,
+    page: isize,
+    position: POINT,
+    restore_at: POINT,
+    parked: POINT,
+}
+
+impl ShortcutPreview {
+    unsafe fn new(
+        app: &Browser,
+        index: usize,
+        button: isize,
+        page: isize,
+        origin: RECT,
+    ) -> Option<Self> {
+        let tile = app.tiles().into_iter().nth(index)?;
+        let mut rect = zeroed();
+        if GetClientRect(button, &mut rect) == 0 {
+            return None;
+        }
+        let mut image = None;
+        app.home_data.with_icon(&tile.url, |icon| {
+            image = Preview::transparent(button, rect, |dc| {
+                chrome::draw_shortcut_preview(dc, rect, &tile.name, icon);
+            });
+        });
+        let image = image?;
+        let empty = CreateRectRgn(0, 0, 0, 0);
+        if empty == 0 || SetWindowRgn(button, empty, 1) == 0 {
+            DeleteObject(empty);
+            return None;
+        }
+        // Keep the captured button outside the grid so its native bounds
+        // cannot clip the adjacent shortcuts while the preview moves.
+        let parked = POINT {
+            x: -rect.right - 1,
+            y: -rect.bottom - 1,
+        };
+        let position = POINT {
+            x: origin.left,
+            y: origin.top,
+        };
+        move_control(button, parked);
+        Some(Self {
+            image,
+            button,
+            page,
+            position,
+            restore_at: position,
+            parked,
+        })
+    }
+
+    unsafe fn move_to(&mut self, mut position: POINT) {
+        self.position = position;
+        MapWindowPoints(self.page, 0, &mut position, 1);
+        self.image.move_to(position.x, position.y);
+    }
+}
+
+impl Drop for ShortcutPreview {
+    fn drop(&mut self) {
+        unsafe {
+            let rect = bounds_in(self.page, self.button);
+            if rect.left == self.parked.x && rect.top == self.parked.y {
+                move_control(self.button, self.restore_at);
+            }
+            SetWindowRgn(self.button, 0, 1);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,12 +126,13 @@ impl Gesture {
         if GetCapture() == button && visible && !resized {
             return;
         }
-        let drag = self.drag.take().unwrap();
+        let mut drag = self.drag.take().unwrap();
         if GetCapture() == button {
             SendMessageW(button, WM_CANCELMODE, 0, 0);
         }
         if drag.moved && visible && !resized {
-            self.slide_to(&drag, drag.from, true);
+            let source = drag.from;
+            self.slide_to(&mut drag, source, true);
         }
     }
 
@@ -67,10 +145,11 @@ impl Gesture {
         if let Some(drag) = &self.drag {
             let button = drag.tiles[drag.from].button;
             if msg.message == WM_KEYDOWN && msg.wParam == 0x1b {
-                let drag = self.drag.take().unwrap();
+                let mut drag = self.drag.take().unwrap();
                 SendMessageW(button, WM_CANCELMODE, 0, 0);
                 if drag.moved {
-                    self.slide_to(&drag, drag.from, true);
+                    let source = drag.from;
+                    self.slide_to(&mut drag, source, true);
                 }
                 return true;
             }
@@ -82,17 +161,25 @@ impl Gesture {
                 let moved = dx.abs() >= GetSystemMetrics(SM_CXDRAG).max(1)
                     || dy.abs() >= GetSystemMetrics(SM_CYDRAG).max(1);
                 if msg.message == WM_MOUSEMOVE {
+                    if moved && !drag.moved {
+                        drag.preview =
+                            ShortcutPreview::new(app, drag.from, button, drag.page, origin);
+                    }
                     drag.moved |= moved;
                     if drag.moved {
                         let position = POINT {
                             x: origin.left + dx,
                             y: origin.top + dy,
                         };
-                        place(drag.page, &[(button, position)], true);
+                        if let Some(preview) = &mut drag.preview {
+                            preview.move_to(position);
+                        } else {
+                            place(drag.page, &[(button, position)], true);
+                        }
                         if let Some(index) = drag.drop_index(msg.pt) {
                             if index != drag.to {
                                 drag.to = index;
-                                self.slide_to(&drag, index, false);
+                                self.slide_to(&mut drag, index, false);
                             }
                         }
                     }
@@ -108,7 +195,7 @@ impl Gesture {
                     {
                         target = drag.from;
                     }
-                    self.slide_to(&drag, target, true);
+                    self.slide_to(&mut drag, target, true);
                     return true;
                 }
                 return false;
@@ -171,6 +258,7 @@ impl Gesture {
                     from: index,
                     to: index,
                     moved: false,
+                    preview: None,
                 });
                 return false;
             }
@@ -209,10 +297,18 @@ impl Gesture {
         }
     }
 
-    unsafe fn slide_to(&mut self, drag: &Drag, to: usize, settle: bool) {
+    unsafe fn slide_to(&mut self, drag: &mut Drag, to: usize, settle: bool) {
         let mut order: Vec<_> = drag.tiles.iter().map(|tile| tile.button).collect();
         let dragged = order.remove(drag.from);
         order.insert(to, dragged);
+        let mut preview = if settle { drag.preview.take() } else { None };
+        if let Some(preview) = &mut preview {
+            let dest = drag.tiles[to].slot;
+            preview.restore_at = POINT {
+                x: dest.left,
+                y: dest.top,
+            };
+        }
         let targets = order
             .into_iter()
             .zip(&drag.tiles)
@@ -220,7 +316,11 @@ impl Gesture {
                 if !settle && button == dragged {
                     return None;
                 }
-                let from = bounds_in(drag.page, button);
+                let mut from = bounds_in(drag.page, button);
+                if let Some(preview) = preview.as_ref().filter(|preview| preview.button == button) {
+                    from.left = preview.position.x;
+                    from.top = preview.position.y;
+                }
                 let end = POINT {
                     x: target.slot.left,
                     y: target.slot.top,
@@ -234,17 +334,24 @@ impl Gesture {
             viewport: drag.viewport,
             started: Instant::now(),
             targets,
+            preview,
         });
         let animate = motion::enabled() && SetTimer(drag.page, TIMER, 15, None) != 0;
         self.tick(drag.page, !animate);
     }
 
     unsafe fn tick(&mut self, page: isize, finish: bool) {
-        let Some(slide) = self.slide.as_ref().filter(|slide| slide.page == page) else {
+        let Some(slide) = self.slide.as_mut().filter(|slide| slide.page == page) else {
             KillTimer(page, TIMER);
             return;
         };
-        if client_size(page) != slide.viewport || IsWindowVisible(page) == 0 {
+        if client_size(page) != slide.viewport
+            || IsWindowVisible(page) == 0
+            || slide
+                .preview
+                .as_ref()
+                .is_some_and(|preview| IsWindowVisible(preview.button) == 0)
+        {
             KillTimer(page, TIMER);
             self.slide = None;
             return;
@@ -252,7 +359,7 @@ impl Gesture {
         let t = slide.started.elapsed().as_secs_f32() / 0.18;
         let done = finish || t >= 1. || slide.targets.is_empty();
         let eased = if done { 1. } else { motion::ease(t) };
-        let positions: Vec<_> = slide
+        let mut positions: Vec<_> = slide
             .targets
             .iter()
             .filter(|(tile, _)| IsWindowVisible(tile.button) != 0)
@@ -268,6 +375,14 @@ impl Gesture {
                 )
             })
             .collect();
+        if let Some(preview) = &mut slide.preview {
+            if let Some(index) = positions
+                .iter()
+                .position(|(button, _)| *button == preview.button)
+            {
+                preview.move_to(positions.swap_remove(index).1);
+            }
+        }
         place(page, &positions, false);
         if done {
             KillTimer(page, TIMER);
@@ -292,6 +407,18 @@ unsafe fn bounds_in(page: isize, button: isize) -> RECT {
     GetWindowRect(button, &mut rect);
     MapWindowPoints(0, page, (&mut rect as *mut RECT).cast(), 2);
     rect
+}
+
+unsafe fn move_control(button: isize, point: POINT) {
+    SetWindowPos(
+        button,
+        0,
+        point.x,
+        point.y,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW,
+    );
 }
 
 unsafe fn client_size(page: isize) -> (i32, i32) {
