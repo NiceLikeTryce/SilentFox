@@ -2,11 +2,30 @@ use serde::{Deserialize, Serialize};
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
 
+fn was_maximized(placement: WINDOWPLACEMENT) -> bool {
+    placement.showCmd == SW_SHOWMAXIMIZED as u32
+        || (placement.showCmd == SW_SHOWMINIMIZED as u32
+            && placement.flags & WPF_RESTORETOMAXIMIZED != 0)
+}
+
+pub unsafe fn restore_placement(hwnd: isize, mut placement: WINDOWPLACEMENT) -> bool {
+    let maximized = was_maximized(placement);
+    placement.showCmd = SW_SHOWNORMAL as u32;
+    placement.flags &= !WPF_RESTORETOMAXIMIZED;
+    if SetWindowPlacement(hwnd, &placement) == 0 {
+        return false;
+    }
+    // The windowed rectangle selects the monitor before maximize calculates its work area.
+    if maximized {
+        ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     bounds: [i32; 4],
     maximized: bool,
-    pub fullscreen: bool,
 }
 
 impl WindowState {
@@ -26,10 +45,7 @@ impl WindowState {
         } = placement.rcNormalPosition;
         Some(Self {
             bounds: [left, top, right, bottom],
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32
-                || (placement.showCmd == SW_SHOWMINIMIZED as u32
-                    && placement.flags & WPF_RESTORETOMAXIMIZED != 0),
-            fullscreen: before_fullscreen.is_some(),
+            maximized: was_maximized(placement),
         })
     }
 
@@ -45,21 +61,18 @@ impl WindowState {
             if GetWindowPlacement(hwnd, &mut placement) == 0 {
                 return false;
             }
-            placement.showCmd = SW_SHOWNORMAL as u32;
+            placement.showCmd = if self.maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            } as u32;
             placement.rcNormalPosition = RECT {
                 left,
                 top,
                 right,
                 bottom,
             };
-            if SetWindowPlacement(hwnd, &placement) == 0 {
-                return false;
-            }
-            // Cove computes the maximized frame from the window's current monitor.
-            if self.maximized {
-                ShowWindow(hwnd, SW_MAXIMIZE);
-            }
+            restore_placement(hwnd, placement)
         }
-        true
     }
 }

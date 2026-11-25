@@ -29,7 +29,6 @@ pub enum Event {
     Changed(u64),
     Favicon(u64),
     DocumentReady(u64),
-    Fullscreen(u64, bool),
     Popup(
         u64,
         ICoreWebView2NewWindowRequestedEventArgs,
@@ -557,18 +556,6 @@ impl Tab {
             })),
             &mut token,
         )?;
-        let signal = events.clone();
-        core.add_ContainsFullScreenElementChanged(
-            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |v, _| {
-                if let Some(v) = v {
-                    let mut full = BOOL::default();
-                    v.ContainsFullScreenElement(&mut full)?;
-                    signal.borrow().post(Event::Fullscreen(id, full.as_bool()));
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
         let filters = addons.clone();
         let native_filtering = !self.full_ubo;
         let dashboard = self.dashboard();
@@ -664,6 +651,17 @@ impl Tab {
                                     || shift && matches!(key, 0x42 | 0x4f)))
                     {
                         a.SetHandled(true)?;
+                        if key == 0x7a {
+                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                            a.PhysicalKeyStatus(&mut status)?;
+                            if ctrl
+                                || shift
+                                || status.IsMenuKeyDown.as_bool()
+                                || status.WasKeyDown.as_bool()
+                            {
+                                return Ok(());
+                            }
+                        }
                         events.borrow().post(Event::Key(id, key, shift));
                     }
                 }

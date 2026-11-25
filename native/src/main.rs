@@ -742,8 +742,8 @@ impl Browser {
         unsafe {
             let h = self.window.handle.hwnd().unwrap() as isize;
             if let Some((style, placement)) = self.fullscreen.take() {
-                SetWindowLongW(h, GWL_STYLE, style);
-                SetWindowPlacement(h, &placement);
+                // Setting WS_MAXIMIZE directly leaves Windows with the old fullscreen bounds.
+                SetWindowLongW(h, GWL_STYLE, style & !((WS_MAXIMIZE | WS_MINIMIZE) as i32));
                 SetWindowPos(
                     h,
                     0,
@@ -753,6 +753,7 @@ impl Browser {
                     0,
                     SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
                 );
+                window_state::restore_placement(h, placement);
             } else {
                 let mut info: MONITORINFO = zeroed();
                 info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -1024,7 +1025,6 @@ impl Browser {
             | Event::Listing(i, _)
             | Event::Changed(i)
             | Event::Favicon(i)
-            | Event::Fullscreen(i, _)
             | Event::Popup(i, ..)
             | Event::Key(i, _, _) => *i,
         };
@@ -1109,11 +1109,6 @@ impl Browser {
                     self.open_web_tab(Destination::Popup(PopupTarget(args, deferral)), false);
                 } else {
                     let _ = unsafe { deferral.Complete() };
-                }
-            }
-            Event::Fullscreen(_, full) if active => {
-                if full != self.fullscreen.get().is_some() {
-                    self.toggle_fullscreen()
                 }
             }
             Event::Key(_, key, shift) if active => match key {
@@ -3982,11 +3977,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     if source.is_none() {
         let state = app.prefs.borrow().window_state;
         let hwnd = app.window.handle.hwnd().unwrap() as isize;
-        if let Some(state) = state.filter(|state| state.show(hwnd)) {
-            if state.fullscreen {
-                app.toggle_fullscreen();
-            }
-        } else {
+        if !state.is_some_and(|state| state.show(hwnd)) {
             app.window.set_visible(true);
         }
         app.address.set_focus();
@@ -4177,9 +4168,18 @@ fn run() -> Result<(), nwg::NwgError> {
                         }
                     }
                 }
-                if (key == 0x7a || (key == 0x1b && app.fullscreen.get().is_some()))
-                    && (msg.lParam & (1 << 30)) == 0
-                {
+                if key == 0x7a {
+                    if msg.message == WM_KEYDOWN
+                        && (msg.lParam & (1 << 30)) == 0
+                        && GetKeyState(VK_CONTROL as i32) >= 0
+                        && GetKeyState(0x10) >= 0
+                        && GetKeyState(VK_MENU as i32) >= 0
+                    {
+                        app.toggle_fullscreen();
+                    }
+                    continue;
+                }
+                if key == 0x1b && app.fullscreen.get().is_some() && (msg.lParam & (1 << 30)) == 0 {
                     app.toggle_fullscreen();
                     continue;
                 }
