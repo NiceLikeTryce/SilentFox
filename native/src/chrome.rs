@@ -840,6 +840,45 @@ unsafe extern "system" fn flat_edit(
 const TAB_TOP_PADDING: u32 = 6;
 pub const TAB_CONTROL_HEIGHT: u32 = 36 + TAB_TOP_PADDING;
 
+fn tab_top_padding(height: i32) -> i32 {
+    (height * TAB_TOP_PADDING as i32 + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
+}
+
+pub fn tab_pill(r: RECT) -> RECT {
+    RECT {
+        left: r.left + 1,
+        top: r.top + tab_top_padding(r.bottom - r.top) + 2,
+        right: r.right - 1,
+        bottom: r.bottom - 2,
+    }
+}
+
+pub unsafe fn clip_to_tab_pill(hwnd: HWND, pill: RECT) {
+    let mut window: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut window) == 0 {
+        return;
+    }
+    let diameter = (pill.bottom - pill.top).min(pill.right - pill.left);
+    // Include the antialiased outline in the rounded window region.
+    let shape = CreateRoundRectRgn(
+        pill.left,
+        pill.top,
+        pill.right + 1,
+        pill.bottom + 1,
+        diameter,
+        diameter,
+    );
+    let part = CreateRectRgn(0, 0, window.right - window.left, window.bottom - window.top);
+    if shape != 0 && part != 0 && CombineRgn(shape, shape, part, RGN_AND) > NULLREGION as i32 {
+        if SetWindowRgn(hwnd, shape, 0) != 0 {
+            DeleteObject(part);
+            return;
+        }
+    }
+    DeleteObject(shape);
+    DeleteObject(part);
+}
+
 pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
@@ -1307,10 +1346,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         ((r.bottom - r.top) * pixels + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
     };
     let r = if matches!(face, Face::Tab(..) | Face::CloseTab(..) | Face::NewTab) {
-        let padding = ((r.bottom - r.top) * TAB_TOP_PADDING as i32 + TAB_CONTROL_HEIGHT as i32 / 2)
-            / TAB_CONTROL_HEIGHT as i32;
         RECT {
-            top: r.top + padding,
+            top: r.top + tab_top_padding(r.bottom - r.top),
             ..r
         }
     } else {
@@ -1468,18 +1505,21 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             );
         }
     } else if let Some(tab) = tab {
-        let width = tab.right - tab.left;
-        let height = tab.bottom - tab.top - 4;
         if tab_hover {
             SetPropW(item.hwndItem, TAB_HIGHLIGHTED, 1);
         } else {
             RemovePropW(item.hwndItem, TAB_HIGHLIGHTED);
         }
         if selected || hover_fade != 0 {
+            let pill = tab_pill(RECT {
+                top: hit_top,
+                ..tab
+            });
+            let height = pill.bottom - pill.top;
             let bounds = (
-                (tab.left + 1) as f32,
-                (tab.top + 2) as f32,
-                (width - 2) as f32,
+                pill.left as f32,
+                pill.top as f32,
+                (pill.right - pill.left) as f32,
                 height as f32,
             );
             let ink = palette.tab_ink;

@@ -3,8 +3,9 @@ use crate::drag_preview::Preview;
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
-        GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, RedrawWindow, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
+        GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, OffsetRect, RedrawWindow, RestoreDC,
+        SaveDC, SetViewportOrgEx, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN,
+        RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
     },
     UI::Input::KeyboardAndMouse::GetCapture,
 };
@@ -17,6 +18,21 @@ struct Drag {
     grip: POINT,
     bounds: RECT,
     close_bounds: RECT,
+}
+
+impl Drag {
+    fn pill(self) -> RECT {
+        chrome::tab_pill(RECT {
+            left: 0,
+            top: 0,
+            right: self.close_bounds.right - self.bounds.left,
+            bottom: self.bounds.bottom - self.bounds.top,
+        })
+    }
+
+    fn close_offset(self) -> i32 {
+        self.close_bounds.left - self.bounds.left
+    }
 }
 
 #[derive(Default)]
@@ -102,13 +118,20 @@ impl Gesture {
             if self.preview.is_none() {
                 self.preview = Preview::new(
                     drag.button,
-                    drag.bounds.right - drag.bounds.left,
+                    drag.close_bounds.right - drag.bounds.left,
                     drag.bounds.bottom - drag.bounds.top,
                     220,
                     |dc| {
                         SendMessageW(drag.button, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                        let saved = SaveDC(dc);
+                        SetViewportOrgEx(dc, drag.close_offset(), 0, ptr::null_mut());
+                        SendMessageW(drag.close, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                        RestoreDC(dc, saved);
                     },
                 );
+                if let Some(preview) = &self.preview {
+                    preview.clip_tab(drag.pill());
+                }
             }
             if let Some(preview) = &self.preview {
                 preview.move_to(p.x - drag.grip.x, p.y - drag.grip.y);
@@ -125,6 +148,10 @@ impl Gesture {
                 app.tab_motion
                     .borrow_mut()
                     .grab(drag.button, drag.close, index);
+                let mut pill = drag.pill();
+                chrome::clip_to_tab_pill(drag.button, pill);
+                OffsetRect(&mut pill, -drag.close_offset(), 0);
+                chrome::clip_to_tab_pill(drag.close, pill);
             }
             Self::follow(app, root, drag, p);
             return true;
@@ -155,7 +182,7 @@ impl Gesture {
         };
         MapWindowPoints(0, root, &mut anchor, 1);
         let width = drag.close_bounds.right - drag.bounds.left;
-        let offset = drag.close_bounds.left - drag.bounds.left;
+        let offset = drag.close_offset();
         let changed = app
             .tab_motion
             .borrow_mut()

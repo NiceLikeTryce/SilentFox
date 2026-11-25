@@ -78,6 +78,10 @@ impl Preview {
             SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
+
+    pub(super) unsafe fn clip_tab(&self, pill: RECT) {
+        crate::chrome::clip_to_tab_pill(self.hwnd, pill);
+    }
     pub(super) unsafe fn follow(&self, mouse: POINT) {
         let mut x = mouse.x + 13;
         let mut y = mouse.y + 17;

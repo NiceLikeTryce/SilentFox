@@ -104,7 +104,8 @@ pub struct TabStrip {
     retired: Vec<Retiring>,
     transition: Option<Transition>,
     dragged: Option<(isize, isize, usize)>,
-    settle_drag: bool,
+    settling_drag: Option<(isize, isize)>,
+    restart_transition: bool,
 }
 
 impl TabStrip {
@@ -113,6 +114,7 @@ impl TabStrip {
     }
 
     pub fn grab(&mut self, tab: isize, close: isize, index: usize) {
+        self.clear_drag_clip();
         self.dragged = Some((tab, close, index));
     }
 
@@ -131,7 +133,19 @@ impl TabStrip {
     }
 
     pub fn release(&mut self) {
-        self.settle_drag = self.dragged.take().is_some();
+        if let Some((tab, close, _)) = self.dragged.take() {
+            self.settling_drag = Some((tab, close));
+            self.restart_transition = true;
+        }
+    }
+
+    fn clear_drag_clip(&mut self) {
+        if let Some((tab, close)) = self.settling_drag.take() {
+            unsafe {
+                SetWindowRgn(tab, 0, 0);
+                SetWindowRgn(close, 0, 0);
+            }
+        }
     }
 
     pub fn retire(
@@ -173,7 +187,7 @@ impl TabStrip {
     }
 
     pub unsafe fn layout(&mut self, root: isize, width: i32, height: i32, slots: Vec<Slot>) {
-        if !std::mem::take(&mut self.settle_drag)
+        if !std::mem::take(&mut self.restart_transition)
             && self.width == width
             && self.height == height
             && self.targets == slots
@@ -256,6 +270,7 @@ impl TabStrip {
         KillTimer(root, TAB_TIMER);
         self.transition = None;
         self.retired.clear();
+        self.clear_drag_clip();
         self.arrange(root, &self.targets);
     }
 
