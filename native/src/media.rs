@@ -122,6 +122,9 @@ pub fn play(
     addons: &Addons,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if crate::proxy::enabled() {
+        return Err("Open this video in a regular tab while the browser proxy is on.".into());
+    }
     let url = watch_url(url).ok_or("Unsupported video address.")?;
     if addons.blocked(&url) {
         return Err("Video site blocked by your rules.".into());

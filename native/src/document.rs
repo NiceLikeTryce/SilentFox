@@ -1,7 +1,6 @@
 use crate::{destination, extensions::Addons};
 use ego_tree::iter::Edge;
 use scraper::{Html, Node, Selector};
-use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Default, PartialEq)]
@@ -346,13 +345,7 @@ pub fn fetch_with_assets(
     addons: &Addons,
     load_assets: bool,
 ) -> Result<(Url, Page), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::proxy::https_client(12, false);
     for _ in 0..6 {
         if addons.blocked(&url) {
             return Err("A Firefox extension blocked this destination.".into());

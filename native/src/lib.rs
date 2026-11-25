@@ -7,6 +7,7 @@ pub mod extensions;
 pub mod media;
 mod page_policy;
 mod pictures;
+pub mod proxy;
 mod scripting;
 pub mod sites;
 pub mod styling;

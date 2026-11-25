@@ -1,9 +1,9 @@
-use silentfox::extensions::Addons;
 use image::{ImageFormat, ImageReader, RgbaImage};
 use native_windows_gui as nwg;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use silentfox::extensions::Addons;
 use std::result::Result::Ok;
 use std::{
     cell::{Cell, RefCell},
@@ -521,7 +521,7 @@ fn upgrade_icon(
 
 fn favicon(
     agent: &ureq::Agent,
-    public: &ureq::Agent,
+    public: Option<&ureq::Agent>,
     page: &Url,
     addons: &Addons,
 ) -> Option<Bitmap> {
@@ -544,7 +544,7 @@ fn favicon(
 
     let requests = IconRequests {
         same_origin: agent,
-        public: Some(public),
+        public,
         site: &site,
         addons,
     };
@@ -585,27 +585,27 @@ fn favicon(
     })
 }
 
-fn public_icon_client() -> ureq::Agent {
+fn public_icon_client() -> Option<ureq::Agent> {
+    // This resolver checks the destination's socket address on a direct connection.
+    // A proxied request can't make that check, so keep these fetches same-origin.
+    if silentfox::proxy::enabled() {
+        return None;
+    }
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(3)))
         .build();
-    ureq::Agent::with_parts(
+    Some(ureq::Agent::with_parts(
         config,
         ureq::unversioned::transport::DefaultConnector::default(),
         PublicIconResolver,
-    )
+    ))
 }
 
 fn client(seconds: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(seconds)))
-        .build()
-        .into()
+    silentfox::proxy::https_client(seconds, true)
 }
 fn json(mut url: Url, query: &[(&str, &str)]) -> Result<Value, String> {
     url.query_pairs_mut().extend_pairs(query.iter().copied());
@@ -797,7 +797,7 @@ impl PageData {
             let agent = client(2);
             let public = public_icon_client();
             for page in urls {
-                let icon = favicon(&agent, &public, &page, &addons);
+                let icon = favicon(&agent, public.as_ref(), &page, &addons);
                 if tx.send(Event::Icon(page, icon)).is_err() {
                     return;
                 }

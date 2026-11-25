@@ -307,6 +307,9 @@ fn environment_options() -> ICoreWebView2EnvironmentOptions {
     unsafe {
         options.set_is_custom_crash_reporting_enabled(true);
         options.set_are_browser_extensions_enabled(true);
+        if let Some(arguments) = silentfox::proxy::webview_arguments() {
+            options.set_additional_browser_arguments(arguments);
+        }
     }
     options.into()
 }
@@ -760,6 +763,11 @@ impl Tab {
 
     pub fn favicon(&self) -> Option<Rc<Bitmap>> {
         self.favicon.borrow().clone()
+    }
+
+    pub fn browser_process(&self) -> Option<u32> {
+        let mut pid = 0;
+        (unsafe { self.core.BrowserProcessId(&mut pid) }.is_ok() && pid != 0).then_some(pid)
     }
 
     pub fn move_to_window(&self, parent: isize, events: &Events) -> Result<(), String> {

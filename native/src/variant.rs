@@ -1,16 +1,15 @@
 //! Choose a current, verified package for SilentFox's WebView2 profile before prompting.
 use crate::webpackages;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use silentfox::{
     catalog::{self, Offer},
     extensions::Addons,
 };
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
-    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 use url::Url;
@@ -22,12 +21,7 @@ pub struct Selection {
 }
 const MAX_ZIP: u64 = 32 << 20;
 fn fetch(url: &str, limit: u64, addons: &Addons) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent = silentfox::proxy::https_client(15, true);
     let mut url = Url::parse(url).map_err(|e| e.to_string())?;
     for _ in 0..4 {
         if url.scheme() != "https"

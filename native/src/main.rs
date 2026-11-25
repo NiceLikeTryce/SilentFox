@@ -7,6 +7,7 @@ mod dialogs;
 mod drag_preview;
 mod personalize;
 mod profile_migration;
+mod proxy_switch;
 mod shortcut_drag;
 mod surface;
 mod tab_drag;
@@ -150,6 +151,8 @@ struct Browser {
     quit: nwg::Button,
     home: nwg::Button,
     star: nwg::Button,
+    proxy_button: nwg::Button,
+    proxy_restart: RefCell<Option<silentfox::proxy::Config>>,
     extensions: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     bookmark_folders: RefCell<Vec<(String, nwg::Button)>>,
@@ -246,6 +249,12 @@ impl Browser {
         let quit = button("Close window")?;
         let home = button("Home")?;
         let star = button("Toggle bookmark")?;
+        let proxy_button = button(if silentfox::proxy::enabled() {
+            "Proxy on"
+        } else {
+            "Proxy"
+        })?;
+        proxy_button.set_enabled(!private_window());
         let extensions = button("Manage extensions")?;
         let first = Tab {
             pending: None,
@@ -329,6 +338,8 @@ impl Browser {
             quit,
             home,
             star,
+            proxy_button,
+            proxy_restart: Default::default(),
             extensions,
             bookmarks: Default::default(),
             bookmark_folders: Default::default(),
@@ -531,7 +542,7 @@ impl Browser {
         } else {
             left + 77 + gutter / 2
         };
-        let width = w.saturating_sub((address_x + gutter) as u32 + 140).max(12);
+        let width = w.saturating_sub((address_x + gutter) as u32 + 207).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
             .set_size(width, chrome::EDIT_VIEWPORT_HEIGHT);
@@ -543,6 +554,9 @@ impl Browser {
         self.star.set_position(address_x + width as i32 + 37, 50);
         self.star.set_size(24, 24);
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
+        self.proxy_button
+            .set_position(w as i32 - 143, toolbar_top + 3);
+        self.proxy_button.set_size(61, 28);
         self.extensions.set_position(w as i32 - 77, toolbar_top);
         self.extensions.set_size(36, 36);
         self.menu.set_position(w as i32 - 41, toolbar_top);
@@ -2759,6 +2773,21 @@ impl Browser {
             (16, "Full screen    F11".into(), true),
             (0, String::new(), false),
             (17, "Settings".into(), ready),
+            (
+                28,
+                if silentfox::proxy::enabled() {
+                    "Proxy on · Turn off"
+                } else {
+                    "Proxy off · Turn on"
+                }
+                .into(),
+                ready && !private_window(),
+            ),
+            (
+                29,
+                "Configure browser proxy…".into(),
+                ready && !private_window() && !silentfox::proxy::enabled(),
+            ),
             (3, "Manage extensions".into(), ready),
             (4, "Open address in lightweight reader".into(), ready),
         ];
@@ -2831,6 +2860,8 @@ impl Browser {
             }
             16 => self.toggle_fullscreen(),
             17 => self.open_settings(),
+            28 => self.proxy_action(false),
+            29 => self.proxy_action(true),
             3 => self.open_extensions(),
             6 => {
                 if let Some(url) = listing {
@@ -3075,6 +3106,17 @@ impl Browser {
             self.redraw();
         } else {
             self.resize();
+        }
+    }
+
+    fn proxy_action(&self, configure: bool) {
+        let result = if configure {
+            proxy_switch::configure(self)
+        } else {
+            proxy_switch::request(self)
+        };
+        if let Err(error) = result {
+            dialogs::info(&self.window, "Browser proxy", &error.to_string());
         }
     }
 }
@@ -3482,6 +3524,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         let add_label = a.panel.add.text();
                         for (b, face) in [
+                            (
+                                &a.proxy_button,
+                                chrome::Face::CenteredAction(if silentfox::proxy::enabled() {
+                                    "Proxy on"
+                                } else {
+                                    "Proxy"
+                                }),
+                            ),
                             (&a.panel.add, chrome::Face::Action(&add_label)),
                             (&a.panel.submit, chrome::Face::CenteredAction("Search")),
                             (
@@ -3808,6 +3858,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.menu => a.open_menu(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
+                OnButtonClick if handle == a.proxy_button => a.proxy_action(false),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
                 OnButtonClick if handle == a.panel.add => {
                     let offer = a.view.borrow().page.offer.clone();
@@ -4020,17 +4071,26 @@ unsafe fn paint_edit(dc: isize) -> isize {
 }
 fn run() -> Result<(), nwg::NwgError> {
     profile_migration::run().map_err(|error| nwg::NwgError::control_create(error.to_string()))?;
+    let session = proxy_switch::startup()
+        .map_err(|error| nwg::NwgError::control_create(error.to_string()))?;
     nwg::init()?;
     let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
     nwg::Font::set_global_family("Segoe UI")?;
     let first = create_window(None)?;
-    if let Some(arg) = std::env::args().skip(1).find(|s| s != "--private-window") {
-        let app = &first.app;
+    let mut windows = vec![first];
+    if let Some(session) = session {
+        for (index, saved) in session.windows.into_iter().enumerate() {
+            if index != 0 {
+                windows.push(create_window(Some(&windows[0].app))?);
+            }
+            saved.restore(&windows[index].app);
+        }
+    } else if let Some(arg) = std::env::args().skip(1).find(|s| s != "--private-window") {
+        let app = &windows[0].app;
         app.address.set_text(&arg);
         app.enter(false);
     }
-    let mut windows = vec![first];
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetKeyState, VK_CONTROL, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT,
@@ -4042,6 +4102,23 @@ fn run() -> Result<(), nwg::NwgError> {
         let mut msg: MSG = zeroed();
         loop {
             windows.retain(|window| !window.app.closing.get());
+            if let Some((app, config)) = windows.iter().find_map(|window| {
+                window
+                    .app
+                    .proxy_restart
+                    .take()
+                    .map(|config| (&window.app, config))
+            }) {
+                match proxy_switch::restart(config, &windows) {
+                    Ok(()) => {
+                        for window in &windows {
+                            window.app.stop_video();
+                        }
+                        break;
+                    }
+                    Err(error) => dialogs::info(&app.window, "Browser proxy", &error.to_string()),
+                }
+            }
             drag.finish_deferred(&mut windows);
             if windows.is_empty() || GetMessageW(&mut msg, 0, 0, 0) <= 0 {
                 break;

@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{io::Write, sync::Arc, time::Duration};
+use std::{io::Write, sync::Arc};
 use tempfile::NamedTempFile;
 use url::Url;
 
@@ -153,12 +153,7 @@ pub fn listing_for_id(id: &str, addons: &Addons) -> Result<Url, String> {
         .pop_if_empty()
         .push(id)
         .push("");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::proxy::https_client(12, true);
     let v = json(&agent, api, addons)?;
     if v["guid"] != id {
         return Err("No matching Firefox Add-ons listing was found.".into());
@@ -244,12 +239,7 @@ pub fn download(o: &Offer, addons: &Addons) -> Result<NamedTempFile, String> {
     if !trusted(&o.file) || addons.blocked(&o.file) {
         return Err("Package download blocked.".into());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::proxy::https_client(30, true);
     let mut response = agent
         .get(o.file.as_str())
         .call()
@@ -295,12 +285,7 @@ fn query(
     json(agent, api, addons)
 }
 pub fn find_offers(term: &str, addons: &Addons) -> Result<Vec<Offer>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(25)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::proxy::https_client(25, true);
     let v = query(&agent, addons, term, 1, 25, false)?;
     Ok(v["results"]
         .as_array()

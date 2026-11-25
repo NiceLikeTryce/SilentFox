@@ -23,6 +23,8 @@
 /*-media/
 /*-new-tab-images/
 /silentfox-migration.lock
+/silentfox-proxy.json
+/silentfox-proxy-reopen-*.json
 /profile/
 /runtime/
 /session.lock

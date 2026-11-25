@@ -78,10 +78,13 @@ fn migrate(folder: &Path) -> io::Result<()> {
 }
 
 fn legacy_running(folder: &Path) -> bool {
+    is_running(&folder.join("Cove Native.exe"), 0)
+}
+
+pub(super) fn is_running(expected: &Path, ignore_pid: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::CloseHandle, System::Threading::*, UI::WindowsAndMessaging::*,
     };
-    let expected = folder.join("Cove Native.exe");
     let class = windows_sys::w!("NativeWindowsGuiWindow");
     let mut window = 0;
     unsafe {
@@ -92,6 +95,9 @@ fn legacy_running(folder: &Path) -> bool {
             }
             let mut pid = 0;
             GetWindowThreadProcessId(window, &mut pid);
+            if pid == ignore_pid {
+                continue;
+            }
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle == 0 {
                 continue;
