@@ -92,13 +92,21 @@ fn window(
     title: &str,
     size: (i32, i32),
 ) -> Result<nwg::Window, nwg::NwgError> {
+    popup_window(owner, title, size, nwg::WindowFlags::WINDOW)
+}
+fn popup_window(
+    owner: &nwg::Window,
+    title: &str,
+    size: (i32, i32),
+    flags: nwg::WindowFlags,
+) -> Result<nwg::Window, nwg::NwgError> {
     let mut w = nwg::Window::default();
     nwg::Window::builder()
         .parent(Some(owner))
         .title(title)
         .size(size)
         .center(true)
-        .flags(nwg::WindowFlags::WINDOW)
+        .flags(flags)
         .build(&mut w)?;
     Ok(w)
 }
@@ -494,50 +502,90 @@ fn prompt_text_height(
     }
 }
 pub fn info(owner: &nwg::Window, title: &str, text: &str) {
-    if message(owner, title, text, false).is_err() {
+    if message(owner, title, text, MessageKind::Info).is_err() {
         nwg::modal_info_message(owner, title, text);
     }
 }
 pub fn confirm(owner: &nwg::Window, title: &str, text: &str) -> bool {
-    message(owner, title, text, true).unwrap_or(false)
+    message(owner, title, text, MessageKind::Confirm).unwrap_or(false)
 }
+pub fn confirm_http(owner: &nwg::Window, address: &url::Url) -> bool {
+    message(
+        owner,
+        "Unencrypted HTTP page",
+        &format!(
+            "Are you sure you want to proceed?\r\n{address}\r\nThis connection is not encrypted."
+        ),
+        MessageKind::Http,
+    )
+    .unwrap_or(false)
+}
+
+enum MessageKind {
+    Info,
+    Confirm,
+    Http,
+}
+
 fn message(
     owner: &nwg::Window,
     title: &str,
     text: &str,
-    confirm: bool,
+    kind: MessageKind,
 ) -> Result<bool, nwg::NwgError> {
-    let w = window(owner, title, (495, 160))?;
+    let compact = matches!(kind, MessageKind::Http);
+    let confirm = !matches!(kind, MessageKind::Info);
+    let (width, text_left, text_width, text_top, reserved, button_gap) = if compact {
+        (360, 16, 328, 14, 63, 7)
+    } else {
+        (495, 16, 447, 14, 118, 14)
+    };
+    let w = popup_window(
+        owner,
+        title,
+        (width, 160),
+        if compact {
+            nwg::WindowFlags::POPUP
+        } else {
+            nwg::WindowFlags::WINDOW
+        },
+    )?;
     let mut body = nwg::TextBox::default();
+    let mut flags =
+        nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::AUTOVSCROLL | nwg::TextBoxFlags::TAB_STOP;
+    if compact {
+        // NWG's multiline textbox uses a Win32 EDIT control but omits ES_CENTER.
+        flags = unsafe { nwg::TextBoxFlags::from_bits_unchecked(flags.bits() | ES_CENTER as u32) };
+    }
     nwg::TextBox::builder()
         .parent(&w)
-        .position((16, 14))
-        .size((447, 42))
+        .position((text_left, text_top))
+        .size((text_width, 42))
         .readonly(true)
-        .flags(
-            nwg::TextBoxFlags::VISIBLE
-                | nwg::TextBoxFlags::AUTOVSCROLL
-                | nwg::TextBoxFlags::TAB_STOP,
-        )
+        .flags(flags)
         .text(text)
         .build(&mut body)?;
     style_rich_text(&body);
-    let body_height = prompt_text_height(owner, &body, 447, 118);
-    body.set_size(447, body_height as u32);
+    let body_height = prompt_text_height(owner, &body, text_width, reserved);
+    body.set_size(text_width as u32, body_height as u32);
     size_prompt(
         owner.handle.hwnd().unwrap() as isize,
         &w,
-        495,
-        (body_height + 118) as u32,
+        width as u32,
+        (body_height + reserved) as u32,
     );
-    let yes = button(
-        &w,
-        if confirm { "Yes" } else { "OK" },
-        371,
-        body_height + 28,
-    )?;
+    if compact {
+        round_window(&w);
+    }
+    let (yes_x, no_x) = if compact {
+        (width / 2 + 5, width / 2 - 97)
+    } else {
+        (371, 268)
+    };
+    let buttons_y = text_top + body_height + button_gap;
+    let yes = button(&w, if confirm { "Yes" } else { "OK" }, yes_x, buttons_y)?;
     let no = if confirm {
-        Some(button(&w, "No", 268, body_height + 28)?)
+        Some(button(&w, "No", no_x, buttons_y)?)
     } else {
         None
     };
@@ -695,6 +743,25 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
         );
         PostMessageW(dialog, WM_CLOSE, 0, 0);
     }
+    unsafe extern "system" fn inspect_http(_: isize, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let dialog = GetActiveWindow();
+        let mut body = GetWindow(dialog, GW_CHILD);
+        while body != 0 && GetPropW(body, PROMPT_TEXT) == 0 {
+            body = GetWindow(body, GW_HWNDNEXT);
+        }
+        let mut bounds: RECT = std::mem::zeroed();
+        GetWindowRect(dialog, &mut bounds);
+        let scale = nwg::scale_factor();
+        PROBE.set(
+            body != 0
+                && GetWindowLongW(body, GWL_STYLE) & ES_CENTER as i32 != 0
+                && GetWindowLongW(dialog, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME) as i32 == 0
+                && (bounds.right - bounds.left) as f64 <= 362. * scale as f64
+                && (bounds.bottom - bounds.top) as f64 <= 145. * scale as f64,
+        );
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+    }
     nwg::init().unwrap();
     nwg::Font::set_global_family("Segoe UI").unwrap();
     let mut owner = nwg::Window::default();
@@ -715,6 +782,12 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
     assert!(PROBE.replace(false));
     assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
     assert!(!install(&owner, "Preview extension", "Local test", &permissions).unwrap());
+    assert!(PROBE.replace(false));
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_http)) }, 0);
+    assert!(!confirm_http(
+        &owner,
+        &url::Url::parse("http://localhost/").unwrap()
+    ));
     assert!(PROBE.get());
 }
 pub(super) fn round_window(window: &nwg::Window) {

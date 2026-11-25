@@ -116,10 +116,10 @@ impl Surface {
             max_offset: Cell::new(0),
             tiles: RefCell::new(
                 (0..24)
-                    .map(|_| chrome::button(parent, "Shortcut"))
+                    .map(|_| chrome::shortcut_button(parent, "Shortcut"))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
-            add: chrome::button(parent, "Add shortcut")?,
+            add: chrome::shortcut_button(parent, "Add shortcut")?,
             customize: chrome::button(parent, "Customize")?,
             weather: chrome::button(parent, "Set weather location")?,
             native_page,

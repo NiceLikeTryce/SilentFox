@@ -64,6 +64,16 @@ pub fn button(
 pub fn hidden_button(window: &nwg::Window, name: &str) -> Result<nwg::Button, nwg::NwgError> {
     build_button(window.handle, name, nwg::ButtonFlags::TAB_STOP)
 }
+pub fn shortcut_button(
+    parent: impl Into<nwg::ControlHandle>,
+    name: &str,
+) -> Result<nwg::Button, nwg::NwgError> {
+    let button = button(parent, name)?;
+    unsafe {
+        SetPropW(button.handle.hwnd().unwrap() as isize, SHORTCUT_CURSOR, 1);
+    }
+    Result::Ok(button)
+}
 fn build_button(
     parent: nwg::ControlHandle,
     name: &str,
@@ -83,6 +93,7 @@ fn build_button(
     Result::Ok(b)
 }
 const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxHoverPeer");
+const SHORTCUT_CURSOR: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxShortcutCursor");
 const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabHighlighted");
 const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabCloseHover");
 const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxDraggedTab");
@@ -208,6 +219,10 @@ unsafe extern "system" fn hover_button(
         );
     }
     match message {
+        WM_SETCURSOR if l as u16 as u32 == HTCLIENT && GetPropW(hwnd, SHORTCUT_CURSOR) != 0 => {
+            SetCursor(LoadCursorW(0, IDC_HAND));
+            return 1;
+        }
         WM_MOUSEMOVE if tracking == 0 => {
             let mut event = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
@@ -264,6 +279,7 @@ unsafe extern "system" fn hover_button(
             });
             RemovePropW(hwnd, TAB_HIGHLIGHTED);
             RemovePropW(hwnd, CLOSE_HOVER_STATE);
+            RemovePropW(hwnd, SHORTCUT_CURSOR);
             let peer = RemovePropW(hwnd, HOVER_PEER);
             if peer != 0 {
                 RemovePropW(peer, HOVER_PEER);

@@ -1197,11 +1197,7 @@ impl Browser {
         let allowed = if self.http_prompt_open.replace(true) {
             false
         } else {
-            let allowed = dialogs::confirm(
-                &self.window,
-                "Unencrypted HTTP page",
-                &format!("Are you sure you want to proceed?\r\n\r\n{}\r\n\r\nThis connection is not encrypted.", address),
-            );
+            let allowed = dialogs::confirm_http(&self.window, &address);
             self.http_prompt_open.set(false);
             allowed
         };
