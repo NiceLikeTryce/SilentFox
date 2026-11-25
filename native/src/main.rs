@@ -3849,7 +3849,17 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.surface.import => a.import_bookmarks(),
                 OnButtonClick if handle == a.surface.add => a.edit_shortcut(None),
                 OnButtonClick if handle == a.surface.customize => a.customize_home(),
-                OnButtonClick if handle == a.surface.weather => a.open_weather(),
+                OnButtonClick if handle == a.surface.weather => {
+                    a.open_weather();
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+                    unsafe {
+                        let weather = a.surface.weather.handle.hwnd().unwrap() as isize;
+                        if GetFocus() == weather {
+                            SetFocus(a.surface.native_page.handle.hwnd().unwrap() as isize);
+                        }
+                        InvalidateRect(weather, ptr::null(), 0);
+                    }
+                }
                 OnButtonClick => {
                     let close = a
                         .tabs

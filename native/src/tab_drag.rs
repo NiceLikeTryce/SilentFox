@@ -3,9 +3,8 @@ use crate::drag_preview::Preview;
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
-        GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, OffsetRect, RedrawWindow, RestoreDC,
-        SaveDC, SetViewportOrgEx, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN,
-        RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
+        GetMonitorInfoW, MapWindowPoints, MonitorFromPoint, OffsetRect, RedrawWindow, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
     },
     UI::Input::KeyboardAndMouse::GetCapture,
 };
@@ -22,12 +21,16 @@ struct Drag {
 
 impl Drag {
     fn pill(self) -> RECT {
-        chrome::tab_pill(RECT {
+        chrome::tab_pill(self.preview_bounds())
+    }
+
+    fn preview_bounds(self) -> RECT {
+        RECT {
             left: 0,
             top: 0,
             right: self.close_bounds.right - self.bounds.left,
             bottom: self.bounds.bottom - self.bounds.top,
-        })
+        }
     }
 
     fn close_offset(self) -> i32 {
@@ -114,21 +117,30 @@ impl Gesture {
             && p.y >= drag.bounds.top - dy
             && p.y < drag.bounds.bottom + dy)
             && moved;
+        if msg.message == WM_MOUSEMOVE && moved {
+            chrome::set_tab_drag(root, drag.button, drag.bounds.bottom - drag.bounds.top);
+        }
         if msg.message == WM_MOUSEMOVE && outside {
             if self.preview.is_none() {
-                self.preview = Preview::new(
-                    drag.button,
-                    drag.close_bounds.right - drag.bounds.left,
-                    drag.bounds.bottom - drag.bounds.top,
-                    220,
-                    |dc| {
-                        SendMessageW(drag.button, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
-                        let saved = SaveDC(dc);
-                        SetViewportOrgEx(dc, drag.close_offset(), 0, ptr::null_mut());
-                        SendMessageW(drag.close, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
-                        RestoreDC(dc, saved);
-                    },
-                );
+                let (label, favicon) = {
+                    let tabs = app.tabs.borrow();
+                    let tab = &tabs[index];
+                    (
+                        tab.button.text(),
+                        tab.web.as_ref().and_then(|web| web.favicon()),
+                    )
+                };
+                let rect = drag.preview_bounds();
+                self.preview = Preview::new(drag.button, rect.right, rect.bottom, 255, |dc| {
+                    chrome::draw_tab_preview(
+                        dc,
+                        rect,
+                        drag.close_offset(),
+                        &label,
+                        index == app.active.get(),
+                        favicon.as_deref(),
+                    );
+                });
                 if let Some(preview) = &self.preview {
                     preview.clip_tab(drag.pill());
                 }
@@ -161,8 +173,8 @@ impl Gesture {
             if reordering {
                 Self::follow(app, root, drag, p);
                 SendMessageW(drag.button, WM_CANCELMODE, 0, 0);
-                Self::finish_reorder(app, drag, true);
             }
+            Self::finish_reorder(app, drag, reordering);
             return reordering;
         }
         SendMessageW(drag.button, WM_CANCELMODE, 0, 0);
@@ -229,6 +241,13 @@ impl Gesture {
     }
 
     fn finish_reorder(app: &Browser, drag: Drag, dropped: bool) {
+        unsafe {
+            chrome::set_tab_drag(
+                app.window.handle.hwnd().unwrap() as isize,
+                0,
+                drag.bounds.bottom - drag.bounds.top,
+            );
+        }
         let Some((button, to)) = app.tab_motion.borrow().drag_order() else {
             return;
         };

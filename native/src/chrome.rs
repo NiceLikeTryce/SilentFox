@@ -85,6 +85,7 @@ fn build_button(
 const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("CoveHoverPeer");
 const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabHighlighted");
 const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("CoveTabCloseHover");
+const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("CoveDraggedTab");
 const HOVER_TIMER: usize = 0xC077;
 struct HoverFade {
     start: Instant,
@@ -100,10 +101,16 @@ impl HoverFade {
 thread_local! {
     static HOVER_FADES: RefCell<HashMap<HWND, HoverFade>> = RefCell::new(HashMap::new());
 }
-unsafe fn hover_strength(hwnd: HWND, hovering: bool) -> u32 {
+unsafe fn hover_strength(hwnd: HWND, hovering: bool, animate: bool) -> u32 {
     let target = if hovering { 100 } else { 0 };
     HOVER_FADES.with(|states| {
         let mut states = states.borrow_mut();
+        if !animate {
+            if states.remove(&hwnd).is_some() {
+                KillTimer(hwnd, HOVER_TIMER);
+            }
+            return target;
+        }
         if let Some(fade) = states.get(&hwnd).filter(|fade| fade.target == target) {
             return fade.value();
         }
@@ -123,6 +130,25 @@ unsafe fn hover_strength(hwnd: HWND, hovering: bool) -> u32 {
         );
         from
     })
+}
+pub unsafe fn set_tab_drag(root: HWND, tab: HWND, height: i32) {
+    if GetPropW(root, DRAGGED_TAB) == tab {
+        return;
+    }
+    if tab == 0 {
+        RemovePropW(root, DRAGGED_TAB);
+    } else {
+        SetPropW(root, DRAGGED_TAB, tab);
+    }
+    let mut strip: RECT = zeroed();
+    GetClientRect(root, &mut strip);
+    strip.bottom = height;
+    RedrawWindow(
+        root,
+        &strip,
+        0,
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+    );
 }
 pub fn pair_hover(tab: &nwg::Button, close: &nwg::Button) {
     clip_tab_siblings(tab);
@@ -844,6 +870,11 @@ fn tab_top_padding(height: i32) -> i32 {
     (height * TAB_TOP_PADDING as i32 + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
 }
 
+fn tab_body(mut rect: RECT) -> RECT {
+    rect.top += tab_top_padding(rect.bottom - rect.top);
+    rect
+}
+
 pub fn tab_pill(r: RECT) -> RECT {
     RECT {
         left: r.left + 1,
@@ -859,14 +890,15 @@ pub unsafe fn clip_to_tab_pill(hwnd: HWND, pill: RECT) {
         return;
     }
     let diameter = (pill.bottom - pill.top).min(pill.right - pill.left);
-    // Include the antialiased outline in the rounded window region.
+    // Give the antialiased curve room outside GDI's integer-rounded mask.
+    let margin = 3;
     let shape = CreateRoundRectRgn(
-        pill.left,
-        pill.top,
-        pill.right + 1,
-        pill.bottom + 1,
-        diameter,
-        diameter,
+        pill.left - margin,
+        pill.top - margin,
+        pill.right + margin + 1,
+        pill.bottom + margin + 1,
+        diameter + 2 * margin,
+        diameter + 2 * margin,
     );
     let part = CreateRectRgn(0, 0, window.right - window.left, window.bottom - window.top);
     if shape != 0 && part != 0 && CombineRgn(shape, shape, part, RGN_AND) > NULLREGION as i32 {
@@ -1128,6 +1160,140 @@ unsafe fn tab_outline(dc: HDC, (x, y, width, height): (f32, f32, f32, f32), colo
     GdipDeleteGraphics(graphics);
 }
 
+unsafe fn paint_tab_pill(
+    dc: HDC,
+    rect: RECT,
+    base: u32,
+    selected: bool,
+    hover: u32,
+    artwork: bool,
+) {
+    let palette = crate::theme::current();
+    let pill = tab_pill(rect);
+    let height = (pill.bottom - pill.top) as f32;
+    let bounds = (
+        pill.left as f32,
+        pill.top as f32,
+        (pill.right - pill.left) as f32,
+        height,
+    );
+    let ink = palette.tab_ink;
+    let light_ink =
+        (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
+    let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
+    let surface = if selected {
+        crate::theme::mix(palette.selected, neutral, 12 * hover / 100)
+    } else {
+        crate::theme::mix(base, neutral, 22)
+    };
+    let alpha = if selected {
+        128
+    } else if artwork {
+        204 * hover / 100
+    } else {
+        255 * hover / 100
+    };
+    rounded_fill(dc, bounds, Some(height), surface, alpha as u8);
+    if selected {
+        tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
+    }
+}
+
+pub unsafe fn draw_tab_preview(
+    dc: HDC,
+    rect: RECT,
+    close_left: i32,
+    title: &str,
+    selected: bool,
+    favicon: Option<&crate::home_page::Bitmap>,
+) {
+    let palette = crate::theme::current();
+    fill(dc, &rect, palette.frame);
+    paint_tab_pill(dc, rect, palette.frame, selected, 100, false);
+    let ink = if selected {
+        palette.selected_ink
+    } else {
+        palette.tab_ink
+    };
+    draw_tab_label(
+        dc,
+        RECT {
+            right: close_left,
+            ..rect
+        },
+        title,
+        favicon,
+        ink,
+    );
+    let mut close = tab_body(RECT {
+        left: close_left,
+        ..rect
+    });
+    OffsetRect(&mut close, -2, 0);
+    crate::icons::Icon::Close.paint(dc, close, ink);
+}
+
+unsafe fn draw_tab_label(
+    dc: HDC,
+    rect: RECT,
+    text: &str,
+    favicon: Option<&crate::home_page::Bitmap>,
+    ink: u32,
+) {
+    let pixels = |n| {
+        ((rect.bottom - rect.top) * n + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
+    };
+    let mut text_bounds = tab_body(rect);
+    let left = rect.left + pixels(8);
+    let size = pixels(16).min((rect.right - left).max(0));
+    let top = (text_bounds.top + text_bounds.bottom - size) / 2;
+    let slot = RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    };
+    if size > 0 && !favicon.is_some_and(|icon| icon.paint_icon(dc, slot)) {
+        crate::icons::Icon::Globe.paint(dc, slot, ink);
+    }
+    text_bounds.left = slot.right + pixels(5);
+    text_bounds.right -= pixels(1);
+    let font = chrome_font(-pixels(12).max(1));
+    let saved = SaveDC(dc);
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, ink);
+    let title = tab_title(dc, text, text_bounds.right - text_bounds.left);
+    DrawTextW(
+        dc,
+        title.as_ptr(),
+        -1,
+        &mut text_bounds,
+        DT_LEFT | DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
+    );
+    RestoreDC(dc, saved);
+    DeleteObject(font);
+}
+
+unsafe fn chrome_font(height: i32) -> HFONT {
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    )
+}
+
 unsafe fn tab_title(dc: HDC, title: &str, width: i32) -> Vec<u16> {
     if width <= 0 {
         return vec![0];
@@ -1278,6 +1444,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Tab(..) | Face::NewTab | Face::CloseTab(..) | Face::Caption(..)
     );
     let closing = matches!(face, Face::CloseTab(..));
+    let home = matches!(face, Face::Glyph("⌂"));
+    let bookmark = matches!(face, Face::FieldGlyph("★" | "☆"));
     let extensions = matches!(face, Face::Glyph("⊞"));
     let base = if matches!(face, Face::More) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
@@ -1341,15 +1509,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         && point.y >= r.top
         && point.y < r.bottom;
     let hit_top = r.top;
-    let is_tab = matches!(face, Face::Tab(..));
-    let tab_pixels = |pixels: i32| {
-        ((r.bottom - r.top) * pixels + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
-    };
     let r = if matches!(face, Face::Tab(..) | Face::CloseTab(..) | Face::NewTab) {
-        RECT {
-            top: r.top + tab_top_padding(r.bottom - r.top),
-            ..r
-        }
+        tab_body(r)
     } else {
         r
     };
@@ -1366,15 +1527,29 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         }
         _ => None,
     };
-    let tab_hover = tab.is_some_and(|tab| {
-        PtInRect(
-            &RECT {
-                top: hit_top,
-                ..tab
-            },
-            point,
-        ) != 0
-    });
+    let drag = if tab.is_some() {
+        GetPropW(GetAncestor(item.hwndItem, GA_ROOT), DRAGGED_TAB)
+    } else {
+        0
+    };
+    let hover = hover && drag == 0;
+    let tab_hover = if drag != 0 {
+        match face {
+            Face::Tab(..) => item.hwndItem == drag,
+            Face::CloseTab(_, tab) => tab == drag,
+            _ => false,
+        }
+    } else {
+        tab.is_some_and(|tab| {
+            PtInRect(
+                &RECT {
+                    top: hit_top,
+                    ..tab
+                },
+                point,
+            ) != 0
+        })
+    };
     let hover_fade = hover_strength(
         item.hwndItem,
         if tab.is_some() {
@@ -1382,6 +1557,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         } else {
             hover
         },
+        drag == 0,
     );
     if matches!(face, Face::More) {
         let x = (r.left + r.right) / 2 - 1;
@@ -1511,42 +1687,52 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             RemovePropW(item.hwndItem, TAB_HIGHLIGHTED);
         }
         if selected || hover_fade != 0 {
-            let pill = tab_pill(RECT {
-                top: hit_top,
-                ..tab
-            });
-            let height = pill.bottom - pill.top;
-            let bounds = (
-                pill.left as f32,
-                pill.top as f32,
-                (pill.right - pill.left) as f32,
-                height as f32,
+            paint_tab_pill(
+                dc,
+                RECT {
+                    top: hit_top,
+                    ..tab
+                },
+                base,
+                selected,
+                hover_fade,
+                artwork,
             );
-            let ink = palette.tab_ink;
-            let light_ink =
-                (ink & 255) * 54 + ((ink >> 8) & 255) * 183 + ((ink >> 16) & 255) * 19 >= 128 * 256;
-            let neutral = if light_ink { 0x00e0e1e4 } else { 0x00232220 };
-            let surface = if selected {
-                crate::theme::mix(palette.selected, neutral, 12 * hover_fade / 100)
+        }
+    } else if home || bookmark {
+        if interacted {
+            let side = ((r.right - r.left).min(r.bottom - r.top) - 2).max(0) as f32;
+            let (color, alpha) = if bookmark {
+                let ink = if base == palette.field {
+                    palette.field_ink
+                } else {
+                    0x00ffffff
+                };
+                let strength = if pressed {
+                    62
+                } else if focused {
+                    46
+                } else {
+                    46 * hover_fade / 100
+                };
+                (ink, strength as u8)
+            } else if artwork {
+                (palette.ink, 30)
             } else {
-                crate::theme::mix(base, neutral, 22)
+                (shade, 255)
             };
             rounded_fill(
                 dc,
-                bounds,
-                Some(height as f32),
-                surface,
-                if selected {
-                    128
-                } else if artwork {
-                    (204 * hover_fade / 100) as u8
-                } else {
-                    (255 * hover_fade / 100) as u8
-                },
+                (
+                    ((r.left + r.right) as f32 - side) / 2.,
+                    ((r.top + r.bottom) as f32 - side) / 2.,
+                    side,
+                    side,
+                ),
+                Some(side * 6. / 7.),
+                color,
+                alpha,
             );
-            if selected {
-                tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
-            }
         }
     } else if extensions {
         if interacted {
@@ -1591,36 +1777,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             }
         }
     }
-    let font = CreateFontW(
-        if is_tab {
-            -tab_pixels(12).max(1)
-        } else if matches!(face, Face::AddonCategory(..)) {
-            -16
-        } else if matches!(face, Face::Category(..)) {
-            -15
-        } else if matches!(face, Face::CenteredAction(_)) {
-            -14
-        } else if label {
-            -13
-        } else {
-            -19
-        },
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
-    SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
     let ink = if selected && strip && !artwork {
         palette.selected_ink
     } else if strip {
@@ -1644,6 +1800,22 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         ink
     };
+    if let Face::Tab(title, _, _, favicon) = face {
+        draw_tab_label(dc, item.rcItem, title, favicon, ink);
+        RestoreDC(dc, saved);
+        DeleteObject(brush);
+        DeleteObject(outline);
+        return;
+    }
+    let font = chrome_font(match face {
+        Face::AddonCategory(..) => -16,
+        Face::Category(..) => -15,
+        Face::CenteredAction(_) => -14,
+        _ if label => -13,
+        _ => -19,
+    });
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
     let mut glyph_bounds = r;
     if extensions {
         // Keep the glyph aligned with the menu in the taller click target.
@@ -1653,7 +1825,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         OffsetRect(&mut glyph_bounds, -2, 0);
         SetPropW(item.hwndItem, CLOSE_HOVER_STATE, if hover { 2 } else { 1 });
     }
-    if closing && (hover || item.itemState & ODS_SELECTED != 0) {
+    if closing && drag == 0 && (hover || item.itemState & ODS_SELECTED != 0) {
         let side = (r.right - r.left - 7).clamp(12, 22) as f32;
         let x = ((glyph_bounds.left + glyph_bounds.right) as f32 - side) / 2.;
         let y = ((glyph_bounds.top + glyph_bounds.bottom) as f32 - side) / 2.;
@@ -1670,22 +1842,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     SetTextColor(dc, ink);
     let mut content = glyph_bounds;
     use crate::icons::Icon;
-    if let Face::Tab(_, _, _, favicon) = face {
-        let size = tab_pixels(16).min((r.right - r.left - tab_pixels(6)).max(0));
-        let left = r.left + tab_pixels(6);
-        let top = (r.top + r.bottom - size) / 2;
-        let slot = RECT {
-            left,
-            top,
-            right: left + size,
-            bottom: top + size,
-        };
-        if size > 0 && !favicon.is_some_and(|icon| icon.paint_icon(dc, slot)) {
-            Icon::Globe.paint(dc, slot, ink);
-        }
-        content.left = slot.right + tab_pixels(5);
-        content.right -= tab_pixels(1);
-    }
     let icon = match face {
         Face::Glyph("←") => Some(Icon::Back),
         Face::Glyph("→") => Some(Icon::Forward),
@@ -1855,24 +2011,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             face,
             Face::Tile(..) | Face::CenteredAction(_) | Face::Weather(_)
         );
-    if left_aligned && !is_tab {
+    if left_aligned {
         content.left += if drawn { 29 } else { 11 };
         content.right -= 7;
     }
     let align = if left_aligned { DT_LEFT } else { DT_CENTER };
     let format = align
         | DT_NOPREFIX
-        | if is_tab { 0 } else { DT_END_ELLIPSIS }
+        | DT_END_ELLIPSIS
         | if matches!(face, Face::Tile(..)) {
             DT_WORDBREAK | DT_EDITCONTROL
         } else {
             DT_VCENTER | DT_SINGLELINE
         };
-    let text = if is_tab {
-        tab_title(dc, text, content.right - content.left)
-    } else {
-        wide(text)
-    };
+    let text = wide(text);
     if matches!(face, Face::Tile(..)) {
         let mut shadow = content;
         OffsetRect(&mut shadow, 1, 2);
