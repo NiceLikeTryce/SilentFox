@@ -229,6 +229,12 @@ impl Surface {
             if LABELS[i].is_empty() {
                 return false;
             }
+            if i == INSTALL_VPN && (crate::proxy_switch::available() || crate::private_window()) {
+                return false;
+            }
+            if i == SHOW_VPN && !crate::proxy_switch::available() {
+                return false;
+            }
             if term.is_empty() {
                 GROUP[i] == self.category.get()
             } else {
@@ -247,7 +253,10 @@ impl Surface {
         self.settings_offset.set(offset);
         let mut position = 0usize;
         let mut row = 0;
-        for (i, b) in self.fields.iter().enumerate() {
+        let fields = [INSTALL_VPN, SHOW_VPN].into_iter()
+            .chain((0..self.fields.len()).filter(|&index| !matches!(index, INSTALL_VPN | SHOW_VPN)));
+        for i in fields {
+            let b = &self.fields[i];
             let matched = matches(i);
             let on = settings && matched && (offset..offset + available).contains(&position);
             if matched {

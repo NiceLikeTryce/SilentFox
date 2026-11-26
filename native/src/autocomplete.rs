@@ -7,26 +7,39 @@ use windows_sys::Win32::{
 
 pub const ACCEPT: u32 = WM_APP + 0x51;
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressSuggestions");
-const ROW: i32 = 44;
+const ROW: i32 = 35;
 const EDGE: i32 = 5;
-const LIMIT: usize = 7;
+const GROUP: i32 = 26;
+const LIMIT: usize = 8;
 
 pub struct Entry {
     pub url: String,
     pub title: String,
     pub choices: u32,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Tab,
+    Bookmark,
+    History,
+    Shortcut,
+    Search,
 }
 
 #[derive(Clone)]
 pub enum Choice {
     Site(String),
     Search(String),
+    SwitchTab(String),
 }
 
 struct Row {
     label: String,
     detail: String,
     choice: Choice,
+    icon: crate::icons::Icon,
 }
 
 #[derive(Default)]
@@ -35,6 +48,26 @@ struct Popup {
     selected: Option<usize>,
     hovered: Option<usize>,
     font: HFONT,
+    primary: bool,
+}
+
+impl Popup {
+    fn group_visible(&self) -> bool {
+        self.rows.len() > usize::from(self.primary)
+    }
+
+    fn row_top(&self, index: usize) -> i32 {
+        EDGE + index as i32 * ROW
+            + if self.group_visible() && index >= usize::from(self.primary) {
+                GROUP
+            } else {
+                0
+            }
+    }
+
+    fn row_at(&self, y: i32) -> Option<usize> {
+        (0..self.rows.len()).find(|&i| (self.row_top(i)..self.row_top(i) + ROW).contains(&y))
+    }
 }
 
 pub struct Completion {
@@ -136,53 +169,113 @@ impl Completion {
         }
     }
 
-    pub fn suggest(&self, input: &str, engine: &str, show: bool, inline: bool) -> Option<String> {
+    pub fn suggest(
+        &self,
+        input: &str,
+        engine: &str,
+        tabs: &[Entry],
+        show: bool,
+        inline: bool,
+    ) -> Option<String> {
         let query = compact(input.trim()).to_lowercase();
-        if query.is_empty() || (!show && !inline) {
+        if !show && !inline {
             self.hide();
             return None;
         }
         let entries = self.entries.borrow();
-        let mut ranked: Vec<_> = entries
+        let mut ranked: Vec<_> = tabs
             .iter()
+            .chain(entries.iter())
             .enumerate()
             .filter_map(|(i, e)| {
                 match_rank(&e.url.to_lowercase(), &e.title.to_lowercase(), &query)
-                    .map(|rank| (rank, Reverse(e.choices), i))
+                    .map(|rank| (rank, e.kind, Reverse(e.choices), i, e))
             })
             .collect();
-        ranked.sort_unstable();
+        ranked
+            .sort_unstable_by_key(|&(rank, kind, choices, index, _)| (rank, kind, choices, index));
         let fill = inline
             .then(|| {
                 ranked
                     .iter()
-                    .find_map(|(_, _, i)| inline_url(&entries[*i].url, input))
+                    .filter(|(_, kind, ..)| *kind != Kind::Search)
+                    .find_map(|(.., entry)| inline_url(&entry.url, input))
             })
             .flatten();
         if !show {
             return fill;
         }
-        let mut rows: Vec<_> = ranked
-            .into_iter()
-            .take(LIMIT - 1)
-            .map(|(_, _, i)| {
-                let entry = &entries[i];
-                Row {
-                    label: entry.title.clone(),
-                    detail: compact(&entry.url).to_owned(),
-                    choice: Choice::Site(entry.url.clone()),
-                }
-            })
-            .collect();
-        rows.push(Row {
-            label: input.trim().to_owned(),
-            detail: format!("Search with {engine}"),
-            choice: Choice::Search(input.trim().to_owned()),
-        });
+        use crate::icons::Icon;
+        let primary = !query.is_empty();
+        let mut rows = Vec::new();
+        if primary {
+            let typed = input.trim();
+            let address = fill.as_deref().unwrap_or(typed);
+            let site = (!address.contains(char::is_whitespace)
+                && (address.contains(['.', '/', ':']) || address == "localhost"))
+                .then(|| silentfox::web_destination(address, None).ok())
+                .flatten();
+            rows.push(match site {
+                Some(url) => Row {
+                    label: address.into(),
+                    detail: "Visit".into(),
+                    choice: Choice::Site(url.into()),
+                    icon: Icon::Globe,
+                },
+                None => Row {
+                    label: typed.into(),
+                    detail: format!("Search with {engine}"),
+                    choice: Choice::Search(typed.into()),
+                    icon: Icon::Search,
+                },
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (_, _, _, _, entry) in ranked {
+            if rows.len() == LIMIT {
+                break;
+            }
+            if !seen.insert(&entry.url) {
+                continue;
+            }
+            let (detail, choice, icon) = match entry.kind {
+                Kind::Tab => (
+                    format!("Switch to Tab — {}", compact(&entry.url)),
+                    Choice::SwitchTab(entry.url.clone()),
+                    Icon::Tabs,
+                ),
+                Kind::Search if entry.title.eq_ignore_ascii_case(input.trim()) => continue,
+                Kind::Search => (
+                    format!("Search with {engine}"),
+                    Choice::Search(entry.title.clone()),
+                    Icon::Search,
+                ),
+                other => (
+                    compact(&entry.url).to_owned(),
+                    Choice::Site(entry.url.clone()),
+                    if other == Kind::Bookmark {
+                        Icon::Saved
+                    } else {
+                        Icon::Globe
+                    },
+                ),
+            };
+            rows.push(Row {
+                label: entry.title.clone(),
+                detail,
+                choice,
+                icon,
+            });
+        }
+        if rows.is_empty() {
+            self.hide();
+            return fill;
+        }
         let font = self.popup.borrow().font;
         self.popup.replace(Popup {
             rows,
             font,
+            primary,
             ..Default::default()
         });
         self.reposition();
@@ -193,7 +286,8 @@ impl Completion {
     }
 
     pub fn reposition(&self) {
-        let count = self.popup.borrow().rows.len();
+        let popup = self.popup.borrow();
+        let count = popup.rows.len();
         if count == 0 {
             return;
         }
@@ -202,14 +296,15 @@ impl Completion {
             if GetWindowRect(self.anchor, &mut anchor) == 0 || IsIconic(self.owner) != 0 {
                 return;
             }
-            let height = count as i32 * ROW + 2 * EDGE;
+            let height = popup.row_top(count) + EDGE;
+            drop(popup);
             let monitor = MonitorFromWindow(self.anchor, MONITOR_DEFAULTTONEAREST);
             let mut info: MONITORINFO = zeroed();
             info.cbSize = size_of::<MONITORINFO>() as u32;
             let have_monitor = GetMonitorInfoW(monitor, &mut info) != 0;
             let mut x = anchor.left - 8;
-            let mut y = anchor.bottom + 6;
-            let mut width = anchor.right - anchor.left + 76;
+            let mut y = anchor.bottom + 4;
+            let mut width = anchor.right - anchor.left + 104;
             if have_monitor {
                 x = x.max(info.rcWork.left);
                 width = width.min(info.rcWork.right - x);
@@ -218,6 +313,10 @@ impl Completion {
                 }
             }
             SetWindowPos(self.window, HWND_TOP, x, y, width, height, SWP_NOACTIVATE);
+            let region = dropdown_region(width, height);
+            if region != 0 && SetWindowRgn(self.window, region, 1) == 0 {
+                DeleteObject(region);
+            }
             if IsWindowVisible(self.window) == 0 {
                 crate::motion::show_popup(self.window, false);
             }
@@ -235,7 +334,11 @@ impl Completion {
             Some(i) if down && i + 1 < count => Some(i + 1),
             Some(i) if !down && i > 0 => Some(i - 1),
             Some(_) => None,
-            None => Some(if down { 0 } else { count - 1 }),
+            None => Some(if down {
+                usize::from(popup.primary && count > 1)
+            } else {
+                count - 1
+            }),
         };
         unsafe {
             InvalidateRect(self.window, ptr::null(), 0);
@@ -271,6 +374,18 @@ impl Drop for Completion {
     }
 }
 
+unsafe fn dropdown_region(width: i32, height: i32) -> HRGN {
+    let edge = CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18);
+    let top = CreateRectRgn(0, 0, width, 12);
+    if edge != 0 && top != 0 {
+        CombineRgn(edge, edge, top, RGN_OR);
+    }
+    if top != 0 {
+        DeleteObject(top);
+    }
+    edge
+}
+
 unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = &*(l as *const CREATESTRUCTW);
@@ -280,12 +395,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
     if popup.is_null() {
         return DefWindowProcW(window, msg, w, l);
     }
-    let row_at = || {
-        ((l >> 16) as i16 as i32 - EDGE)
-            .checked_div(ROW)
-            .filter(|i| (l >> 16) as i16 as i32 >= EDGE && *i >= 0)
-            .map(|i| i as usize)
-    };
+    let y = (l >> 16) as i16 as i32;
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_ERASEBKGND => 1,
@@ -295,7 +405,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             };
             let mut state = (*popup).borrow_mut();
             let next = if msg == WM_MOUSEMOVE {
-                row_at().filter(|i| *i < state.rows.len())
+                state.row_at(y)
             } else {
                 None
             };
@@ -315,7 +425,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_LBUTTONUP => {
             let mut state = (*popup).borrow_mut();
-            if let Some(row) = row_at().filter(|i| *i < state.rows.len()) {
+            if let Some(row) = state.row_at(y) {
                 state.selected = Some(row);
                 PostMessageW(GetWindow(window, GW_OWNER), ACCEPT, 0, 0);
             }
@@ -339,56 +449,153 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
 unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
     let palette = crate::theme::current();
     let colors = |percent| crate::theme::mix(palette.panel, palette.panel_ink, percent);
-    let url_ink = colors(if crate::chrome::relative_luminance(palette.panel) < 0.3 {
-        50
+    let url_ink = if crate::chrome::relative_luminance(palette.panel) < 0.3 {
+        0x00ffce95
     } else {
-        60
-    });
+        0x00a05000
+    };
+    let focused = popup
+        .hovered
+        .or(popup.selected)
+        .or_else(|| popup.primary.then_some(0));
     crate::chrome::buffered(dc, bounds, |dc| {
         crate::chrome::fill(dc, &bounds, palette.panel);
         SetBkMode(dc, TRANSPARENT as i32);
         if popup.font != 0 {
             SelectObject(dc, popup.font);
         }
-        for (i, row) in popup.rows.iter().enumerate() {
-            let y = EDGE + i as i32 * ROW;
-            if popup.hovered.or(popup.selected) == Some(i) {
+        if popup.group_visible() {
+            let y = EDGE + i32::from(popup.primary) * ROW;
+            if popup.primary {
                 crate::chrome::fill(
                     dc,
                     &RECT {
-                        left: EDGE,
-                        top: y,
-                        right: bounds.right - EDGE,
-                        bottom: y + ROW,
+                        left: 13,
+                        top: y + 2,
+                        right: bounds.right - 13,
+                        bottom: y + 3,
                     },
-                    colors(14),
+                    colors(18),
                 );
             }
-            let write = |text: &str, y: i32, color| {
+            SetTextColor(dc, colors(72));
+            DrawTextW(
+                dc,
+                windows_sys::w!("SilentFox Suggest"),
+                -1,
+                &mut RECT {
+                    left: 15,
+                    top: y + 4,
+                    right: bounds.right - 15,
+                    bottom: y + GROUP + 1,
+                },
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+        for (i, row) in popup.rows.iter().enumerate() {
+            let y = popup.row_top(i);
+            let selected = focused == Some(i);
+            if selected {
+                crate::chrome::rounded_fill(
+                    dc,
+                    (
+                        EDGE as f32,
+                        (y + 1) as f32,
+                        (bounds.right - 2 * EDGE).max(1) as f32,
+                        (ROW - 2) as f32,
+                    ),
+                    Some(8.),
+                    0x00ffdcbe,
+                    255,
+                );
+            }
+            let ink = if selected {
+                0x00302218
+            } else {
+                palette.panel_ink
+            };
+            let detail = if selected { 0x00723b13 } else { url_ink };
+            row.icon.paint(
+                dc,
+                RECT {
+                    left: 8,
+                    top: y + 2,
+                    right: 31,
+                    bottom: y + ROW - 2,
+                },
+                detail,
+            );
+            let write = |text: &[u16], left: i32, right: i32, color| {
                 SetTextColor(dc, color);
                 DrawTextW(
                     dc,
-                    crate::chrome::wide(text).as_ptr(),
+                    text.as_ptr(),
                     -1,
                     &mut RECT {
-                        left: 15,
+                        left,
                         top: y,
-                        right: bounds.right - 15,
-                        bottom: y + 19,
+                        right,
+                        bottom: y + ROW,
                     },
                     DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER,
                 );
             };
-            write(&row.label, y + 4, palette.panel_ink);
+            let start = 39;
+            let end = (bounds.right - 17).max(start);
+            let title = crate::chrome::wide(&row.label);
+            let mut extent = zeroed();
+            GetTextExtentPoint32W(dc, title.as_ptr(), title.len() as i32 - 1, &mut extent);
+            let boundary = start + extent.cx.min((end - start) * 2 / 3);
+            write(&title, start, boundary, ink);
             write(
-                &row.detail,
-                y + 22,
-                if matches!(row.choice, Choice::Site(_)) {
-                    url_ink
-                } else {
-                    colors(65)
-                },
+                &crate::chrome::wide(&format!(" —  {}", row.detail)),
+                boundary + 3,
+                end,
+                detail,
             );
         }
+        let region = dropdown_region(bounds.right, bounds.bottom);
+        if region != 0 {
+            let brush = CreateSolidBrush(colors(22));
+            FrameRgn(dc, region, brush, 1, 1);
+            DeleteObject(brush);
+            DeleteObject(region);
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestion_heading_is_not_selectable() {
+        let row = || Row {
+            label: "Test".into(),
+            detail: "Test result".into(),
+            choice: Choice::Search("Test".into()),
+            icon: crate::icons::Icon::Search,
+        };
+        let popup = Popup {
+            rows: vec![row(), row()],
+            primary: true,
+            ..Default::default()
+        };
+        assert_eq!(popup.row_at(EDGE), Some(0));
+        assert_eq!(popup.row_at(EDGE + ROW), None);
+        assert_eq!(popup.row_at(EDGE + ROW + GROUP), Some(1));
+    }
+
+    #[test]
+    fn dropdown_has_square_top_and_rounded_bottom() {
+        unsafe {
+            let region = dropdown_region(200, 100);
+            assert_ne!(region, 0);
+            assert_ne!(PtInRegion(region, 0, 0), 0);
+            assert_eq!(PtInRegion(region, 0, 99), 0);
+            assert_eq!(PtInRegion(region, 199, 99), 0);
+            assert_ne!(PtInRegion(region, 100, 99), 0);
+            DeleteObject(region);
+        }
+    }
 }

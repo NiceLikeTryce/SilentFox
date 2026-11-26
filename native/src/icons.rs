@@ -39,11 +39,15 @@ use Segment::*;
 pub enum Icon {
     Back,
     Forward,
+    Go,
+    Translate,
     Reload,
     Home,
     Extensions,
     Folder,
     Globe,
+    Search,
+    Tabs,
     Star,
     Saved,
     Close,
@@ -61,6 +65,31 @@ impl Icon {
                 M(13., 5.),
                 L(20., 12.),
                 L(13., 19.),
+            ],
+            Self::Search => &[
+                M(18., 10.), C(18., 14.4, 14.4, 18., 10., 18.),
+                C(5.6, 18., 2., 14.4, 2., 10.), C(2., 5.6, 5.6, 2., 10., 2.),
+                C(14.4, 2., 18., 5.6, 18., 10.), Z,
+                M(16., 16.), L(22., 22.),
+            ],
+            Self::Tabs => &[
+                M(6., 5.), L(21., 5.), L(21., 17.), L(6., 17.), Z,
+                M(2.5, 8.5), L(2.5, 20.5), L(17.5, 20.5),
+                M(6., 8.5), L(21., 8.5),
+            ],
+            Self::Go => &[
+                M(2.8, 10.9), L(16.5, 10.9), L(11.7, 6.1),
+                C(10.7, 5.1, 12.2, 3.6, 13.2, 4.6), L(20., 11.4),
+                C(20.4, 11.8, 20.4, 12.2, 20., 12.6), L(13.2, 19.4),
+                C(12.2, 20.4, 10.7, 18.9, 11.7, 17.9), L(16.5, 13.1),
+                L(2.8, 13.1), C(1.4, 13.1, 1.4, 10.9, 2.8, 10.9), Z,
+            ],
+            Self::Translate => &[
+                M(2., 5.8), L(15., 5.8), M(8.4, 2.6), L(8.4, 5.8),
+                M(12.8, 6.), C(11.8, 11., 8.3, 15.2, 2.7, 18.),
+                M(5.2, 9.4), C(6.5, 12.3, 8.6, 14.6, 11.2, 16.),
+                M(12.5, 21.), L(17.3, 8.6), L(22.1, 21.),
+                M(14.2, 16.8), L(20.4, 16.8),
             ],
             Self::Reload => &[
                 M(20., 10.),
@@ -86,6 +115,7 @@ impl Icon {
                 L(17., 21.),
                 C(18.5, 21., 19., 20., 19., 19.),
                 L(19., 9.),
+                M(16.8, 6.4), L(16.8, 3.8), L(19.3, 3.8), L(19.3, 8.5),
             ],
             Self::Folder => &[
                 M(3., 7.),
@@ -99,6 +129,8 @@ impl Icon {
                 L(5., 19.5),
                 C(3.5, 19.5, 3., 19., 3., 17.5),
                 Z,
+                M(3.1, 11.1), L(7.4, 11.1),
+                C(8.6, 11.1, 9.2, 9.7, 10.6, 9.7), L(21.4, 9.7),
             ],
             Self::Globe => &[
                 M(21., 12.),
@@ -138,16 +170,12 @@ impl Icon {
                 Z,
             ],
             Self::Star | Self::Saved => &[
-                M(12., 2.5),
-                L(15., 8.8),
-                L(22., 9.8),
-                L(17., 14.8),
-                L(18.2, 21.8),
-                L(12., 18.4),
-                L(5.8, 21.8),
-                L(7., 14.8),
-                L(2., 9.8),
-                L(9., 8.8),
+                M(11.45, 2.95), C(11.7, 2.4, 12.3, 2.4, 12.55, 2.95),
+                L(15.4, 8.65), L(21.7, 9.6), C(22.3, 9.7, 22.5, 10.3, 22., 10.8),
+                L(17.4, 15.2), L(18.5, 21.35), C(18.6, 22., 18.1, 22.3, 17.5, 22.),
+                L(12., 19.05), L(6.5, 22.), C(5.9, 22.3, 5.4, 22., 5.5, 21.35),
+                L(6.6, 15.2), L(2., 10.8), C(1.5, 10.3, 1.7, 9.7, 2.3, 9.6),
+                L(8.6, 8.65),
                 Z,
             ],
             Self::Close | Self::CloseWindow => &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)],
@@ -178,6 +206,10 @@ impl Icon {
         let scale = (r.bottom - r.top) as f32
             / if leading {
                 30.
+            } else if self == Self::Translate {
+                42.
+            } else if matches!(self, Self::Star | Self::Saved | Self::Go) {
+                32.
             } else if self == Self::Extensions {
                 37.2
             } else if self == Self::Close {
@@ -246,7 +278,7 @@ impl Icon {
                     );
                 }
             }
-            if matches!(self, Self::Saved | Self::Extensions) {
+            if matches!(self, Self::Saved | Self::Extensions | Self::Go) {
                 let mut brush = ptr::null_mut();
                 if GdipCreateSolidFill(
                     if self == Self::Extensions {
@@ -261,7 +293,9 @@ impl Icon {
                     GdipDeleteBrush(brush.cast());
                 }
             }
-            GdipDrawPath(g, pen, path);
+            if self != Self::Go {
+                GdipDrawPath(g, pen, path);
+            }
         }
         if !pen.is_null() {
             GdipDeletePen(pen);

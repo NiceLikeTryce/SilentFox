@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             SetWindowTheme, DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, MEASUREITEMSTRUCT,
-            ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_MENU,
+            ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_MENU,
         },
         Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -98,6 +98,25 @@ const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTab
 const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabCloseHover");
 const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxDraggedTab");
 const HOVER_TIMER: usize = 0xC077;
+const TRANSLATE_DISMISSED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTranslateDismissed");
+
+pub unsafe fn finish_translation_menu(hwnd: HWND) {
+    let mut cursor: POINT = zeroed();
+    if GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == hwnd {
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        if TrackMouseEvent(&mut event) != 0 {
+            SetPropW(hwnd, TRANSLATE_DISMISSED, 1);
+        }
+    }
+    KillTimer(hwnd, HOVER_TIMER);
+    HOVER_FADES.with(|states| states.borrow_mut().remove(&hwnd));
+    repaint_hover(hwnd);
+}
 struct HoverFade {
     start: Instant,
     from: u32,
@@ -257,6 +276,7 @@ unsafe extern "system" fn hover_button(
         }
         0x02A3 => {
             // WM_MOUSELEAVE
+            RemovePropW(hwnd, TRANSLATE_DISMISSED);
             SetWindowSubclass(hwnd, Some(hover_button), id, 0);
             repaint_hover(hwnd);
         }
@@ -279,6 +299,7 @@ unsafe extern "system" fn hover_button(
         }
         WM_ERASEBKGND => return 1,
         WM_NCDESTROY => {
+            RemovePropW(hwnd, TRANSLATE_DISMISSED);
             KillTimer(hwnd, HOVER_TIMER);
             HOVER_FADES.with(|states| {
                 states.borrow_mut().remove(&hwnd);
@@ -959,7 +980,7 @@ pub enum Face<'a> {
     Caption(&'a str, bool),
     More,
     CenteredAction(&'a str),
-    Proxy(&'a str),
+    Vpn(bool),
     Weather(&'a str),
     Customize,
 }
@@ -1125,7 +1146,7 @@ unsafe fn capsule_alpha(
         alpha,
     );
 }
-unsafe fn rounded_fill(
+pub(super) unsafe fn rounded_fill(
     dc: HDC,
     (x, y, width, height): (f32, f32, f32, f32),
     corner_diameter: Option<f32>,
@@ -1593,7 +1614,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             | Face::BookmarkFolder(_)
             | Face::Glyph(_)
             | Face::Navigation(_)
-            | Face::Proxy(_)
+            | Face::Vpn(_)
     ) {
         buffered(item.hDC, item.rcItem, |dc| {
             draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, false);
@@ -1608,6 +1629,40 @@ pub unsafe fn draw_home(item: &DRAWITEMSTRUCT, face: Face<'_>, background: impl 
         draw_button(&DRAWITEMSTRUCT { hDC: dc, ..*item }, face, true);
     });
 }
+
+#[cfg(test)]
+#[test]
+fn translation_button_repaints_idle_after_mouse_activation() {
+    unsafe {
+        let _graphics = crate::icons::GraphicsRuntime::start();
+        let hwnd = CreateWindowExW(0, windows_sys::w!("BUTTON"), ptr::null(), WS_POPUP,
+            -30000, -30000, 28, 28, 0, 0, 0, ptr::null());
+        assert_ne!(hwnd, 0);
+        let screen = GetDC(hwnd);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 28, 28);
+        let previous = SelectObject(dc, bitmap);
+        let render = |state| {
+            let item = DRAWITEMSTRUCT {
+                hDC: dc, hwndItem: hwnd, itemState: state,
+                rcItem: RECT { left: 0, top: 0, right: 28, bottom: 28 }, ..zeroed()
+            };
+            draw(&item, Face::FieldGlyph("文"));
+            (0..784).map(|i| GetPixel(dc, i % 28, i / 28)).collect::<Vec<_>>()
+        };
+        let idle = render(0);
+        let pressed = render(ODS_SELECTED | ODS_FOCUS | ODS_NOFOCUSRECT);
+        finish_translation_menu(hwnd);
+        let dismissed = render(ODS_FOCUS | ODS_NOFOCUSRECT);
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(hwnd, screen);
+        DestroyWindow(hwnd);
+        assert_ne!(pressed, idle);
+        assert_eq!(dismissed, idle);
+    }
+}
 unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let dc = item.hDC;
     let palette = crate::theme::current();
@@ -1619,9 +1674,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     );
     let closing = matches!(face, Face::CloseTab(..));
     let navigation = matches!(face, Face::Navigation(_));
-    let proxy = matches!(face, Face::Proxy(_));
     let home = matches!(face, Face::Glyph("⌂"));
     let bookmark = matches!(face, Face::FieldGlyph("★" | "☆"));
+    let translate = matches!(face, Face::FieldGlyph("文"));
     let extensions = matches!(face, Face::Glyph("⊞"));
     let base = if matches!(face, Face::More) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
@@ -1657,13 +1712,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let artwork = (strip
         || matches!(
             face,
-            Face::Glyph(_) | Face::Navigation(_) | Face::Proxy(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
+            Face::Glyph(_) | Face::Navigation(_) | Face::Vpn(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
         Face::Tab(s, a, ..) => (s, true, a),
         Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
-        Face::Proxy(s) => (s, true, false),
+        Face::Vpn(_) => ("VPN", true, false),
         Face::Weather(s) => (s, true, true),
         Face::Customize => ("", false, true),
         Face::Preference(s) => (s, true, false),
@@ -1715,7 +1770,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         0
     };
-    let hover = hover && drag == 0;
+    let hover = hover && drag == 0 && (!translate || GetPropW(item.hwndItem, TRANSLATE_DISMISSED) == 0);
     let tab_hover = if drag != 0 {
         match face {
             Face::Tab(..) => item.hwndItem == drag,
@@ -1819,7 +1874,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     }
     let pressed = item.itemState & ODS_SELECTED != 0;
     // Mouse clicks leave the native button focused after the tab strip moves it.
-    let focused = !matches!(face, Face::NewTab) && item.itemState & ODS_FOCUS != 0;
+    let focused = !matches!(face, Face::NewTab) && !translate && item.itemState & ODS_FOCUS != 0;
     let shade = if pressed {
         crate::theme::mix(base, palette.accent, 24)
     } else if selected {
@@ -1926,9 +1981,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 artwork,
             );
         }
-    } else if proxy {
-        let color = crate::theme::mix(palette.panel, palette.ink, if pressed { 28 } else { 12 + hover_fade / 5 });
-        capsule_alpha(dc, r.left + 1, r.top + 1, r.right - r.left - 2, r.bottom - r.top - 2, color, 128, true);
+    } else if let Face::Vpn(on) = face {
+        let (color, alpha) = if on {
+            (crate::theme::mix(0x00407217, 0x00ffffff, hover_fade / 16), 255)
+        } else {
+            (crate::theme::mix(palette.panel, palette.ink, if pressed { 28 } else { 12 + hover_fade / 5 }), 128)
+        };
+        capsule_alpha(dc, r.left + 1, r.top + 1, r.right - r.left - 2, r.bottom - r.top - 2, color, alpha, true);
     } else if navigation {
         if !disabled && (hover_fade != 0 || pressed) {
             let side = ((r.right - r.left).min(r.bottom - r.top) - 4).max(0) as f32;
@@ -1940,10 +1999,10 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 if pressed { 63 } else { (48 * hover_fade / 100) as u8 },
             );
         }
-    } else if home || bookmark {
+    } else if home || bookmark || translate {
         if interacted && !disabled {
             let side = ((r.right - r.left).min(r.bottom - r.top) - 2).max(0) as f32;
-            let (color, alpha) = if bookmark {
+            let (color, alpha) = if bookmark || translate {
                 let ink = if base == palette.field {
                     palette.field_ink
                 } else {
@@ -2017,7 +2076,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             }
         }
     }
-    let ink = if selected && strip && !artwork {
+    let ink = if matches!(face, Face::Vpn(true)) {
+        0x00ffffff
+    } else if selected && strip && !artwork {
         palette.selected_ink
     } else if strip {
         palette.tab_ink
@@ -2050,7 +2111,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let font = chrome_font(match face {
         Face::AddonCategory(..) => -16,
         Face::Category(..) => -15,
-        Face::CenteredAction(_) | Face::Proxy(_) => -14,
+        Face::CenteredAction(_) | Face::Vpn(_) => -14,
         _ if label => -13,
         _ => -19,
     });
@@ -2085,7 +2146,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let icon = match face {
         Face::Glyph("←") | Face::Navigation("←") => Some(Icon::Back),
         Face::Glyph("→") | Face::Navigation("→") => Some(Icon::Forward),
-        Face::FieldGlyph("→") => Some(Icon::Forward),
+        Face::FieldGlyph("→") => Some(Icon::Go),
+        Face::FieldGlyph("文") => Some(Icon::Translate),
         Face::Glyph("↻") | Face::Navigation("↻") => Some(Icon::Reload),
         Face::Glyph("⌂") => Some(Icon::Home),
         Face::Glyph("⊞") => Some(Icon::Extensions),
@@ -2174,7 +2236,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let left_aligned = label
         && !matches!(
             face,
-            Face::Tile(..) | Face::CenteredAction(_) | Face::Proxy(_) | Face::Weather(_)
+            Face::Tile(..) | Face::CenteredAction(_) | Face::Vpn(_) | Face::Weather(_)
         );
     if left_aligned {
         content.left += if drawn { 29 } else { 11 };
@@ -2184,6 +2246,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let format = align | DT_NOPREFIX | DT_END_ELLIPSIS | DT_VCENTER | DT_SINGLELINE;
     let text = wide(text);
     DrawTextW(dc, text.as_ptr(), -1, &mut content, format);
+    if translate && item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS
+        && SendMessageW(item.hwndItem, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS as u32 == 0
+    {
+        let mut cue = r;
+        InflateRect(&mut cue, -2, -2);
+        DrawFocusRect(dc, &cue);
+    }
     RestoreDC(dc, saved);
     DeleteObject(font);
     DeleteObject(brush);

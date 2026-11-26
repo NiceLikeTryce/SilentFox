@@ -150,12 +150,7 @@ impl Browser {
             }
             13 => nwg::Clipboard::set_data_text(&self.window, &mark.url),
             14 => self.edit_toolbar_bookmark(Some(mark), None),
-            15 if dialogs::confirm(
-                &self.window,
-                "Delete bookmark",
-                &format!("Delete “{}”?", mark.title),
-            ) =>
-            {
+            15 if dialogs::confirm_bookmark_delete(&self.window, &mark.title) => {
                 self.save_toolbar_bookmark(Some(&mark), None);
             }
             _ => {}

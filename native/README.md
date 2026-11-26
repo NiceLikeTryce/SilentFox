@@ -2,13 +2,21 @@
 
 ## Browser proxy
 
-The **Proxy** toolbar button and browser menu switch apply to SilentFox web traffic. **Configure browser proxy** accepts a trusted HTTP or HTTPS CONNECT endpoint. Distributors can provide `silentfox-proxy.json` beside the executable with `{"endpoint":"https://proxy.example:8443","enabled":false}` so users can switch with one click. SilentFox needs a reachable proxy server to use this feature.
+The **VPN** toolbar button and browser menu switch apply to SilentFox web traffic. The button turns green when enabled. Use **Settings → Privacy & Security → VPN toolbar button** to show or hide it. **Configure browser proxy** accepts a trusted HTTP or HTTPS CONNECT endpoint. Distributors can provide `silentfox-proxy.json` beside the executable with `{"endpoint":"https://proxy.example:8443","enabled":false}` so users can switch with one click.
+
+Choose **Install with WARP (1-Click VPN)** in **SilentFoxSetup.exe** to add WARP during installation. You can review Cloudflare's terms in setup. Setup uses Local proxy mode for personal WARP accounts and verifies the connection before launching SilentFox. The toggle is visible and starts off. If you choose **Install browser only**, add the toggle later from **Settings → Privacy & Security → Install 1-Click VPN**.
+
+To produce the Windows x64 setup executable, build the native browser in release mode and run `installer/Build-Installer.ps1` from the repository root. The script writes `target/installer/SilentFoxSetup.exe` with SilentFox and Microsoft's signed WebView2 bootstrapper. Setup downloads the Cloudflare MSI from Cloudflare when needed and checks it against the pinned SHA-256.
+
+The portable browser can also detect an existing personal WARP connection in **Local proxy** mode. With no proxy address configured, the **VPN** button saves the detected loopback port.
 
 For a single-executable release, set `SILENTFOX_RELEASE_PROXY_URL` to the authorized HTTPS CONNECT relay when running `cargo build --release --locked`. A fresh installation starts with the proxy off and can enable it straight from the toolbar. Saved proxy settings take precedence. The compiled address is public information, so keep credentials and enrollment secrets out of it.
 
 Switching relaunches SilentFox and reloads the open tabs. The lightweight external video player is unavailable while the proxy is on.
 
 The address bar defaults to HTTPS. Enter an explicit `http://` address to access an unencrypted page. SilentFox asks for confirmation before sending the request, including when a site redirects to HTTP. The lightweight reader uses HTTPS.
+
+**SilentFox Suggest** combines open tabs, bookmarks, browsing history, past searches and shortcuts in the address dropdown. Results come from local browser data. Toggle it in **Settings → Search**.
 
 Normal web tabs embed the installed Microsoft Edge WebView2 runtime inside the Rust window. Pages run their own HTML, CSS, JavaScript, media and sign-in flows. Each open site tab has a live web view. Tabs share one environment and a private SilentFox-specific profile at `silentfox-web-profile` beside the executable. Site cookies and logins can persist there. Hidden tabs request a lower memory budget. Closing the last web tab releases the controllers and the environment.
 

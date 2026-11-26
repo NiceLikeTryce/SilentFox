@@ -1,13 +1,59 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use silentfox::proxy;
-use std::{fs, io, io::Write, path::PathBuf, process::Command};
+use std::{fs, io, io::Write, os::windows::process::CommandExt, path::PathBuf, process::Command};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::*,
 };
 
 const RESUME: &str = "--resume-silentfox-proxy";
+const VPN_INSTALLED: u32 = WM_APP + 0x75;
+
+thread_local! {
+    static AVAILABLE: Cell<bool> = const { Cell::new(true) };
+    static INSTALLING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn available() -> bool {
+    AVAILABLE.get()
+}
+
+pub(super) fn install_vpn() -> io::Result<()> {
+    if INSTALLING.get() || available() || private_window() {
+        return Ok(());
+    }
+    let folder = directory()?;
+    let mut installer = Command::new(folder.join("SilentFoxVPNSetup.exe"))
+        .current_dir(folder)
+        .spawn()?;
+    INSTALLING.set(true);
+    let thread = unsafe { GetCurrentThreadId() };
+    std::thread::spawn(move || {
+        let success = installer.wait().is_ok_and(|status| status.success());
+        unsafe { PostThreadMessageW(thread, VPN_INSTALLED, usize::from(success), 0); }
+    });
+    Ok(())
+}
+
+pub(super) fn installed(msg: &MSG) -> Option<io::Result<bool>> {
+    if msg.hwnd != 0 || msg.message != VPN_INSTALLED {
+        return None;
+    }
+    INSTALLING.set(false);
+    Some(if msg.wParam != 0 {
+        directory().and_then(|folder| {
+            let config = proxy::Config::load(&folder)?;
+            if !config.toolbar_available() || config.address().is_none() {
+                return Err(io::Error::other("VPN setup did not provide a proxy address."));
+            }
+            AVAILABLE.set(true);
+            Ok(true)
+        })
+    } else {
+        Ok(false)
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
@@ -29,6 +75,9 @@ fn directory() -> io::Result<PathBuf> {
 }
 
 pub(super) fn configure(app: &Browser) -> io::Result<()> {
+    if !available() {
+        return Ok(());
+    }
     let folder = directory()?;
     let mut config = proxy::Config::load(&folder)?;
     if proxy::enabled() {
@@ -53,19 +102,65 @@ pub(super) fn configure(app: &Browser) -> io::Result<()> {
 }
 
 pub(super) fn request(app: &Browser) -> io::Result<()> {
+    if !available() {
+        return Ok(());
+    }
     if private_window() {
         return Err(io::Error::other(
             "Change the proxy from a regular SilentFox window.",
         ));
     }
-    let mut config = proxy::Config::load(&directory()?)?;
+    let folder = directory()?;
+    let mut config = proxy::Config::load(&folder)?;
     if config.address().is_none() {
-        return configure(app);
+        let Some(address) = warp_proxy()? else {
+            return configure(app);
+        };
+        config.set_address(address);
+        config.save(&folder)?;
     }
     config.enabled = !proxy::enabled();
     config.check_enable()?;
     app.proxy_restart.replace(Some(config));
     Ok(())
+}
+
+fn warp_proxy() -> io::Result<Option<String>> {
+    let Some(cli) = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(r"Cloudflare\Cloudflare WARP\warp-cli.exe"))
+        .filter(|path| path.is_file())
+    else {
+        return Ok(None);
+    };
+    let read = |command| -> io::Result<serde_json::Value> {
+        let output = Command::new(&cli)
+            .args(["-j", command])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("Could not read Cloudflare WARP status."));
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let config = read("settings")?;
+    let settings = &config["settings"];
+    if settings["operation_mode"] != "proxy" {
+        return Err(io::Error::other(
+            "Select Local proxy mode in Cloudflare WARP first, or set a custom endpoint in Configure browser proxy.",
+        ));
+    }
+    if read("status")?["status"] != "Connected" {
+        return Err(io::Error::other("Connect Cloudflare WARP in Local proxy mode first."));
+    }
+    let port = settings["proxy_port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port != 0)
+        .ok_or_else(|| io::Error::other("Cloudflare WARP has no local proxy port."))?;
+    Ok(Some(format!("http://127.0.0.1:{port}")))
 }
 
 pub(super) fn restart(config: proxy::Config, windows: &[BrowserWindow]) -> io::Result<()> {
@@ -120,7 +215,9 @@ pub(super) fn startup() -> io::Result<Option<Session>> {
     let folder = directory()?;
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(RESUME)) {
-        proxy::initialize(&proxy::Config::load(&folder)?)?;
+        let config = proxy::Config::load(&folder)?;
+        proxy::initialize(&config)?;
+        AVAILABLE.set(config.toolbar_available());
         return Ok(None);
     }
     let path = PathBuf::from(
@@ -147,8 +244,9 @@ pub(super) fn startup() -> io::Result<Option<Session>> {
         wait_for(pid)?;
     }
     let mut config = proxy::Config::load(&folder)?;
-    config.enabled = session.proxy_enabled;
+    config.enabled = session.proxy_enabled && config.toolbar_available();
     proxy::initialize(&config)?;
+    AVAILABLE.set(config.toolbar_available());
     config.save(&folder)?;
     fs::remove_file(path)?;
     Ok(Some(session))

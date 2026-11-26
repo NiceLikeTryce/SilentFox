@@ -410,6 +410,9 @@ unsafe extern "system" fn prompt_wheel(
     remainder: usize,
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    if message == WM_NCPAINT {
+        return 0;
+    }
     if message == WM_MOUSEWHEEL {
         let delta = (w >> 16) as i16 as isize + remainder as isize;
         let lines = -(delta / 120) * 3;
@@ -477,6 +480,7 @@ fn prompt_text_height(
     control: &nwg::TextBox,
     width: i32,
     reserved: i32,
+    minimum: i32,
 ) -> i32 {
     use windows_sys::Win32::Graphics::Gdi::*;
     let area = prompt_area(owner.handle.hwnd().unwrap() as isize);
@@ -498,9 +502,48 @@ fn prompt_text_height(
         let lines = SendMessageW(hwnd, 0x00ba, 0, 0).max(1) as i32; // EM_GETLINECOUNT
         let height = lines.saturating_mul(line_height).saturating_mul(width) / pixels + 12;
         let maximum = (area.bottom - area.top) * width / pixels - reserved;
-        height.clamp(42, maximum.max(42))
+        height.clamp(minimum, maximum.max(minimum))
     }
 }
+
+fn prompt_label_height(
+    owner: &nwg::Window,
+    label: &nwg::Label,
+    text: &str,
+    width: i32,
+    reserved: i32,
+) -> Option<i32> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let area = prompt_area(owner.handle.hwnd().unwrap() as isize);
+    let hwnd = label.handle.hwnd().unwrap() as isize;
+    let text = crate::chrome::wide(text);
+    unsafe {
+        let mut bounds: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut bounds);
+        let pixels = (bounds.right - bounds.left).max(1);
+        let dc = GetDC(hwnd);
+        if dc == 0 {
+            return None;
+        }
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        let previous = if font != 0 { SelectObject(dc, font) } else { 0 };
+        let height = DrawTextW(
+            dc,
+            text.as_ptr(),
+            -1,
+            &mut bounds,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        if previous != 0 {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(hwnd, dc);
+        let height = ((height * width + pixels - 1) / pixels + 4).max(24);
+        let maximum = (area.bottom - area.top) * width / pixels - reserved;
+        (height <= maximum).then_some(height)
+    }
+}
+
 pub fn info(owner: &nwg::Window, title: &str, text: &str) {
     if message(owner, title, text, MessageKind::Info).is_err() {
         nwg::modal_info_message(owner, title, text);
@@ -508,6 +551,15 @@ pub fn info(owner: &nwg::Window, title: &str, text: &str) {
 }
 pub fn confirm(owner: &nwg::Window, title: &str, text: &str) -> bool {
     message(owner, title, text, MessageKind::Confirm).unwrap_or(false)
+}
+pub fn confirm_bookmark_delete(owner: &nwg::Window, name: &str) -> bool {
+    message(
+        owner,
+        "Delete bookmark",
+        &format!("Delete “{name}”?"),
+        MessageKind::BookmarkDelete,
+    )
+    .unwrap_or(false)
 }
 pub fn confirm_http(owner: &nwg::Window, address: &url::Url) -> bool {
     message(
@@ -524,6 +576,7 @@ pub fn confirm_http(owner: &nwg::Window, address: &url::Url) -> bool {
 enum MessageKind {
     Info,
     Confirm,
+    BookmarkDelete,
     Http,
 }
 
@@ -533,54 +586,78 @@ fn message(
     text: &str,
     kind: MessageKind,
 ) -> Result<bool, nwg::NwgError> {
-    let compact = matches!(kind, MessageKind::Http);
+    let http = matches!(kind, MessageKind::Http);
+    let bookmark = matches!(kind, MessageKind::BookmarkDelete);
     let confirm = !matches!(kind, MessageKind::Info);
-    let (width, text_left, text_width, text_top, reserved, button_gap) = if compact {
-        (360, 16, 328, 14, 63, 7)
-    } else {
-        (495, 16, 447, 14, 118, 14)
+    let (width, text_left, text_width, text_top, reserved, button_gap) = match kind {
+        MessageKind::Http => (360, 16, 328, 14, 63, 7),
+        MessageKind::BookmarkDelete => (350, 16, 318, 10, 59, 7),
+        _ => (495, 16, 447, 14, 118, 14),
     };
     let w = popup_window(
         owner,
         title,
         (width, 160),
-        if compact {
+        if http {
             nwg::WindowFlags::POPUP
         } else {
             nwg::WindowFlags::WINDOW
         },
     )?;
-    let mut body = nwg::TextBox::default();
-    let mut flags =
-        nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::AUTOVSCROLL | nwg::TextBoxFlags::TAB_STOP;
-    if compact {
-        // NWG's multiline textbox uses a Win32 EDIT control but omits ES_CENTER.
-        flags = unsafe { nwg::TextBoxFlags::from_bits_unchecked(flags.bits() | ES_CENTER as u32) };
-    }
-    nwg::TextBox::builder()
-        .parent(&w)
-        .position((text_left, text_top))
-        .size((text_width, 42))
-        .readonly(true)
-        .flags(flags)
-        .text(text)
-        .build(&mut body)?;
-    style_rich_text(&body);
-    let body_height = prompt_text_height(owner, &body, text_width, reserved);
-    body.set_size(text_width as u32, body_height as u32);
+    let mut label = nwg::Label::default();
+    let mut rich_text = nwg::TextBox::default();
+    let label_height = if bookmark {
+        nwg::Label::builder()
+            .parent(&w)
+            .position((text_left, text_top))
+            .size((text_width, 24))
+            .v_align(nwg::VTextAlign::Top)
+            .text(text)
+            .build(&mut label)?;
+        let height = prompt_label_height(owner, &label, text, text_width, reserved);
+        if height.is_none() {
+            label.set_visible(false);
+        }
+        height
+    } else {
+        None
+    };
+    let body_height = if let Some(height) = label_height {
+        label.set_size(text_width as u32, height as u32);
+        height
+    } else {
+        let mut flags =
+            nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::AUTOVSCROLL | nwg::TextBoxFlags::TAB_STOP;
+        if http {
+            // NWG's multiline textbox uses a Win32 EDIT control but omits ES_CENTER.
+            flags = unsafe { nwg::TextBoxFlags::from_bits_unchecked(flags.bits() | ES_CENTER as u32) };
+        }
+        nwg::TextBox::builder()
+            .parent(&w)
+            .position((text_left, text_top))
+            .size((text_width, 42))
+            .readonly(true)
+            .flags(flags)
+            .text(text)
+            .build(&mut rich_text)?;
+        style_rich_text(&rich_text);
+        let height = prompt_text_height(owner, &rich_text, text_width, reserved, 42);
+        rich_text.set_size(text_width as u32, height as u32);
+        height
+    };
     size_prompt(
         owner.handle.hwnd().unwrap() as isize,
         &w,
         width as u32,
         (body_height + reserved) as u32,
     );
-    if compact {
+    if http || bookmark {
         round_window(&w);
     }
-    let (yes_x, no_x) = if compact {
-        (width / 2 + 5, width / 2 - 97)
-    } else {
-        (371, 268)
+    let (yes_x, no_x) = match kind {
+        MessageKind::Http => (width / 2 + 5, width / 2 - 97),
+        MessageKind::BookmarkDelete => (text_left + text_width - 92, text_left + text_width - 195),
+        _ => (371, 268),
     };
     let buttons_y = text_top + body_height + button_gap;
     let yes = button(&w, if confirm { "Yes" } else { "OK" }, yes_x, buttons_y)?;
@@ -661,7 +738,7 @@ pub fn install(
     let done = Cell::new(false);
     let primary_hwnd = primary.handle.hwnd().unwrap() as isize;
     style_rich_text(&details);
-    let details_height = prompt_text_height(owner, &details, 444, 180).max(58) as u32;
+    let details_height = prompt_text_height(owner, &details, 444, 180, 58) as u32;
     let owner_handle = owner.handle.hwnd().unwrap() as isize;
     let result = Rc::new(result);
     let done = Rc::new(done);
@@ -707,6 +784,7 @@ pub fn install(
 #[cfg(test)]
 #[test]
 fn confirmation_and_install_details_are_borderless_and_can_scroll() {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
     thread_local! {
         static PROBE: Cell<bool> = const { Cell::new(false) };
@@ -762,6 +840,51 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
         );
         PostMessageW(dialog, WM_CLOSE, 0, 0);
     }
+    unsafe extern "system" fn inspect_bookmark(_: isize, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let dialog = GetActiveWindow();
+        let mut child = GetWindow(dialog, GW_CHILD);
+        let mut body = 0;
+        let mut has_edit = false;
+        while child != 0 {
+            has_edit |= GetPropW(child, PROMPT_TEXT) != 0;
+            let mut class = [0; 32];
+            let class_len = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
+            let mut text = [0; 32];
+            let text_len = GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32) as usize;
+            if String::from_utf16_lossy(&class[..class_len]).eq_ignore_ascii_case("static")
+                && String::from_utf16_lossy(&text[..text_len]) == "Delete “YouTube”?"
+            {
+                body = child;
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        let mut bounds: RECT = std::mem::zeroed();
+        GetWindowRect(dialog, &mut bounds);
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let rounded_bottom = region != 0
+            && GetWindowRgn(dialog, region) != 0
+            && PtInRegion(region, width / 2, height - 1) != 0
+            && PtInRegion(region, 0, height - 1) == 0
+            && PtInRegion(region, width - 1, height - 1) == 0;
+        DeleteObject(region);
+        let scale = nwg::scale_factor() as f64;
+        PROBE.set(
+            body != 0
+                && !has_edit
+                && GetWindowLongW(body, GWL_STYLE) & (WS_BORDER | WS_HSCROLL | WS_VSCROLL) as i32
+                    == 0
+                && GetWindowLongW(body, GWL_EXSTYLE)
+                    & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32
+                    == 0
+                && width as f64 <= 375. * scale
+                && height as f64 <= 144. * scale
+                && rounded_bottom,
+        );
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+    }
     nwg::init().unwrap();
     nwg::Font::set_global_family("Segoe UI").unwrap();
     let mut owner = nwg::Window::default();
@@ -788,6 +911,9 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
         &owner,
         &url::Url::parse("http://localhost/").unwrap()
     ));
+    assert!(PROBE.replace(false));
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_bookmark)) }, 0);
+    assert!(!confirm_bookmark_delete(&owner, "YouTube"));
     assert!(PROBE.get());
 }
 pub(super) fn round_window(window: &nwg::Window) {

@@ -7,6 +7,8 @@ use url::{Host, Url};
 pub struct Config {
     endpoint: Option<String>,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toolbar_available: Option<bool>,
     #[serde(skip)]
     default_endpoint: Option<String>,
 }
@@ -67,6 +69,10 @@ impl Config {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error),
         };
+        if !config.toolbar_available() {
+            config.enabled = false;
+            return Ok(config);
+        }
         match (config.endpoint.as_deref(), release_endpoint) {
             (Some(address), _) => {
                 config.endpoint = Some(endpoint(address).map_err(io::Error::other)?)
@@ -95,9 +101,16 @@ impl Config {
     }
 
     pub fn address(&self) -> Option<&str> {
+        if !self.toolbar_available() {
+            return None;
+        }
         self.endpoint
             .as_deref()
             .or(self.default_endpoint.as_deref())
+    }
+
+    pub fn toolbar_available(&self) -> bool {
+        self.toolbar_available.unwrap_or(true)
     }
 
     pub fn set_address(&mut self, address: String) {
@@ -190,6 +203,25 @@ fn accepts_proxy_addresses_without_paths_or_credentials() {
     ] {
         assert!(endpoint(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn browser_only_install_suppresses_proxy_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("silentfox-proxy.json"),
+        r#"{"toolbar_available":false,"enabled":true}"#,
+    )
+    .unwrap();
+    let config = Config::load_with_defaults(
+        directory.path(),
+        Some("https://proxy.example:8443"),
+        Some("http://localhost:8080"),
+    )
+    .unwrap();
+    assert!(!config.toolbar_available());
+    assert!(!config.enabled);
+    assert_eq!(config.address(), None);
 }
 
 #[test]

@@ -11,6 +11,7 @@ pub struct Shortcut {
 pub struct Prefs {
     pub window_state: Option<crate::window_state::WindowState>,
     pub suggestions: bool,
+    pub show_vpn_button: bool,
     pub inline_completion: bool,
     pub address_choices: Vec<(String, u32)>,
     pub address_titles: std::collections::BTreeMap<String, String>,
@@ -58,6 +59,7 @@ impl Default for Prefs {
         Self {
             window_state: None,
             suggestions: true,
+            show_vpn_button: true,
             inline_completion: true,
             address_choices: Vec::new(),
             address_titles: Default::default(),
@@ -154,6 +156,16 @@ impl Prefs {
     pub fn search_name(&self) -> &'static str {
         ENGINES[self.search].0
     }
+    pub fn search_term(&self, url: &Url) -> Option<String> {
+        let (_, address, key) = ENGINES[self.search];
+        let provider = Url::parse(address).ok()?;
+        if url.origin() != provider.origin() || url.path() != provider.path() {
+            return None;
+        }
+        url.query_pairs()
+            .find(|(name, value)| name == key && !value.trim().is_empty())
+            .map(|(_, value)| value.into_owned())
+    }
     pub fn remember_address_choice(&mut self, url: &str) {
         let previous = self.address_choices.iter().position(|(key, _)| key == url);
         let count = previous.map_or(0, |index| self.address_choices.remove(index).1);
@@ -233,14 +245,16 @@ pub const CLEAR_DATA: usize = 26;
 pub const HTTPS_ONLY: usize = 27;
 pub const ISOLATE_SITES: usize = 28;
 pub const DNS: usize = 29;
-pub const LABELS: [&str; 30] = [
+pub const INSTALL_VPN: usize = 30;
+pub const SHOW_VPN: usize = 31;
+pub const LABELS: [&str; 32] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
     "Shortcut rows",
     "Recent sites in shortcuts",
     "Default search engine",
-    "Address bar suggestions",
+    "SilentFox Suggest",
     "Tracking prevention",
     "Form autofill",
     "Offer to save passwords",
@@ -264,10 +278,12 @@ pub const LABELS: [&str; 30] = [
     "HTTPS-only mode",
     "Block third-party cookies",
     "DNS over HTTPS (native requests)",
+    "Install 1-Click VPN",
+    "VPN toolbar button",
 ];
-pub const GROUP: [usize; 30] = [
+pub const GROUP: [usize; 32] = [
     0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
-    0, 0, 3, 3, 3, 3, 3,
+    0, 0, 3, 3, 3, 3, 3, 3, 3,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
@@ -287,7 +303,7 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
             .get(prefs.toolbar_theme)
             .cloned()
             .unwrap_or_else(|| "SilentFox".into()),
-        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME | SHORTCUT_SETTINGS | SAVED_LOGINS | CLEAR_DATA => return label.into(),
+        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME | SHORTCUT_SETTINGS | SAVED_LOGINS | CLEAR_DATA | INSTALL_VPN => return label.into(),
         HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "SilentFox Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };
@@ -307,6 +323,7 @@ pub fn choices(i: usize) -> Vec<String> {
             .to_vec(),
         7 => ["Basic", "Balanced", "Strict"].map(String::from).to_vec(),
         DNS => ["Use system DNS", "Cloudflare", "Google"].map(String::from).to_vec(),
+        SHOW_VPN => ["Hide", "Show"].map(String::from).to_vec(),
         _ => ["Off", "On"].map(String::from).to_vec(),
     }
 }
@@ -329,6 +346,7 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         HTTPS_ONLY => p.https_only as usize,
         ISOLATE_SITES => p.isolate_sites as usize,
         DNS => p.secure_dns,
+        SHOW_VPN => p.show_vpn_button as usize,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -351,6 +369,7 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         HTTPS_ONLY => p.https_only = v != 0,
         ISOLATE_SITES => p.isolate_sites = v != 0,
         DNS => p.secure_dns = v,
+        SHOW_VPN => p.show_vpn_button = v != 0,
         _ => p.blocked_permissions[i - 13] = v != 0,
     }
 }

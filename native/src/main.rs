@@ -287,11 +287,7 @@ impl Browser {
         let translate = button("Translate page")?;
         translate.set_enabled(false);
         let star = button("Toggle bookmark")?;
-        let proxy_button = button(if silentfox::proxy::enabled() {
-            "Proxy on"
-        } else {
-            "Proxy"
-        })?;
+        let proxy_button = button("VPN")?;
         proxy_button.set_enabled(!private_window());
         let extensions = button("Manage extensions")?;
         let first = Tab {
@@ -322,6 +318,7 @@ impl Browser {
             dialogs::info(&window, "Settings", &e.to_string());
             Prefs::default()
         });
+        proxy_button.set_visible(proxy_switch::available() && prefs.show_vpn_button);
         address.set_placeholder_text(Some(&prefs.search_hint()));
         theme::apply(&prefs);
         let surface = surface::Surface::new(&window)?;
@@ -594,7 +591,9 @@ impl Browser {
         } else {
             left + 77 + gutter / 2
         };
-        let width = w.saturating_sub((address_x + gutter) as u32 + 235).max(12);
+        let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
+        let right_controls = if proxy_visible { 235 } else { 170 };
+        let width = w.saturating_sub((address_x + gutter) as u32 + right_controls).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
             .set_size(width, chrome::EDIT_VIEWPORT_HEIGHT);
@@ -603,14 +602,15 @@ impl Browser {
         self.address.set_size(width + 10, 30);
         self.go.set_position(address_x + width as i32 + 9, 50);
         self.go.set_size(24, 24);
-        self.translate.set_position(address_x + width as i32 + 37, 50);
-        self.translate.set_size(24, 24);
-        self.star.set_position(address_x + width as i32 + 65, 50);
-        self.star.set_size(24, 24);
+        self.translate.set_position(address_x + width as i32 + 35, 48);
+        self.translate.set_size(28, 28);
+        self.star.set_position(address_x + width as i32 + 63, 48);
+        self.star.set_size(28, 28);
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
         self.proxy_button
             .set_position(w as i32 - 143, toolbar_top + 3);
         self.proxy_button.set_size(61, 28);
+        self.proxy_button.set_visible(proxy_visible);
         self.extensions.set_position(w as i32 - 77, toolbar_top);
         self.extensions.set_size(36, 36);
         self.menu.set_position(w as i32 - 41, toolbar_top);
@@ -1255,6 +1255,9 @@ impl Browser {
             Address => {
                 self.address.set_focus();
                 self.address.set_selection(0..u32::MAX);
+                if self.address.text().trim().is_empty() {
+                    self.refresh_address_suggestions(false);
+                }
             }
             NewTab => self.add_tab_from_keyboard(),
             CloseTab => self.close_active_tab(),
@@ -1641,6 +1644,18 @@ impl Browser {
                 return;
             }
             Some(autocomplete::Choice::Site(url)) => self.address.set_text(&url),
+            Some(autocomplete::Choice::SwitchTab(url)) => {
+                let tabs = self.tabs.borrow();
+                let index = tabs.iter().enumerate().position(|(index, tab)| {
+                    index != self.active.get() && Self::suggestion_tab_url(tab).is_some_and(|address| address.as_str() == url)
+                });
+                drop(tabs);
+                if let Some(index) = index {
+                    self.switch_tab(index);
+                    return;
+                }
+                self.address.set_text(&url);
+            }
             None => {}
         }
         if matches!(
@@ -1758,11 +1773,12 @@ impl Browser {
         items.extend(languages.iter().enumerate().map(|(index, (name, _))| {
             (index + 1, format!("Translate to {name}"), true)
         }));
-        let choice = unsafe { chrome::browser_menu(
-            self.translate.handle.hwnd().unwrap() as isize,
-            self.window.handle.hwnd().unwrap() as isize,
-            &items,
-        ) };
+        let choice = unsafe {
+            let button = self.translate.handle.hwnd().unwrap() as isize;
+            let choice = chrome::browser_menu(button, self.window.handle.hwnd().unwrap() as isize, &items);
+            chrome::finish_translation_menu(button);
+            choice
+        };
         let Some((_, language)) = choice.checked_sub(1).and_then(|index| languages.get(index as usize)) else { return; };
         let mut target = Url::parse("https://translate.google.com/translate").unwrap();
         target.query_pairs_mut().append_pair("sl", "auto").append_pair("tl", language).append_pair("u", source.as_str());
@@ -2053,14 +2069,31 @@ impl Browser {
                     .iter()
                     .find(|(key, _)| key == address.as_str())
                     .map_or(0, |(_, count)| *count);
+                let saved_page = saved.iter().any(|bookmark| bookmark.url == url);
+                let search = (!private_window() && !saved_page)
+                    .then(|| prefs.search_term(&address))
+                    .flatten();
+                let kind = if saved_page {
+                    autocomplete::Kind::Bookmark
+                } else if search.is_some() {
+                    autocomplete::Kind::Search
+                } else if prefs.shortcuts.iter().any(|shortcut| shortcut.url == url) {
+                    autocomplete::Kind::Shortcut
+                } else {
+                    autocomplete::Kind::History
+                };
                 entries.push(autocomplete::Entry {
                     url: address.into(),
-                    title,
+                    title: search.unwrap_or(title),
                     choices: count,
+                    kind,
                 });
             }
             completion.update(entries, prefs.suggestions);
         }
+    }
+    fn suggestion_tab_url(tab: &Tab) -> Option<Url> {
+        tab.restore_url.clone().or_else(|| url_drop::parse(&tab.state.address))
     }
     fn refresh_address_suggestions(&self, allow_inline: bool) {
         let Some(completion) = &self.completion else {
@@ -2070,9 +2103,21 @@ impl Browser {
         let prefix_len = input.encode_utf16().count() as u32;
         let selection = self.address.selection();
         let prefs = self.prefs.borrow();
+        let tabs: Vec<_> = self.tabs.borrow().iter().enumerate()
+            .filter(|(index, _)| *index != self.active.get())
+            .filter_map(|(_, tab)| {
+                let url = Self::suggestion_tab_url(tab)?;
+                let mut title = tab.button.text();
+                if title.is_empty() || title == "New tab" {
+                    title = url.host_str().unwrap_or(url.as_str()).into();
+                }
+                Some(autocomplete::Entry { url: url.into(), title, choices: 0, kind: autocomplete::Kind::Tab })
+            })
+            .collect();
         let fill = completion.suggest(
             &input,
             prefs.search_name(),
+            &tabs,
             prefs.suggestions,
             allow_inline && prefs.inline_completion && selection == (prefix_len..prefix_len),
         );
@@ -2158,6 +2203,12 @@ impl Browser {
             personalize::SHORTCUT_SETTINGS => return shortcuts::settings(self),
             personalize::SAVED_LOGINS => return logins::show(self),
             personalize::CLEAR_DATA => return self.clear_data(),
+            personalize::INSTALL_VPN => {
+                if let Err(error) = proxy_switch::install_vpn() {
+                    dialogs::info(&self.window, "Install 1-Click VPN", &error.to_string());
+                }
+                return;
+            }
             _ => {}
         }
         if i == personalize::REMOVE_THEME {
@@ -3027,9 +3078,9 @@ impl Browser {
             (
                 28,
                 if silentfox::proxy::enabled() {
-                    "Proxy on · Turn off"
+                    "VPN · Turn off"
                 } else {
-                    "Proxy off · Turn on"
+                    "VPN · Turn on"
                 }
                 .into(),
                 ready && !private_window(),
@@ -3042,6 +3093,9 @@ impl Browser {
             (3, "Manage extensions".into(), ready),
             (4, "Open address in lightweight reader".into(), ready),
         ];
+        if !proxy_switch::available() {
+            items.retain(|(id, _, _)| !matches!(id, 28 | 29));
+        }
         if (webpackages::bundled_enabled() || webpackages::active_ubo().is_some())
             && self.current_web().is_some_and(|w| w.full_ubo)
         {
@@ -3796,11 +3850,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         for (b, face) in [
                             (
                                 &a.proxy_button,
-                                chrome::Face::Proxy(if silentfox::proxy::enabled() {
-                                    "Proxy on"
-                                } else {
-                                    "Proxy"
-                                }),
+                                chrome::Face::Vpn(silentfox::proxy::enabled()),
                             ),
                             (&a.panel.add, chrome::Face::Action(&add_label)),
                             (&a.panel.submit, chrome::Face::CenteredAction("Search")),
@@ -4455,6 +4505,19 @@ fn run() -> Result<(), nwg::NwgError> {
             if windows.is_empty() || GetMessageW(&mut msg, 0, 0, 0) <= 0 {
                 break;
             }
+            if let Some(result) = proxy_switch::installed(&msg) {
+                match result {
+                    Ok(true) => {
+                        for window in &windows {
+                            window.app.resize();
+                            window.app.repaint_chrome();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => dialogs::info(&windows[0].app.window, "Install 1-Click VPN", &error.to_string()),
+                }
+                continue;
+            }
             if recovery::consume(&msg) {
                 if let Some(journal) = &mut journal {
                     let _ = journal.checkpoint(&windows);
@@ -4612,6 +4675,11 @@ fn run() -> Result<(), nwg::NwgError> {
             if IsDialogMessageW(root, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if (address_padding || (address_edit && msg.message == WM_LBUTTONUP))
+                && app.address.text().trim().is_empty()
+            {
+                app.refresh_address_suggestions(false);
             }
             if address_edit
                 && (matches!(
