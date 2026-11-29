@@ -6,6 +6,7 @@ pub struct Shortcut {
     pub name: String,
     pub url: String,
 }
+pub const MAX_HOME_SHORTCUTS: usize = 7; // The eighth slot is Add shortcut.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -25,6 +26,7 @@ pub struct Prefs {
     pub autofill: bool,
     pub passwords: bool,
     pub restore_sessions: bool,
+    pub rivatuner_compatibility: bool,
     pub keyboard: crate::shortcuts::Bindings,
     pub https_only: bool,
     pub isolate_sites: bool,
@@ -47,12 +49,11 @@ pub struct Prefs {
 }
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
 // Positions are stored in silentfox-settings.json. Append new providers to preserve saved choices.
-const ENGINES: [(&str, &str, &str); 5] = [
+const ENGINES: [(&str, &str, &str); 4] = [
     ("DuckDuckGo", "https://duckduckgo.com/", "q"),
     ("Google", "https://www.google.com/search", "q"),
     ("Bing", "https://www.bing.com/search", "q"),
     ("Yahoo", "https://search.yahoo.com/search", "p"),
-    ("Yandex", "https://yandex.com/search/", "text"),
 ];
 impl Default for Prefs {
     fn default() -> Self {
@@ -63,7 +64,7 @@ impl Default for Prefs {
             inline_completion: true,
             address_choices: Vec::new(),
             address_titles: Default::default(),
-            shortcut_rows: 2,
+            shortcut_rows: 1,
             bookmarks_bar: true,
             toolbar_folders: Vec::new(),
             search: 0,
@@ -73,6 +74,7 @@ impl Default for Prefs {
             autofill: false,
             passwords: false,
             restore_sessions: true,
+            rivatuner_compatibility: false,
             keyboard: Default::default(),
             https_only: false,
             isolate_sites: false,
@@ -110,7 +112,12 @@ impl Prefs {
     pub fn load(dir: &Path) -> io::Result<Self> {
         match fs::read(dir.join("silentfox-settings.json")) {
             Ok(bytes) => {
-                let p: Self = serde_json::from_slice(&bytes)?;
+                let mut p: Self = serde_json::from_slice(&bytes)?;
+                p.shortcut_rows = p.shortcut_rows.min(1);
+                if p.search == 4 {
+                    // Index four was Yandex in profiles saved before this change.
+                    p.search = Self::default().search;
+                }
                 if p.search >= ENGINES.len()
                     || p.zoom >= ZOOMS.len()
                     || p.appearance >= 3
@@ -118,7 +125,6 @@ impl Prefs {
                     || p.secure_dns > 2
                     || p.theme_library.len() > 64
                     || (p.toolbar_theme >= 3 && p.active_theme().is_none())
-                    || p.shortcut_rows > 4
                     || p.shortcuts.len() > 64
                     || p.home_url
                         .as_deref()
@@ -247,11 +253,13 @@ pub const ISOLATE_SITES: usize = 28;
 pub const DNS: usize = 29;
 pub const INSTALL_VPN: usize = 30;
 pub const SHOW_VPN: usize = 31;
-pub const LABELS: [&str; 32] = [
+pub const RIVATUNER: usize = 32;
+pub const CHOICE_SEPARATOR: &str = "   ·   ";
+pub const LABELS: [&str; 33] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
-    "Shortcut rows",
+    "Show shortcuts",
     "Recent sites in shortcuts",
     "Default search engine",
     "SilentFox Suggest",
@@ -280,10 +288,11 @@ pub const LABELS: [&str; 32] = [
     "DNS over HTTPS (native requests)",
     "Install 1-Click VPN",
     "VPN toolbar button",
+    "Allow RivaTuner compatibility",
 ];
-pub const GROUP: [usize; 32] = [
-    0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
-    0, 0, 3, 3, 3, 3, 3, 3, 3,
+pub const GROUP: [usize; 33] = [
+    0, 4, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
+    0, 0, 3, 3, 3, 3, 3, 3, 3, 0,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
@@ -307,13 +316,12 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
         HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "SilentFox Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };
-    format!("{label}   ·   {value}")
+    format!("{label}{CHOICE_SEPARATOR}{value}")
 }
 pub fn choices(i: usize) -> Vec<String> {
     match i {
         0 => ZOOMS.iter().map(|n| format!("{n}%")).collect(),
         1 => ["System", "Light", "Dark"].map(String::from).to_vec(),
-        3 => ["Off", "1", "2", "3", "4"].map(String::from).to_vec(),
         5 => ENGINES
             .iter()
             .map(|(name, _, _)| (*name).to_owned())
@@ -324,6 +332,7 @@ pub fn choices(i: usize) -> Vec<String> {
         7 => ["Basic", "Balanced", "Strict"].map(String::from).to_vec(),
         DNS => ["Use system DNS", "Cloudflare", "Google"].map(String::from).to_vec(),
         SHOW_VPN => ["Hide", "Show"].map(String::from).to_vec(),
+        RIVATUNER => ["Disabled", "Enabled"].map(String::from).to_vec(),
         _ => ["Off", "On"].map(String::from).to_vec(),
     }
 }
@@ -347,6 +356,7 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         ISOLATE_SITES => p.isolate_sites as usize,
         DNS => p.secure_dns,
         SHOW_VPN => p.show_vpn_button as usize,
+        RIVATUNER => p.rivatuner_compatibility as usize,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -355,7 +365,7 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         0 => p.zoom = v,
         1 => p.appearance = v,
         2 => p.bookmarks_bar = v != 0,
-        3 => p.shortcut_rows = v,
+        3 => p.shortcut_rows = v.min(1),
         4 => p.recent_tiles = v != 0,
         5 => p.search = v,
         6 => p.suggestions = v != 0,
@@ -370,6 +380,25 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         ISOLATE_SITES => p.isolate_sites = v != 0,
         DNS => p.secure_dns = v,
         SHOW_VPN => p.show_vpn_button = v != 0,
+        RIVATUNER => p.rivatuner_compatibility = v != 0,
         _ => p.blocked_permissions[i - 13] = v != 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rivatuner_defaults_to_disabled_and_saves_both_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(index(&Prefs::load(dir.path()).unwrap(), RIVATUNER), 0);
+    fs::write(dir.path().join("silentfox-settings.json"), "{}").unwrap();
+    let prefs = Prefs::load(dir.path()).unwrap();
+    assert_eq!(
+        field_caption(&prefs, RIVATUNER),
+        "Allow RivaTuner compatibility   ·   Disabled",
+    );
+    for value in [1, 0] {
+        Prefs::update(dir.path(), |prefs| set(prefs, RIVATUNER, value)).unwrap();
+        let prefs = Prefs::load(dir.path()).unwrap();
+        assert_eq!(index(&prefs, RIVATUNER), value);
     }
 }

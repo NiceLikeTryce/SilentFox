@@ -17,6 +17,9 @@ internal static class Installation
     private const string WarpDownload =
         "https://downloads.cloudflareclient.com/v1/download/windows/version/2026.8.2115.0";
     private const string WarpHash = "AB3138DBEBDF132AF076B5EBCB25B42345D29258ACB76267C3BD1F8CFEA57A53";
+    private const string WarpTransform = "Cloudflare-WARP-NoStartup.mst";
+    private const string StartupKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    private const string WarpStartupEntry = "CloudflareWARP";
     private const string WebView2Key =
         @"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 
@@ -58,7 +61,7 @@ internal static class Installation
         }
         finally
         {
-            foreach (string file in new[] { "Cloudflare-WARP.msi", "MicrosoftEdgeWebView2Setup.exe" })
+            foreach (string file in new[] { "Cloudflare-WARP.msi", WarpTransform, "MicrosoftEdgeWebView2Setup.exe" })
                 TryDelete(Path.Combine(work, file));
             try { Directory.Delete(work); }
             catch (IOException) { }
@@ -113,7 +116,14 @@ internal static class Installation
 
                 progress.Report("Installing Cloudflare WARP…");
                 string msiexec = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
-                int exit = RunInstaller(msiexec, "/i \"" + package + "\" /qn /norestart", true);
+                string transform = Path.Combine(work, WarpTransform);
+                Extract(WarpTransform, transform);
+                int exit;
+                using (var lockedTransform = new FileStream(transform, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    exit = RunInstaller(msiexec, "/i \"" + package + "\" /qn /norestart TRANSFORMS=\""
+                        + transform + "\" TRANSFORMSSECURE=1", true);
+                }
                 if (exit == 3010 || exit == 1641)
                     throw new InvalidOperationException("Restart Windows and run SilentFox Setup again to finish WARP.");
                 if (exit != 0 || !File.Exists(cli))
@@ -127,6 +137,7 @@ internal static class Installation
         bool unregistered = reason != null && reason.ContainsKey("RegistrationMissing");
         if (!unregistered && Equals(Field(ReadWarp(cli, "registration show"), "managed"), true))
             throw new InvalidOperationException("This PC uses a managed WARP profile. Choose Install browser only.");
+        DisableWarpGuiStartup(Path.Combine(Path.GetDirectoryName(cli), "Cloudflare WARP.exe"));
 
         var settings = WarpSettings(cli);
         if (Field(settings, "operation_mode") as string != "proxy")
@@ -155,6 +166,26 @@ internal static class Installation
             Thread.Sleep(900);
         } while (deadline.Elapsed < TimeSpan.FromSeconds(45));
         throw new InvalidOperationException("The WARP local proxy could not connect. Check your connection and retry.");
+    }
+
+    private static bool HasWarpGuiStartup(string gui)
+    {
+        using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (var key = machine.OpenSubKey(StartupKey))
+        {
+            string value = key == null ? null : key.GetValue(WarpStartupEntry) as string;
+            return value != null && string.Equals(value.Trim().Trim('"'), gui, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void DisableWarpGuiStartup(string gui)
+    {
+        if (!HasWarpGuiStartup(gui))
+            return;
+        string reg = Path.Combine(Environment.SystemDirectory, "reg.exe");
+        RunInstaller(reg, "delete \"HKLM\\" + StartupKey + "\" /v " + WarpStartupEntry + " /f /reg:64", true);
+        if (HasWarpGuiStartup(gui))
+            throw new InvalidOperationException("Setup could not turn off the Cloudflare window at Windows sign-in.");
     }
 
     private static int AvailablePort()

@@ -271,7 +271,6 @@ impl Gesture {
         let mut order: Vec<_> = app
             .tiles()
             .into_iter()
-            .take(24)
             .map(|tile| tile.url)
             .collect();
         if from >= order.len() || to >= order.len() {
@@ -280,7 +279,11 @@ impl Gesture {
         let moved = order.remove(from);
         order.insert(to, moved);
         let saved = std::env::current_exe().and_then(|path| {
-            Prefs::update(path.parent().unwrap(), |prefs| prefs.shortcut_order = order)
+            Prefs::update(path.parent().unwrap(), |prefs| {
+                prefs.shortcut_order.retain(|url| !order.contains(url));
+                order.append(&mut prefs.shortcut_order);
+                prefs.shortcut_order = order;
+            })
         });
         match saved {
             Ok(prefs) => {

@@ -35,14 +35,17 @@ pub enum Event {
     Ready(u64, Result<Rc<Tab>, String>),
     Listing(u64, Url),
     Changed(u64),
-    Favicon(u64),
+    Loading(u64),
+    Favicon(u64, Option<(Url, Rc<Bitmap>)>),
     DocumentReady(u64),
+    PageFocus(u64),
     InsecureNavigation(u64, u64, Url),
     Popup(
         u64,
         ICoreWebView2NewWindowRequestedEventArgs,
         ICoreWebView2Deferral,
     ),
+    OpenImage(u64, Url),
     Key(u64, crate::shortcuts::Action),
 }
 #[derive(Clone)]
@@ -68,6 +71,7 @@ pub struct Tab {
     favicon: Rc<RefCell<Option<Rc<Bitmap>>>>,
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
+    loading: Rc<Cell<Option<u64>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     shortcut_keys: Rc<RefCell<crate::shortcuts::Bindings>>,
     http: Rc<RefCell<HttpNavigation>>,
@@ -92,6 +96,75 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
     } else {
         String::new()
     }
+}
+
+unsafe fn image_context_menu(
+    core: &ICoreWebView2,
+    env: &ICoreWebView2Environment,
+    events: Rc<RefCell<Events>>,
+    id: u64,
+) -> windows::core::Result<()> {
+    let (Ok(core), Ok(env)) = (
+        core.cast::<ICoreWebView2_11>(),
+        env.cast::<ICoreWebView2Environment9>(),
+    ) else {
+        return Ok(());
+    };
+    let image = Rc::new(RefCell::new(None));
+    let selected_image = image.clone();
+    let item = env.CreateContextMenuItem(
+        windows::core::w!("Open Image in New Tab"),
+        None::<&IStream>,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    )?;
+    item.add_CustomItemSelected(
+        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            if let Some(url) = selected_image.borrow_mut().take() {
+                events.borrow().post(Event::OpenImage(id, url));
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )?;
+    core.add_ContextMenuRequested(
+        &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            image.borrow_mut().take();
+            let Some(args) = args else { return Ok(()) };
+            let target = args.ContextMenuTarget()?;
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE;
+            target.Kind(&mut kind)?;
+            if kind != COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE {
+                return Ok(());
+            }
+            let Some(url) = crate::url_drop::parse(&text(|p| target.SourceUri(p))) else {
+                return Ok(());
+            };
+            let items = args.MenuItems()?;
+            let mut count = 0;
+            items.Count(&mut count)?;
+            let mut index = count;
+            let mut replace = false;
+            for i in 0..count {
+                let old = items.GetValueAtIndex(i)?;
+                match text(|p| old.Name(p)).as_str() {
+                    "openImageInNewTab" | "openImageInNewWindow" => {
+                        index = i;
+                        replace = true;
+                        break;
+                    }
+                    "saveImageAs" => index = index.min(i),
+                    _ => {}
+                }
+            }
+            items.InsertValueAtIndex(index, &item)?;
+            *image.borrow_mut() = Some(url);
+            if replace {
+                items.RemoveValueAtIndex(index + 1)?;
+            }
+            Ok(())
+        })),
+        &mut 0,
+    )
 }
 
 fn decode_favicon(stream: &IStream) -> Option<Bitmap> {
@@ -179,6 +252,7 @@ unsafe fn wait_for_ubo(
         r#"if (location.href === {page}) {{
         const deadline = performance.now() + 8000;
         (function check() {{
+            if (window.silentfoxStopLoading) return;
             let ready = false;
             try {{ ready = !!chrome.extension.getBackgroundPage()?.µBlock?.supportStats?.allReadyAfter; }} catch {{}}
             if (ready || performance.now() >= deadline) location.replace({target});
@@ -198,6 +272,7 @@ struct Opening {
 }
 impl Opening {
     fn fail(&self, e: impl std::fmt::Display) {
+        crate::startup_timing::mark("webview_failed");
         self.events
             .post(Event::Ready(self.token, Err(e.to_string())))
     }
@@ -212,6 +287,7 @@ impl Opening {
             move |hr, controller| {
                 let result = (|| {
                     hr?;
+                    crate::startup_timing::mark("controller_ready");
 
                     let controller = controller.ok_or_else(|| {
                         windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
@@ -233,6 +309,7 @@ impl Opening {
                         favicon: Default::default(),
                         options_url: Default::default(),
                         ubo_start: Default::default(),
+                        loading: Default::default(),
                         permission_blocks: Default::default(),
                         shortcut_keys: Default::default(),
                         http: Default::default(),
@@ -341,82 +418,117 @@ impl Opening {
         tab: Tab,
         loaded: Option<Option<String>>,
     ) -> windows::core::Result<()> {
-        if crate::private_window()
-            || !self.package.exists()
-            || crate::webpackages::bundled_removed()
-        {
-            let managed = if crate::private_window() {
-                None
-            } else {
-                crate::webpackages::active_ubo()
-            };
-            return self.finish(tab, managed);
+        if crate::private_window() {
+            return self.finish(tab, None);
         }
         if let Some(Some(id)) = loaded {
             return self.finish(tab, Some(id));
         }
+        let bundled = self.package.is_dir() && !crate::webpackages::bundled_removed();
+        let (folder, enabled) = if bundled {
+            (self.package.clone(), crate::webpackages::bundled_enabled())
+        } else if let Some(folder) = crate::webpackages::managed_ubo() {
+            (folder, true)
+        } else {
+            return self.finish(tab, None);
+        };
         unsafe {
-            let profile = tab
+            let Ok(profile) = tab
                 .core
-                .cast::<ICoreWebView2_13>()?
-                .Profile()?
-                .cast::<ICoreWebView2Profile7>()?;
+                .cast::<ICoreWebView2_13>()
+                .and_then(|core| core.Profile())
+                .and_then(|profile| profile.cast::<ICoreWebView2Profile7>())
+            else {
+                return self.finish(tab, None);
+            };
+            // Extensions are registered per WebView2 profile, including the separate VPN profile.
+            let pending = Rc::new(RefCell::new(Some(tab)));
+            let continuation = pending.clone();
             let request = self.clone();
             let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
                 move |hr, extension| {
-                    let result = (|| {
-                        hr?;
-                        let ext = extension.ok_or_else(|| {
-                            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-                        })?;
-                        let mut enabled = BOOL::default();
-                        ext.IsEnabled(&mut enabled)?;
-                        if text(|p| ext.Name(p)) != "uBlock Origin" {
-                            return Err(windows::core::Error::new(
-                                windows::Win32::Foundation::E_FAIL,
-                                "uBlock Origin could not be enabled",
-                            ));
-                        }
-                        let id = Some(text(|p| ext.Id(p)));
-                        let want = crate::webpackages::bundled_enabled();
-                        if enabled.as_bool() != want {
-                            let open = request.clone();
-                            ext.Enable(
-                                want,
-                                &BrowserExtensionEnableCompletedHandler::create(Box::new(
-                                    move |hr| {
-                                        if let Err(e) = hr.and_then(|_| open.finish(tab, id)) {
-                                            open.fail(e)
-                                        }
-                                        Ok(())
-                                    },
-                                )),
-                            )
-                        } else {
-                            request.finish(tab, id)
-                        }
-                    })();
-                    if let Err(e) = result {
-                        request.fail(e)
+                    let Some(tab) = continuation.borrow_mut().take() else {
+                        return Ok(());
+                    };
+                    let extension = extension
+                        .filter(|_| hr.is_ok())
+                        .filter(|ext| text(|p| ext.Name(p)) == "uBlock Origin");
+                    if let Err(error) = request.finish_ubo(tab, extension, enabled) {
+                        request.fail(error);
                     }
                     Ok(())
                 },
             ));
-            profile.AddBrowserExtension(&HSTRING::from(self.package.as_os_str()), &handler)
+            if profile.AddBrowserExtension(&HSTRING::from(folder.as_os_str()), &handler).is_err() {
+                if let Some(tab) = pending.borrow_mut().take() {
+                    return self.finish(tab, None);
+                }
+            }
+            Ok(())
         }
     }
+    fn finish_ubo(
+        self: &Rc<Self>,
+        tab: Tab,
+        extension: Option<ICoreWebView2BrowserExtension>,
+        enabled: bool,
+    ) -> windows::core::Result<()> {
+        let Some(ext) = extension else { return self.finish(tab, None) };
+        let id = text(|p| unsafe { ext.Id(p) });
+        let mut active = BOOL::default();
+        if id.is_empty() || unsafe { ext.IsEnabled(&mut active) }.is_err() {
+            return self.finish(tab, None);
+        }
+        if active.as_bool() == enabled {
+            return self.finish(tab, Some(id));
+        }
+        let pending = Rc::new(RefCell::new(Some(tab)));
+        let continuation = pending.clone();
+        let request = self.clone();
+        let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
+            if let Some(tab) = continuation.borrow_mut().take() {
+                if let Err(error) = request.finish(tab, hr.is_ok().then_some(id)) {
+                    request.fail(error);
+                }
+            }
+            Ok(())
+        }));
+        if unsafe { ext.Enable(enabled, &handler) }.is_err() {
+            if let Some(tab) = pending.borrow_mut().take() {
+                return self.finish(tab, None);
+            }
+        }
+        Ok(())
+    }
     fn finish(&self, mut tab: Tab, id: Option<String>) -> windows::core::Result<()> {
-        tab.full_ubo = id.is_some();
-        tab.youtube_startup_check = id.is_some()
+        crate::startup_timing::mark("extensions_ready");
+        tab.full_ubo = id.is_some()
             && (!self.package.exists()
                 || crate::webpackages::bundled_removed()
                 || crate::webpackages::bundled_enabled());
+        tab.youtube_startup_check = tab.full_ubo;
         tab.extension_id = id;
         unsafe {
             tab.configure(self.addons.clone())?;
         }
 
-        self.events.post(Event::Ready(self.token, Ok(Rc::new(tab))));
+        let tab = Rc::new(tab);
+        let ready = tab.clone();
+        let events = self.events.clone();
+        let token = self.token;
+        let registered = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
+            events.post(Event::Ready(token, Ok(ready.clone())));
+            crate::startup_timing::mark("tab_ready");
+            Ok(())
+        }));
+        if unsafe {
+            tab.core.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(include_str!("scrollbar.js")),
+                &registered,
+            )
+        }.is_err() {
+            self.events.post(Event::Ready(self.token, Ok(tab)));
+        }
         Ok(())
     }
 }
@@ -426,6 +538,9 @@ fn environment_options() -> ICoreWebView2EnvironmentOptions {
         options.set_is_custom_crash_reporting_enabled(true);
         options.set_are_browser_extensions_enabled(true);
         let mut arguments = silentfox::proxy::webview_arguments().unwrap_or_default();
+        if crate::motion::enabled() {
+            arguments.push_str(" --enable-smooth-scrolling");
+        }
         if BLOCK_THIRD_PARTY_COOKIES.get() == Some(&true) {
             arguments.push_str(" --enable-features=ForceThirdPartyCookieBlocking,ThirdPartyStoragePartitioning --test-third-party-cookie-phaseout");
         }
@@ -436,69 +551,6 @@ fn environment_options() -> ICoreWebView2EnvironmentOptions {
     options.into()
 }
 
-// The runtime loader can block inside its first Create call, even though it accepts a
-// completion handler. Prime it on a short-lived STA. Only the result crosses threads;
-// controllers and the environment used by live tabs always belong to the window STA.
-pub fn prime_runtime(
-    folder: std::path::PathBuf,
-    done: mpsc::Sender<Result<(), String>>,
-    notice: native_windows_gui::NoticeSender,
-) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("SilentFox WebView startup".into())
-        .spawn(move || {
-            let status = prime_on_sta(&folder);
-
-            if done.send(status).is_ok() {
-                notice.notice()
-            }
-        })
-        .map(|_| ())
-}
-fn prime_on_sta(folder: &Path) -> Result<(), String> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage,
-    };
-    unsafe {
-        result(CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok())?;
-
-        let status = (|| {
-            let completion = Rc::new(RefCell::new(None));
-            let output = completion.clone();
-            let handler =
-                CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
-                    *output.borrow_mut() = Some(result(hr).and_then(|_| {
-                        env.map(|_| ())
-                            .ok_or_else(|| "No WebView2 environment was returned.".to_string())
-                    }));
-                    Ok(())
-                }));
-
-            result(CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                &HSTRING::from(folder.as_os_str()),
-                &environment_options(),
-                &handler,
-            ))?;
-
-            let mut msg = std::mem::zeroed();
-            loop {
-                if let Some(status) = completion.borrow_mut().take() {
-                    return status;
-                }
-                if GetMessageW(&mut msg, 0, 0, 0) <= 0 {
-                    return Err("WebView2 startup was interrupted.".into());
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        })();
-
-        CoUninitialize();
-        status
-    }
-}
 const SURFACE_COLOR: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
     A: 255,
     R: 36,
@@ -527,10 +579,12 @@ impl Tab {
             request.clone().controller(env, Some(id))
         } else {
             unsafe {
+                crate::startup_timing::mark("runtime_requested");
                 let options = environment_options();
                 let open = request.clone();
                 let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                     move |hr, env| {
+                        crate::startup_timing::mark("environment_ready");
                         let result = hr
                             .and_then(|_| {
                                 env.ok_or_else(|| {
@@ -568,6 +622,7 @@ impl Tab {
             s.SetIsGeneralAutofillEnabled(false)?;
         }
         let mut token = 0;
+        image_context_menu(core, &self.env, events.clone(), id)?;
         self.track_favicon();
         let blocks = self.permission_blocks.clone();
         core.add_PermissionRequested(
@@ -612,12 +667,31 @@ impl Tab {
                 }
             }
         };
+        let focus_ready = {
+            let signal = events.clone();
+            let last = Cell::new(None);
+            move |navigation| {
+                if last.replace(Some(navigation)) != Some(navigation) {
+                    signal.borrow().post(Event::PageFocus(id));
+                }
+            }
+        };
+        let focus_ready = Rc::new(focus_ready);
         if let Ok(web) = core.cast::<ICoreWebView2_2>() {
             let present = present.clone();
+            let loading = self.loading.clone();
+            let focus_ready = focus_ready.clone();
             web.add_DOMContentLoaded(
-                &DOMContentLoadedEventHandler::create(Box::new(move |v, _| {
+                &DOMContentLoadedEventHandler::create(Box::new(move |v, args| {
                     if let Some(v) = v {
-                        present(&v)
+                        present(&v);
+                    }
+                    if let Some(args) = args {
+                        let mut navigation = 0;
+                        args.NavigationId(&mut navigation)?;
+                        if loading.get() == Some(navigation) {
+                            focus_ready(navigation);
+                        }
                     }
                     Ok(())
                 })),
@@ -625,8 +699,19 @@ impl Tab {
             )?;
         }
         let startup = self.ubo_start.clone();
+        let loading = self.loading.clone();
+        let signal = events.clone();
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |v, args| {
+                let mut navigation = 0;
+                if let Some(args) = &args {
+                    args.NavigationId(&mut navigation)?;
+                }
+                let current = loading.get() == Some(navigation);
+                if current {
+                    loading.set(None);
+                    signal.borrow().post(Event::Loading(id));
+                }
                 if let Some(v) = v {
                     let source = text(|p| v.Source(p));
                     let gate = startup
@@ -646,6 +731,15 @@ impl Tab {
                         return Ok(());
                     }
                     present(&v);
+                    if current {
+                        let mut success = BOOL::default();
+                        if let Some(args) = &args {
+                            args.IsSuccess(&mut success)?;
+                        }
+                        if success.as_bool() {
+                            focus_ready(navigation);
+                        }
+                    }
                     if https(&source).is_some_and(|u| {
                         u.host_str() == Some("addons.mozilla.org") && u.port().is_none()
                     }) {
@@ -658,8 +752,24 @@ impl Tab {
             &mut token,
         )?;
         let signal = events.clone();
+        let committed_source = Rc::new(RefCell::new(None));
+        let source_at_change = committed_source.clone();
         core.add_SourceChanged(
-            &SourceChangedEventHandler::create(Box::new(move |_, _| {
+            &SourceChangedEventHandler::create(Box::new(move |view, args| {
+                if let Some(view) = view {
+                    let source = crate::url_drop::parse(&text(|p| view.Source(p)));
+                    let prior = source_at_change.replace(source.clone());
+                    let mut new_document = BOOL::default();
+                    if let Some(args) = args {
+                        args.IsNewDocument(&mut new_document)?;
+                        if !new_document.as_bool() && source.zip(prior).is_some_and(|(url, prior)| {
+                            url.host_str().is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com"))
+                                && (url.path(), url.query()) != (prior.path(), prior.query())
+                        }) {
+                            signal.borrow().post(Event::PageFocus(id));
+                        }
+                    }
+                }
                 signal.borrow().post(Event::Changed(id));
                 Ok(())
             })),
@@ -687,11 +797,17 @@ impl Tab {
         let options_url = self.options_url.clone();
         let startup = self.ubo_start.clone();
         let http_navigation = self.http.clone();
+        let loading = self.loading.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let action_events = events.clone();
                 move |v, a| {
                     if let Some(a) = a {
+                        let mut navigation_id = 0;
+                        a.NavigationId(&mut navigation_id)?;
+                        if loading.replace(Some(navigation_id)) != Some(navigation_id) {
+                            action_events.borrow().post(Event::Loading(id));
+                        }
                         let s = text(|p| a.Uri(p));
                         if startup
                             .borrow()
@@ -733,8 +849,6 @@ impl Tab {
                                 a.SetCancel(true)?;
                                 return Ok(());
                             }
-                            let mut navigation_id = 0;
-                            a.NavigationId(&mut navigation_id)?;
                             let allowed = retry_url.as_ref() == Some(&address);
                             let retry = if allowed { None } else { step };
                             if retry.is_some() {
@@ -827,13 +941,13 @@ impl Tab {
         )?;
         let native_filtering = !self.full_ubo;
         core.AddWebResourceRequestedFilter(
-            if native_filtering {
-                windows::core::w!("*")
-            } else {
-                windows::core::w!("http://*")
-            },
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            windows::core::w!("http://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         )?;
+        if native_filtering {
+            core.AddWebResourceRequestedFilter(
+                windows::core::w!("https://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )?;
+        }
         let env = self.env.clone();
         let http = self.http.clone();
         core.add_WebResourceRequested(
@@ -894,8 +1008,18 @@ impl Tab {
                     }
                     let blocked = native_filtering
                         && address.is_some_and(|u| {
-                            let src = crate::url_drop::parse(&text(|p| v.Source(p)))
-                                .unwrap_or_else(|| u.clone());
+                            let f = addons.borrow();
+                            if f.host_blocked(&u) {
+                                return true;
+                            }
+                            let source = committed_source.borrow();
+                            let fallback;
+                            let src = if let Some(src) = source.as_ref() {
+                                src
+                            } else {
+                                fallback = crate::url_drop::parse(&text(|p| v.Source(p)));
+                                fallback.as_ref().unwrap_or(&u)
+                            };
                             let kind = match context {
                                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
                                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
@@ -907,8 +1031,7 @@ impl Tab {
                                 | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
                                 _ => "other",
                             };
-                            let f = addons.borrow();
-                            f.host_blocked(&u) || f.network_blocked(&u, &src, kind)
+                            f.network_blocked(&u, src, kind)
                         });
                     if blocked {
                         let denied = env.CreateWebResourceResponse(
@@ -945,18 +1068,19 @@ impl Tab {
             revision.set(current);
             if text(|p| unsafe { core.FaviconUri(p) }).is_empty() {
                 if favicon.borrow_mut().take().is_some() {
-                    events.borrow().post(Event::Favicon(id));
+                    events.borrow().post(Event::Favicon(id, None));
                 }
                 return Ok(());
             }
             let favicon = favicon.clone();
             let events = events.clone();
             let revision = revision.clone();
+            let source = crate::url_drop::parse(&text(|p| unsafe { core.Source(p) }));
             let callback = GetFaviconCompletedHandler::create(Box::new(move |status, stream| {
                 if revision.get() == current {
-                    let icon = status.ok().and(stream).as_ref().and_then(decode_favicon);
-                    favicon.replace(icon.map(Rc::new));
-                    events.borrow().post(Event::Favicon(id));
+                    let icon = status.ok().and(stream).as_ref().and_then(decode_favicon).map(Rc::new);
+                    favicon.replace(icon.clone());
+                    events.borrow().post(Event::Favicon(id, source.clone().zip(icon)));
                 }
                 Ok(())
             }));
@@ -968,11 +1092,6 @@ impl Tab {
 
     pub fn favicon(&self) -> Option<Rc<Bitmap>> {
         self.favicon.borrow().clone()
-    }
-
-    pub fn browser_process(&self) -> Option<u32> {
-        let mut pid = 0;
-        (unsafe { self.core.BrowserProcessId(&mut pid) }.is_ok() && pid != 0).then_some(pid)
     }
 
     pub fn move_to_window(&self, parent: isize, events: &Events) -> Result<(), String> {
@@ -1021,6 +1140,21 @@ impl Tab {
             }
         }
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
+    }
+    pub fn is_loading(&self) -> bool {
+        self.loading.get().is_some() || self.ubo_start.borrow().is_some()
+    }
+    pub fn stop_loading(&self) {
+        let startup = self.ubo_start.borrow_mut().take();
+        self.loading.set(None);
+        self.http.borrow_mut().visit.take();
+        unsafe {
+            if startup.is_some() {
+                let script = HSTRING::from("window.silentfoxStopLoading = true");
+                let _ = self.core.ExecuteScript(&script, None);
+            }
+            let _ = self.core.Stop();
+        }
     }
     pub(super) fn fill_login(&self, login: &crate::logins::Login) -> Result<(), &'static str> {
         let source = unsafe { text(|value| self.core.Source(value)) };
@@ -1228,6 +1362,20 @@ impl Tab {
     }
     pub fn is_presentable(&self) -> bool {
         self.presentable.get()
+    }
+    pub fn focus_page(&self) {
+        if !self.is_presentable() || self.ubo_start.borrow().is_some() {
+            return;
+        }
+        let source = text(|value| unsafe { self.core.Source(value) });
+        if !matches!(Url::parse(&source).ok().as_ref().map(Url::scheme), Some("http" | "https")) {
+            return;
+        }
+        unsafe {
+            if self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC).is_ok() {
+                let _ = self.core.ExecuteScript(&HSTRING::from(include_str!("page-focus.js")), None);
+            }
+        }
     }
     pub fn visible(&self, show: bool) {
         unsafe {

@@ -1,13 +1,14 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use silentfox::proxy;
-use std::{fs, io, io::Write, os::windows::process::CommandExt, path::PathBuf, process::Command};
+use std::{fs, io, os::windows::process::CommandExt, path::PathBuf, process::Command};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::*,
 };
 
 const RESUME: &str = "--resume-silentfox-proxy";
+pub(super) const VPN_WINDOW: &str = "--vpn-window";
 const VPN_INSTALLED: u32 = WM_APP + 0x75;
 
 thread_local! {
@@ -55,7 +56,7 @@ pub(super) fn installed(msg: &MSG) -> Option<io::Result<bool>> {
     })
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub(super) struct Session {
     proxy_enabled: bool,
     host: u32,
@@ -72,6 +73,14 @@ pub(super) struct SavedWindow {
 
 fn directory() -> io::Result<PathBuf> {
     Ok(std::env::current_exe()?.parent().unwrap().to_owned())
+}
+
+pub(super) fn web_profile() -> io::Result<PathBuf> {
+    Ok(directory()?.join(if proxy::enabled() {
+        "silentfox-vpn-web-profile"
+    } else {
+        "silentfox-web-profile"
+    }))
 }
 
 pub(super) fn configure(app: &Browser) -> io::Result<()> {
@@ -110,6 +119,12 @@ pub(super) fn request(app: &Browser) -> io::Result<()> {
             "Change the proxy from a regular SilentFox window.",
         ));
     }
+    if proxy::enabled() {
+        unsafe {
+            PostMessageW(app.window.handle.hwnd().unwrap() as _, WM_CLOSE, 0, 0);
+        }
+        return Ok(());
+    }
     let folder = directory()?;
     let mut config = proxy::Config::load(&folder)?;
     if config.address().is_none() {
@@ -119,9 +134,9 @@ pub(super) fn request(app: &Browser) -> io::Result<()> {
         config.set_address(address);
         config.save(&folder)?;
     }
-    config.enabled = !proxy::enabled();
+    config.enabled = true;
     config.check_enable()?;
-    app.proxy_restart.replace(Some(config));
+    Command::new(std::env::current_exe()?).arg(VPN_WINDOW).spawn()?;
     Ok(())
 }
 
@@ -163,63 +178,18 @@ fn warp_proxy() -> io::Result<Option<String>> {
     Ok(Some(format!("http://127.0.0.1:{port}")))
 }
 
-pub(super) fn restart(config: proxy::Config, windows: &[BrowserWindow]) -> io::Result<()> {
-    let exe = std::env::current_exe()?;
-    let host = std::process::id();
-    if profile_migration::is_running(&exe, host) {
-        return Err(io::Error::other(
-            "Close other SilentFox sessions before switching the browser proxy.",
-        ));
-    }
-    let mut web_processes = Vec::new();
-    let mut saved = Vec::new();
-    for window in windows {
-        let app = &window.app;
-        let tabs = app.tabs.borrow();
-        for web in tabs
-            .iter()
-            .filter_map(|tab| tab.web.clone())
-            .chain(app.warm_web.borrow().clone())
-            .chain(app.outgoing_web.borrow().clone())
-        {
-            if let Some(pid) = web.browser_process() {
-                if !web_processes.contains(&pid) {
-                    web_processes.push(pid);
-                }
-            }
-        }
-        drop(tabs);
-        saved.push(SavedWindow::capture(app));
-    }
-    let session = Session {
-        proxy_enabled: config.enabled,
-        host,
-        web_processes,
-        windows: saved,
-    };
-    let mut file = tempfile::Builder::new()
-        .prefix("silentfox-proxy-reopen-")
-        .suffix(".json")
-        .tempfile_in(exe.parent().unwrap())?;
-    serde_json::to_writer(&mut file, &session)?;
-    file.flush()?;
-    let path = file.into_temp_path().keep().map_err(|error| error.error)?;
-    if let Err(error) = Command::new(&exe).args([RESUME]).arg(&path).spawn() {
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(())
-}
-
 pub(super) fn startup() -> io::Result<Option<Session>> {
     let folder = directory()?;
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(RESUME)) {
-        let config = proxy::Config::load(&folder)?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().map(std::ffi::OsString::as_os_str) != Some(std::ffi::OsStr::new(RESUME)) {
+        let mut config = proxy::Config::load(&folder)?;
+        config.enabled = args.any(|arg| arg == VPN_WINDOW);
         proxy::initialize(&config)?;
         AVAILABLE.set(config.toolbar_available());
         return Ok(None);
     }
+    // An older running copy can hand its tabs to this executable during an update.
+    args.next();
     let path = PathBuf::from(
         args.next()
             .ok_or_else(|| io::Error::other("Missing proxy restart data."))?,
@@ -247,7 +217,6 @@ pub(super) fn startup() -> io::Result<Option<Session>> {
     config.enabled = session.proxy_enabled && config.toolbar_available();
     proxy::initialize(&config)?;
     AVAILABLE.set(config.toolbar_available());
-    config.save(&folder)?;
     fs::remove_file(path)?;
     Ok(Some(session))
 }
@@ -326,7 +295,7 @@ impl SavedWindow {
             }
             let mut tabs = app.tabs.borrow_mut();
             let tab = &mut tabs[index];
-            tab.state.title = "SilentFox".into();
+            tab.state.title = browser_name().into();
             let (screen, manager, label) = match url.as_str() {
                 "about:preferences" => (Screen::Settings, false, "Settings"),
                 "about:addons" => (Screen::Web, true, "Extensions"),
@@ -344,7 +313,7 @@ impl SavedWindow {
             tab.screen = screen;
             tab.manager = manager;
             tab.state.address = url;
-            tab.state.title = format!("{label} — SilentFox");
+            tab.state.title = format!("{label} — {}", browser_name());
             tab.button.set_text(label);
         }
         let active = self.active.min(app.tabs.borrow().len() - 1);

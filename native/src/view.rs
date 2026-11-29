@@ -1,6 +1,9 @@
 use silentfox::document::{Page, Style};
 use silentfox::styling::Alignment;
-use std::mem::{size_of, zeroed};
+use std::{
+    mem::{size_of, zeroed},
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT, SIZE},
     Graphics::Gdi::*,
@@ -8,7 +11,24 @@ use windows_sys::Win32::{
 };
 
 const FLAGS: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+const SCROLL_DURATION: Duration = Duration::from_millis(150);
 pub const LOADING_STEP_MS: u32 = 240;
+
+struct ScrollMotion {
+    from: i32,
+    target: i32,
+    start: Instant,
+}
+
+impl ScrollMotion {
+    fn position(&self, now: Instant) -> (i32, bool) {
+        let progress =
+            now.saturating_duration_since(self.start).as_secs_f32() / SCROLL_DURATION.as_secs_f32();
+        let blend = crate::motion::ease(progress);
+        let position = self.from + ((self.target - self.from) as f32 * blend).round() as i32;
+        (position, progress < 1.0)
+    }
+}
 
 pub unsafe fn loading_area(hwnd: HWND) -> RECT {
     let mut client: RECT = zeroed();
@@ -31,6 +51,8 @@ pub struct View {
     width: i32,
     height: i32,
     pub offset: i32,
+    scroll_motion: Option<ScrollMotion>,
+    wheel_remainder: i64,
     regular: HFONT,
     heading: HFONT,
     bold: HFONT,
@@ -62,6 +84,8 @@ impl View {
             width: -1,
             height: 0,
             offset: 0,
+            scroll_motion: None,
+            wheel_remainder: 0,
             regular: font(-18, 400),
             heading: font(-25, 600),
             bold: font(-18, 650),
@@ -69,14 +93,15 @@ impl View {
         }
     }
     pub fn replace(&mut self, page: Page) {
-        self.pending_main = page.main_start;
         self.page = page;
         self.rows.clear();
         self.width = -1;
-        self.offset = 0;
+        self.restore_offset(0);
+        self.pending_main = self.page.main_start;
     }
     pub fn restore_offset(&mut self, offset: i32) {
         self.pending_main = None;
+        self.stop_scrolling();
         self.offset = offset;
     }
     fn font(&self, index: usize) -> HFONT {
@@ -89,10 +114,81 @@ impl View {
         }
     }
     pub fn scroll(&mut self, delta: i32, visible: i32) {
+        self.stop_scrolling();
+        self.scroll_now(delta, visible);
+    }
+
+    fn scroll_now(&mut self, delta: i32, visible: i32) {
         self.offset = self
             .offset
             .saturating_add(delta)
             .clamp(0, (self.height - visible).max(0));
+    }
+
+    pub fn stop_scrolling(&mut self) {
+        self.scroll_motion = None;
+        self.wheel_remainder = 0;
+    }
+
+    pub fn wheel_scroll(&mut self, wheel: i32, visible: i32, animate: bool, now: Instant) -> bool {
+        let mut lines = 3u32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                (&mut lines as *mut u32).cast(),
+                0,
+            );
+        }
+        let pixels = if lines == u32::MAX {
+            visible
+        } else {
+            (i64::from(lines) * 24).min(i32::MAX as i64) as i32
+        };
+        let units = self.wheel_remainder - i64::from(wheel) * i64::from(pixels);
+        let delta = (units / 120).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        self.wheel_remainder = units % 120;
+        if delta == 0 {
+            return self.scroll_motion.is_some();
+        }
+        if !animate || wheel.unsigned_abs() < 120 || wheel % 120 != 0 {
+            self.scroll_motion = None;
+            self.scroll_now(delta, visible);
+            return false;
+        }
+        self.smooth_scroll(delta, visible, now)
+    }
+
+    fn smooth_scroll(&mut self, delta: i32, visible: i32, now: Instant) -> bool {
+        self.advance_scroll(visible, now);
+        let destination = self
+            .scroll_motion
+            .as_ref()
+            .filter(|motion| (motion.target - self.offset).signum() == delta.signum())
+            .map_or(self.offset, |motion| motion.target);
+        let target = destination
+            .saturating_add(delta)
+            .clamp(0, (self.height - visible).max(0));
+        self.scroll_motion = (target != self.offset).then_some(ScrollMotion {
+            from: self.offset,
+            target,
+            start: now,
+        });
+        self.scroll_motion.is_some()
+    }
+
+    pub fn advance_scroll(&mut self, visible: i32, now: Instant) -> bool {
+        let Some(motion) = &self.scroll_motion else {
+            return false;
+        };
+        let max = (self.height - visible).max(0);
+        let (position, active) = motion.position(now);
+        self.offset = position.clamp(0, max);
+        let active = active && motion.target.clamp(0, max) != self.offset;
+        if !active {
+            self.scroll_motion = None;
+        }
+        active
     }
     pub fn link(&self, x: i32, y: i32) -> Option<Style> {
         let margin = self.margin(self.width);
@@ -151,18 +247,27 @@ impl View {
         let mut ps: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         if dc == 0 {
+            EndPaint(hwnd, &ps);
             return;
         }
         let mut client: RECT = zeroed();
         GetClientRect(hwnd, &mut client);
+        crate::chrome::buffered(dc, ps.rcPaint, |buffer| {
+            self.paint_content(hwnd, buffer, client, ps.rcPaint);
+        });
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn paint_content(&mut self, hwnd: HWND, dc: HDC, client: RECT, invalid: RECT) {
         let margin = self.margin(client.right);
         let background = self.page.background.unwrap_or(if self.page.catalog {
             0x001a1715
         } else {
             0x00242424
         });
+        crate::scrollbar::set_background(hwnd, background);
         let brush = CreateSolidBrush(background);
-        FillRect(dc, &ps.rcPaint, brush);
+        FillRect(dc, &invalid, brush);
         DeleteObject(brush);
         let saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -198,7 +303,7 @@ impl View {
                 self.offset = row.top;
             }
         }
-        self.scroll(0, client.bottom);
+        self.scroll_now(0, client.bottom);
         let start = self.rows.partition_point(|r| r.bottom <= self.offset);
         for i in start..self.rows.len() {
             let row = &self.rows[i];
@@ -223,9 +328,8 @@ impl View {
             );
             SetTextColor(
                 dc,
-                if (silentfox::styling::brightness(ink)
-                    - silentfox::styling::brightness(surface))
-                .abs()
+                if (silentfox::styling::brightness(ink) - silentfox::styling::brightness(surface))
+                    .abs()
                     < 60
                 {
                     fallback
@@ -310,7 +414,6 @@ impl View {
         }
         SetScrollInfo(hwnd, SB_VERT, &info, 1);
         RestoreDC(dc, saved);
-        EndPaint(hwnd, &ps);
     }
 }
 impl Drop for View {
@@ -321,4 +424,22 @@ impl Drop for View {
             DeleteObject(self.bold);
         }
     }
+}
+
+#[test]
+fn wheel_animation_accumulates_and_can_reverse_immediately() {
+    let mut view = View::new();
+    view.height = 1000;
+    let start = Instant::now();
+    assert!(view.smooth_scroll(72, 100, start));
+    let halfway = start + Duration::from_millis(75);
+    assert!(view.advance_scroll(100, halfway));
+    assert!(view.offset > 0 && view.offset < 72);
+    assert!(view.smooth_scroll(72, 100, halfway));
+    assert_eq!(view.scroll_motion.as_ref().unwrap().target, 144);
+    let position = view.offset;
+    assert!(view.smooth_scroll(-24, 100, halfway));
+    assert_eq!(view.scroll_motion.as_ref().unwrap().target, position - 24);
+    assert!(!view.advance_scroll(100, halfway + SCROLL_DURATION));
+    assert_eq!(view.offset, position - 24);
 }

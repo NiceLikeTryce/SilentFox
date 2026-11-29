@@ -58,6 +58,22 @@ pub struct Packages {
     pub entries: Vec<Entry>,
     pub base: Addons,
 }
+pub fn load_startup(root: &Path) -> (Packages, Addons, Vec<String>) {
+    let mut packages = Packages::new(root.join("silentfox-extensions"));
+    let mut errors = Vec::new();
+    let pack = root.join("silentfox-filters");
+    if pack.exists() {
+        if let Err(error) = packages.base.load_filter_pack(&pack) {
+            errors.push(format!("Community filters could not load. {error}"));
+        }
+    }
+    let addons = packages.refresh().unwrap_or_else(|error| {
+        errors.push(error);
+        packages.base.clone()
+    });
+    crate::startup_timing::mark("filters_loaded");
+    (packages, addons, errors)
+}
 pub fn metadata(path: &Path) -> Result<(String, String, String), String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     if f.metadata().map_err(|e| e.to_string())?.len() > 16 << 20 {

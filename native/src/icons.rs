@@ -42,12 +42,12 @@ pub enum Icon {
     Go,
     Translate,
     Reload,
+    StopLoading,
     Home,
     Extensions,
     Folder,
     Globe,
     Search,
-    Tabs,
     Star,
     Saved,
     Close,
@@ -71,11 +71,6 @@ impl Icon {
                 C(5.6, 18., 2., 14.4, 2., 10.), C(2., 5.6, 5.6, 2., 10., 2.),
                 C(14.4, 2., 18., 5.6, 18., 10.), Z,
                 M(16., 16.), L(22., 22.),
-            ],
-            Self::Tabs => &[
-                M(6., 5.), L(21., 5.), L(21., 17.), L(6., 17.), Z,
-                M(2.5, 8.5), L(2.5, 20.5), L(17.5, 20.5),
-                M(6., 8.5), L(21., 8.5),
             ],
             Self::Go => &[
                 M(2.8, 10.9), L(16.5, 10.9), L(11.7, 6.1),
@@ -178,7 +173,9 @@ impl Icon {
                 L(8.6, 8.65),
                 Z,
             ],
-            Self::Close | Self::CloseWindow => &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)],
+            Self::Close | Self::CloseWindow | Self::StopLoading => {
+                &[M(6., 6.), L(18., 18.), M(18., 6.), L(6., 18.)]
+            }
             Self::Plus => &[M(5., 12.), L(19., 12.), M(12., 5.), L(12., 19.)],
             Self::Pencil => &[
                 M(3., 21.),
@@ -195,6 +192,14 @@ impl Icon {
         }
     }
     pub unsafe fn paint(self, dc: HDC, r: RECT, color: u32) -> bool {
+        self.paint_aligned(dc, r, color, false)
+    }
+
+    pub unsafe fn paint_centered(self, dc: HDC, r: RECT, color: u32) -> bool {
+        self.paint_aligned(dc, r, color, true)
+    }
+
+    unsafe fn paint_aligned(self, dc: HDC, r: RECT, color: u32, centered: bool) -> bool {
         let mut g = ptr::null_mut();
         if GdipCreateFromHDC(dc, &mut g) != 0 {
             return false;
@@ -219,7 +224,7 @@ impl Icon {
             } else {
                 36.
             };
-        let x = if leading {
+        let x = if leading && !centered {
             r.left as f32 + 6. * scale
         } else {
             (r.left + r.right) as f32 / 2. - 12. * scale

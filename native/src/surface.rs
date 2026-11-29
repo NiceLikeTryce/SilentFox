@@ -40,7 +40,7 @@ pub struct Surface {
 
 fn settings_column(width: i32, sidebar: i32) -> (i32, i32) {
     let available = (width - sidebar).max(1);
-    let column = (available - 32).clamp(90, 540);
+    let column = (available - 32).clamp(90, 600);
     let left = sidebar + ((available - column) / 2).max(8);
     (left, left + column)
 }
@@ -65,7 +65,6 @@ fn saved_engine_matches_the_address_hint_and_search_destination() {
         ("Google", "www.google.com", "q"),
         ("Bing", "www.bing.com", "q"),
         ("Yahoo", "search.yahoo.com", "p"),
-        ("Yandex", "yandex.com", "text"),
     ]
     .into_iter()
     .enumerate()
@@ -85,6 +84,39 @@ fn saved_engine_matches_the_address_hint_and_search_destination() {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn shortcuts_keep_the_add_button_at_the_right_of_a_full_row() {
+    nwg::init().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(profile.path().join("silentfox-settings.json"), r#"{"shortcut_rows":4}"#)
+        .unwrap();
+    let prefs = Prefs::load(profile.path()).unwrap();
+    assert_eq!(prefs.shortcut_rows, 1);
+    let mut window = nwg::Window::default();
+    nwg::Window::builder()
+        .position((-10000, -10000))
+        .size((500, 480))
+        .build(&mut window)
+        .unwrap();
+    let surface = Surface::new(&window).unwrap();
+    let tiles = vec![prefs.shortcuts[0].clone(); MAX_HOME_SHORTCUTS + 2];
+    surface.layout(Screen::Home, 480, 400, 0, &prefs, &tiles);
+    surface.reveal_native_page();
+    let buttons = surface.tiles.borrow();
+    assert_eq!(buttons.len(), 7);
+    assert!(buttons.iter().all(|button| button.visible()));
+    let y = buttons[0].position().1;
+    assert!(buttons.iter().all(|button| button.position().1 == y));
+    assert!(buttons[0].position().0 >= 0);
+    let last = buttons.last().unwrap();
+    assert!(surface.add.visible());
+    assert_eq!(surface.add.position().1, y);
+    assert!(surface.add.position().0 > last.position().0 + last.size().0 as i32);
+    assert!(surface.add.position().0 + surface.add.size().0 as i32 <= 480);
+}
+
 impl Surface {
     pub fn new(w: &nwg::Window) -> Result<Self, nwg::NwgError> {
         let mut native_page = nwg::ExternCanvas::default();
@@ -115,7 +147,7 @@ impl Surface {
             settings_offset: Cell::new(0),
             max_offset: Cell::new(0),
             tiles: RefCell::new(
-                (0..24)
+                (0..MAX_HOME_SHORTCUTS)
                     .map(|_| chrome::shortcut_button(parent, "Shortcut"))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
@@ -129,7 +161,7 @@ impl Surface {
             search_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
-            import: chrome::button(parent, "Import browser data…")?,
+            import: chrome::button(parent, "Import browser data")?,
         })
     }
     pub fn layout(&self, screen: Screen, w: i32, h: i32, top: i32, p: &Prefs, tiles: &[Shortcut]) {
@@ -171,44 +203,37 @@ impl Surface {
                 *background = (p.home_background.clone(), image);
             }
         }
-        let columns = ((w - 32) / 104).clamp(1, 8) as usize;
         let brand_y = ((h - top) * 16 / 100).clamp(46, 151);
         self.brand_y.set(brand_y);
         let y = brand_y + 132;
         self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
         let buttons = self.tiles.borrow();
-        let cap = (columns * p.shortcut_rows).min(buttons.len());
-        let n = tiles.len().min(cap);
-        let total = n + usize::from(n < cap);
-        let tile_position = |i: usize| {
-            let row = i / columns;
-            let count = (total - row * columns).min(columns) as i32;
-            let column = (i % columns) as i32;
-            (
-                (w - count * 104) / 2 + column * 104 + 2,
-                y + row as i32 * (chrome::SHORTCUT_HEIGHT as i32 + 4),
-            )
-        };
+        let n = tiles.len().min(buttons.len());
+        let total = (n + 1) as i32;
+        let gap = 4;
+        let tile_width = ((w - 24 - (total - 1) * gap) / total)
+            .clamp(1, chrome::SHORTCUT_WIDTH as i32);
+        let left = (w - total * tile_width - (total - 1) * gap) / 2;
+        let tile_left = |i: usize| left + i as i32 * (tile_width + gap);
+        let show_shortcuts = home && p.shortcut_rows != 0;
         for (i, b) in buttons.iter().enumerate() {
-            let on = home && i < n;
+            let on = show_shortcuts && i < n;
             if on {
                 let s = &tiles[i];
                 if b.text() != s.name {
                     b.set_text(&s.name);
                 }
-                let (x, y) = tile_position(i);
-                b.set_position(x, y);
-                b.set_size(chrome::SHORTCUT_WIDTH, chrome::SHORTCUT_HEIGHT);
+                b.set_position(tile_left(i), y);
+                b.set_size(tile_width as u32, chrome::SHORTCUT_HEIGHT);
             }
             b.set_visible(on);
         }
-        self.add.set_visible(home && n < cap);
-        if home && n < cap {
-            let (x, y) = tile_position(n);
-            self.add.set_position(x, y);
+        self.add.set_visible(show_shortcuts);
+        if show_shortcuts {
+            self.add.set_position(tile_left(n), y);
             self.add
-                .set_size(chrome::SHORTCUT_WIDTH, chrome::SHORTCUT_HEIGHT);
+                .set_size(tile_width as u32, chrome::SHORTCUT_HEIGHT);
         }
         let nav = settings_sidebar(w);
         let (left, right) = settings_column(w, nav);
@@ -253,8 +278,17 @@ impl Surface {
         self.settings_offset.set(offset);
         let mut position = 0usize;
         let mut row = 0;
-        let fields = [INSTALL_VPN, SHOW_VPN].into_iter()
-            .chain((0..self.fields.len()).filter(|&index| !matches!(index, INSTALL_VPN | SHOW_VPN)));
+        let fields = [INSTALL_VPN, SHOW_VPN].into_iter().chain(
+            (0..self.fields.len())
+                .filter(|&index| !matches!(index, INSTALL_VPN | SHOW_VPN))
+                .map(|index| match index {
+                    SHORTCUT_SETTINGS => RIVATUNER,
+                    RIVATUNER => SHORTCUT_SETTINGS,
+                    _ => index,
+                }),
+        );
+        let field_width = (right - left).max(90) as u32;
+        let action_width = field_width.min(192);
         for i in fields {
             let b = &self.fields[i];
             let matched = matches(i);
@@ -268,8 +302,13 @@ impl Surface {
                 if i == REMOVE_THEME {
                     b.set_enabled(p.active_theme().is_some());
                 }
-                b.set_position(left, 62 + row * 41);
-                b.set_size((right - left).max(90) as _, 35);
+                if i == SHORTCUT_SETTINGS {
+                    b.set_position(left, 65 + row * 41);
+                    b.set_size(action_width, 34);
+                } else {
+                    b.set_position(left, 62 + row * 41);
+                    b.set_size(field_width, 35);
+                }
                 row += 1;
             }
         }
@@ -277,7 +316,7 @@ impl Surface {
             .set_visible(import && (offset..offset + available).contains(&position));
         if settings {
             self.import.set_position(left, 65 + row * 41);
-            self.import.set_size(192, 34);
+            self.import.set_size(action_width, 34);
         }
     }
     pub fn reveal_native_page(&self) {
@@ -398,7 +437,8 @@ impl Surface {
         }
     }
     unsafe fn paint_contents(&self, dc: isize, r: RECT, w: u32) {
-        let palette = crate::theme::current();
+        let settings = self.screen.get() == Screen::Settings;
+        let palette = if settings { chrome::settings_palette() } else { crate::theme::current() };
         let home = self.screen.get() == Screen::Home;
         if home {
             self.paint_home_background(dc, r, r);
@@ -408,14 +448,9 @@ impl Surface {
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         if let Some(search) = self.search_rect(px) {
-            chrome::capsule(
-                dc,
-                search.left,
-                search.top,
-                search.right - search.left,
-                search.bottom - search.top,
-                chrome::edit_background(),
-            );
+            chrome::rounded_fill(dc, (search.left as f32, search.top as f32,
+                (search.right - search.left) as f32, (search.bottom - search.top) as f32),
+                Some(px(12) as f32), palette.field, 255);
         }
         if home {
             self.paint_brand(dc, r.right, px(self.brand_y.get()), px(68), px(15), px(38));
@@ -456,16 +491,8 @@ impl Surface {
             SelectObject(dc, old);
             DeleteObject(f);
         };
-        if self.screen.get() == Screen::Settings {
+        if settings {
             let nav = settings_sidebar(w as i32);
-            chrome::fill(
-                dc,
-                &RECT {
-                    right: px(nav),
-                    ..r
-                },
-                crate::theme::mix(palette.panel, palette.panel_ink, 5),
-            );
             title("Settings", 16, nav);
             title(
                 if self.filter.text().is_empty() {

@@ -1,11 +1,19 @@
-use std::{cell::RefCell, cmp::Reverse, mem::zeroed, ptr, sync::OnceLock};
+use crate::{home_page::Bitmap, icons::Icon};
+use std::{
+    cell::RefCell, cmp::Reverse, collections::VecDeque, mem::zeroed, ptr, rc::Rc, sync::OnceLock,
+};
+use url::{Origin, Url};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::*,
-    UI::WindowsAndMessaging::*,
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
 pub const ACCEPT: u32 = WM_APP + 0x51;
+const EDIT_FOCUS: usize = 0x4650;
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressSuggestions");
 const ROW: i32 = 35;
 const EDGE: i32 = 5;
@@ -19,7 +27,7 @@ pub struct Entry {
     pub kind: Kind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Tab,
     Bookmark,
@@ -32,14 +40,21 @@ pub enum Kind {
 pub enum Choice {
     Site(String),
     Search(String),
-    SwitchTab(String),
 }
 
 struct Row {
     label: String,
     detail: String,
     choice: Choice,
-    icon: crate::icons::Icon,
+    favicon: Option<Rc<Bitmap>>,
+}
+impl Row {
+    fn site(&self) -> Option<&str> {
+        match &self.choice {
+            Choice::Site(url) => Some(url),
+            Choice::Search(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,9 +88,11 @@ impl Popup {
 pub struct Completion {
     owner: HWND,
     anchor: HWND,
+    edit: HWND,
     window: HWND,
     popup: Box<RefCell<Popup>>,
     entries: RefCell<Vec<Entry>>,
+    recent_icons: RefCell<VecDeque<(Origin, Rc<Bitmap>)>>,
 }
 
 fn compact(url: &str) -> &str {
@@ -84,15 +101,26 @@ fn compact(url: &str) -> &str {
 }
 
 fn match_rank(url: &str, title: &str, query: &str) -> Option<u8> {
-    if compact(url).starts_with(query) {
+    let address = compact(url.strip_prefix("http://").unwrap_or(url));
+    let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+    if !query.is_empty() && (host == query || address.trim_end_matches('/') == query) {
         Some(0)
-    } else if query
-        .split_whitespace()
-        .all(|part| url.contains(part) || title.contains(part))
-    {
+    } else if !address.is_empty() && address.starts_with(query) {
         Some(1)
+    } else if title.starts_with(query) {
+        Some(2)
     } else {
-        None
+        let words = || {
+            address.split(|c: char| !c.is_alphanumeric())
+                .chain(title.split(|c: char| !c.is_alphanumeric()))
+        };
+        if query.split_whitespace().all(|part| words().any(|word| word.starts_with(part))) {
+            Some(3)
+        } else if query.split_whitespace().all(|part| address.contains(part) || title.contains(part)) {
+            Some(4)
+        } else {
+            None
+        }
     }
 }
 
@@ -100,6 +128,7 @@ fn inline_url(url: &str, input: &str) -> Option<String> {
     if input.contains(char::is_whitespace) || compact(input).is_empty() {
         return None;
     }
+    let url = url.split(['?', '#']).next()?;
     let no_scheme = url.strip_prefix("https://").unwrap_or(url);
     let requested = input.to_ascii_lowercase();
     [compact(url), no_scheme, url].into_iter().find_map(|form| {
@@ -148,12 +177,17 @@ impl Completion {
                 module,
                 (&*popup as *const RefCell<Popup>).cast(),
             );
+            if window != 0 {
+                SetWindowSubclass(edit, Some(edit_proc), EDIT_FOCUS, window as usize);
+            }
             (window != 0).then_some(Self {
                 owner,
                 anchor,
+                edit,
                 window,
                 popup,
                 entries: Default::default(),
+                recent_icons: Default::default(),
             })
         }
     }
@@ -176,8 +210,11 @@ impl Completion {
         tabs: &[Entry],
         show: bool,
         inline: bool,
+        cached_icon: impl Fn(&str) -> Option<Rc<Bitmap>>,
     ) -> Option<String> {
-        let query = compact(input.trim()).to_lowercase();
+        let typed = input.trim();
+        let lowercase = typed.to_lowercase();
+        let query = compact(lowercase.strip_prefix("http://").unwrap_or(&lowercase));
         if !show && !inline {
             self.hide();
             return None;
@@ -188,89 +225,95 @@ impl Completion {
             .chain(entries.iter())
             .enumerate()
             .filter_map(|(i, e)| {
-                match_rank(&e.url.to_lowercase(), &e.title.to_lowercase(), &query)
-                    .map(|rank| (rank, e.kind, Reverse(e.choices), i, e))
+                let title = e.title.to_lowercase();
+                if query.is_empty() {
+                    let priority = match e.kind {
+                        Kind::Shortcut => 0,
+                        Kind::History => 1,
+                        Kind::Bookmark => 2,
+                        Kind::Tab => 3,
+                        Kind::Search => return None,
+                    };
+                    Some((priority, Reverse(e.choices), i, e))
+                } else {
+                    let url = if e.kind == Kind::Search { String::new() } else { e.url.to_lowercase() };
+                    match_rank(&url, &title, query)
+                        .map(|rank| (rank, Reverse(e.choices), i, e))
+                }
             })
             .collect();
-        ranked
-            .sort_unstable_by_key(|&(rank, kind, choices, index, _)| (rank, kind, choices, index));
+        ranked.sort_unstable_by_key(|&(rank, choices, index, _)| (rank, choices, index));
         let fill = inline
             .then(|| {
                 ranked
                     .iter()
-                    .filter(|(_, kind, ..)| *kind != Kind::Search)
+                    .filter(|(.., entry)| entry.kind != Kind::Search)
                     .find_map(|(.., entry)| inline_url(&entry.url, input))
             })
             .flatten();
         if !show {
             return fill;
         }
-        use crate::icons::Icon;
-        let primary = !query.is_empty();
+        let primary = !typed.is_empty();
+        let mut seen = std::collections::HashSet::new();
+        let mut search_terms = std::collections::HashSet::new();
         let mut rows = Vec::new();
         if primary {
-            let typed = input.trim();
             let address = fill.as_deref().unwrap_or(typed);
             let site = (!address.contains(char::is_whitespace)
                 && (address.contains(['.', '/', ':']) || address == "localhost"))
                 .then(|| silentfox::web_destination(address, None).ok())
                 .flatten();
             rows.push(match site {
-                Some(url) => Row {
-                    label: address.into(),
-                    detail: "Visit".into(),
-                    choice: Choice::Site(url.into()),
-                    icon: Icon::Globe,
-                },
+                Some(url) => {
+                    let url = url.to_string();
+                    seen.insert(url.clone());
+                    Row {
+                        label: address.into(),
+                        detail: "Visit".into(),
+                        choice: Choice::Site(url),
+                        favicon: None,
+                    }
+                }
                 None => Row {
                     label: typed.into(),
                     detail: format!("Search with {engine}"),
                     choice: Choice::Search(typed.into()),
-                    icon: Icon::Search,
+                    favicon: None,
                 },
             });
         }
-        let mut seen = std::collections::HashSet::new();
-        for (_, _, _, _, entry) in ranked {
+        for (.., entry) in ranked {
             if rows.len() == LIMIT {
                 break;
             }
-            if !seen.insert(&entry.url) {
+            if !seen.insert(entry.url.clone()) {
                 continue;
             }
-            let (detail, choice, icon) = match entry.kind {
-                Kind::Tab => (
-                    format!("Switch to Tab — {}", compact(&entry.url)),
-                    Choice::SwitchTab(entry.url.clone()),
-                    Icon::Tabs,
-                ),
-                Kind::Search if entry.title.eq_ignore_ascii_case(input.trim()) => continue,
+            let (detail, choice) = match entry.kind {
+                Kind::Search if entry.title.to_lowercase() == lowercase
+                    || !search_terms.insert(entry.title.to_lowercase()) => continue,
                 Kind::Search => (
                     format!("Search with {engine}"),
                     Choice::Search(entry.title.clone()),
-                    Icon::Search,
                 ),
-                other => (
+                _ => (
                     compact(&entry.url).to_owned(),
                     Choice::Site(entry.url.clone()),
-                    if other == Kind::Bookmark {
-                        Icon::Saved
-                    } else {
-                        Icon::Globe
-                    },
                 ),
             };
             rows.push(Row {
                 label: entry.title.clone(),
                 detail,
                 choice,
-                icon,
+                favicon: None,
             });
         }
         if rows.is_empty() {
             self.hide();
             return fill;
         }
+        self.apply_icons(&mut rows, cached_icon);
         let font = self.popup.borrow().font;
         self.popup.replace(Popup {
             rows,
@@ -283,6 +326,38 @@ impl Completion {
             InvalidateRect(self.window, ptr::null(), 0);
         }
         fill
+    }
+
+    pub fn remember_favicon(&self, url: &Url, icon: Rc<Bitmap>) {
+        let origin = url.origin();
+        let mut recent = self.recent_icons.borrow_mut();
+        recent.retain(|(site, _)| *site != origin);
+        recent.push_front((origin, icon));
+        recent.truncate(128);
+    }
+
+    fn apply_icons(&self, rows: &mut [Row], cached_icon: impl Fn(&str) -> Option<Rc<Bitmap>>) {
+        let recent = self.recent_icons.borrow();
+        for row in rows {
+            row.favicon = row.site().and_then(|url| {
+                let origin = Url::parse(url).ok()?.origin();
+                recent
+                    .iter()
+                    .find(|(site, _)| *site == origin)
+                    .map(|(_, icon)| icon.clone())
+                    .or_else(|| cached_icon(url))
+            });
+        }
+    }
+
+    pub fn refresh_icons(&self, cached_icon: impl Fn(&str) -> Option<Rc<Bitmap>>) {
+        let mut popup = self.popup.borrow_mut();
+        if !popup.rows.is_empty() {
+            self.apply_icons(&mut popup.rows, cached_icon);
+            unsafe {
+                InvalidateRect(self.window, ptr::null(), 0);
+            }
+        }
     }
 
     pub fn reposition(&self) {
@@ -312,13 +387,23 @@ impl Completion {
                     y = anchor.top - height - 2;
                 }
             }
-            SetWindowPos(self.window, HWND_TOP, x, y, width, height, SWP_NOACTIVATE);
-            let region = dropdown_region(width, height);
-            if region != 0 && SetWindowRgn(self.window, region, 1) == 0 {
-                DeleteObject(region);
+            let opening = IsWindowVisible(self.window) == 0;
+            if opening {
+                crate::menu_window::stage_popup(self.window);
             }
-            if IsWindowVisible(self.window) == 0 {
-                crate::motion::show_popup(self.window, false);
+            let mut previous: RECT = zeroed();
+            if GetWindowRect(self.window, &mut previous) == 0
+                || (previous.right - previous.left, previous.bottom - previous.top) != (width, height)
+            {
+                let region = dropdown_region(width, height);
+                if region != 0 && SetWindowRgn(self.window, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+            }
+            SetWindowPos(self.window, HWND_TOP, x, y, width, height,
+                SWP_NOACTIVATE | if opening { SWP_SHOWWINDOW } else { 0 });
+            if opening {
+                crate::menu_window::reveal_popup(self.window);
             }
         }
     }
@@ -369,21 +454,35 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         unsafe {
+            RemoveWindowSubclass(self.edit, Some(edit_proc), EDIT_FOCUS);
             DestroyWindow(self.window);
         }
     }
 }
 
+unsafe extern "system" fn edit_proc(
+    edit: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    popup: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(edit, Some(edit_proc), id);
+    } else if message == WM_KILLFOCUS {
+        let popup = popup as HWND;
+        let state = GetWindowLongPtrW(popup, GWLP_USERDATA) as *const RefCell<Popup>;
+        if let Some(state) = state.as_ref() {
+            state.borrow_mut().rows.clear();
+            ShowWindow(popup, SW_HIDE);
+        }
+    }
+    DefSubclassProc(edit, message, w, l)
+}
+
 unsafe fn dropdown_region(width: i32, height: i32) -> HRGN {
-    let edge = CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18);
-    let top = CreateRectRgn(0, 0, width, 12);
-    if edge != 0 && top != 0 {
-        CombineRgn(edge, edge, top, RGN_OR);
-    }
-    if top != 0 {
-        DeleteObject(top);
-    }
-    edge
+    CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18)
 }
 
 unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -515,16 +614,31 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 palette.panel_ink
             };
             let detail = if selected { 0x00723b13 } else { url_ink };
-            row.icon.paint(
-                dc,
-                RECT {
-                    left: 8,
-                    top: y + 2,
-                    right: 31,
-                    bottom: y + ROW - 2,
-                },
-                detail,
-            );
+            let slot = RECT {
+                left: 10,
+                top: y + 2,
+                right: 28,
+                bottom: y + ROW - 2,
+            };
+            if !row.favicon.as_ref().is_some_and(|icon| {
+                let top = y + (ROW - 18) / 2;
+                icon.paint_icon(
+                    dc,
+                    RECT {
+                        left: slot.left,
+                        top,
+                        right: slot.right,
+                        bottom: top + 18,
+                    },
+                )
+            }) {
+                let icon = if row.site().is_some() {
+                    Icon::Globe
+                } else {
+                    Icon::Search
+                };
+                icon.paint_centered(dc, slot, detail);
+            }
             let write = |text: &[u16], left: i32, right: i32, color| {
                 SetTextColor(dc, color);
                 DrawTextW(
@@ -554,13 +668,6 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 detail,
             );
         }
-        let region = dropdown_region(bounds.right, bounds.bottom);
-        if region != 0 {
-            let brush = CreateSolidBrush(colors(22));
-            FrameRgn(dc, region, brush, 1, 1);
-            DeleteObject(brush);
-            DeleteObject(region);
-        }
     });
 }
 
@@ -574,7 +681,7 @@ mod tests {
             label: "Test".into(),
             detail: "Test result".into(),
             choice: Choice::Search("Test".into()),
-            icon: crate::icons::Icon::Search,
+            favicon: None,
         };
         let popup = Popup {
             rows: vec![row(), row()],
@@ -587,15 +694,86 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_has_square_top_and_rounded_bottom() {
+    fn prefers_domain_and_word_matches_and_completes_paths_without_query_data() {
+        assert_eq!(match_rank("https://www.example.com/help", "support", "example.com"), Some(0));
+        assert_eq!(match_rank("https://example.com/help", "silentfox guide", "fox help"), Some(4));
+        assert_eq!(match_rank("https://example.com/help", "silentfox guide", "silent help"), Some(3));
+        assert_eq!(match_rank("", "a remembered search", "google"), None);
+        assert_eq!(inline_url("https://example.com/docs/start?q=1#topic", "ex"), Some("example.com/".into()));
+        assert_eq!(inline_url("https://example.com/docs/start?q=1#topic", "example.com/do"), Some("example.com/docs/".into()));
+        assert_eq!(inline_url("https://example.com/?q=1", "example.com/?"), None);
+    }
+
+    #[test]
+    fn dropdown_has_rounded_corners_on_all_sides() {
         unsafe {
             let region = dropdown_region(200, 100);
             assert_ne!(region, 0);
-            assert_ne!(PtInRegion(region, 0, 0), 0);
+            assert_eq!(PtInRegion(region, 0, 0), 0);
+            assert_eq!(PtInRegion(region, 199, 0), 0);
+            assert_ne!(PtInRegion(region, 100, 0), 0);
             assert_eq!(PtInRegion(region, 0, 99), 0);
             assert_eq!(PtInRegion(region, 199, 99), 0);
             assert_ne!(PtInRegion(region, 100, 99), 0);
             DeleteObject(region);
         }
+    }
+
+    #[test]
+    fn losing_address_focus_dismisses_highlighted_suggestions() {
+        use native_windows_gui as nwg;
+        nwg::init().unwrap();
+        let mut owner = nwg::Window::default();
+        nwg::Window::builder()
+            .position((-10000, -10000))
+            .size((480, 220))
+            .build(&mut owner)
+            .unwrap();
+        let mut edit = nwg::TextInput::default();
+        nwg::TextInput::builder()
+            .parent(&owner)
+            .size((240, 24))
+            .build(&mut edit)
+            .unwrap();
+        let edit_hwnd = edit.handle.hwnd().unwrap() as HWND;
+        let completion =
+            Completion::new(owner.handle.hwnd().unwrap() as HWND, edit_hwnd, edit_hwnd).unwrap();
+        let icon = Rc::new(Bitmap::silentfox_logo().unwrap());
+        completion.remember_favicon(&Url::parse("https://example.com/").unwrap(), icon.clone());
+        completion.update(
+            vec![Entry {
+                url: "https://example.com/bookmark".into(),
+                title: "Example".into(),
+                choices: 0,
+                kind: Kind::Bookmark,
+            }],
+            true,
+        );
+        completion.suggest("Example", "Search", &[], true, false, |_| None);
+        {
+            let popup = completion.popup.borrow();
+            assert!(popup.rows[0].favicon.is_none());
+            assert!(Rc::ptr_eq(popup.rows[1].favicon.as_ref().unwrap(), &icon));
+        }
+        assert!(completion.step(true));
+        assert!(completion.selected().is_some());
+        unsafe {
+            SendMessageW(edit_hwnd, WM_KILLFOCUS, 0, 0);
+        }
+        assert!(completion.selected().is_none());
+        assert!(!completion.hide());
+        let tab = Entry {
+            url: "https://example.com/bookmark".into(),
+            title: "Different page title".into(),
+            choices: 0,
+            kind: Kind::Tab,
+        };
+        completion.suggest("example.com/bookmark", "Search", &[tab], true, false, |_| None);
+        assert_eq!(completion.popup.borrow().rows.len(), 1);
+        assert_eq!(completion.popup.borrow().rows[0].detail, "Visit");
+        assert!(completion.selected().is_none());
+        assert!(completion.step(true));
+        assert!(matches!(completion.selected(), Some(Choice::Site(url))
+            if url == "https://example.com/bookmark"));
     }
 }

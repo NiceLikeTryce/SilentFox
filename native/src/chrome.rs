@@ -8,7 +8,7 @@ use windows_sys::Win32::{
             SetWindowTheme, DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, MEASUREITEMSTRUCT,
             ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_MENU,
         },
-        Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -392,6 +392,35 @@ fn style_edit_as(edit: &nwg::TextInput, margin: usize, style: EditStyle) {
 pub fn edit_background() -> u32 {
     white_text_background(crate::theme::current().field)
 }
+pub(super) fn settings_palette() -> crate::theme::Palette {
+    use crate::theme::{mix, Palette};
+    let theme = crate::theme::current();
+    let selected = mix(theme.panel, theme.panel_ink, 12);
+    let accent = relative_luminance(theme.accent);
+    let background = relative_luminance(selected);
+    let selected_ink = if (accent.max(background) + 0.05) / (accent.min(background) + 0.05) >= 4.5 {
+        theme.accent
+    } else {
+        theme.panel_ink
+    };
+    Palette {
+        toolbar: mix(theme.panel, theme.panel_ink, 6),
+        field: mix(theme.panel, theme.panel_ink, 9),
+        ink: theme.panel_ink,
+        field_ink: theme.panel_ink,
+        selected,
+        selected_ink,
+        ..theme
+    }
+}
+
+pub(super) unsafe fn settings_edit_color(dc: HDC) -> HBRUSH {
+    let palette = settings_palette();
+    SetTextColor(dc, palette.field_ink);
+    SetBkColor(dc, palette.field);
+    SetDCBrushColor(dc, palette.field);
+    GetStockObject(DC_BRUSH)
+}
 fn address_background() -> u32 {
     let palette = crate::theme::current();
     crate::theme::mix(palette.toolbar, palette.field, 50)
@@ -648,7 +677,8 @@ unsafe fn print_edit(hwnd: HWND, dc: HDC, flags: LPARAM) {
 }
 unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> bool {
     let length = GetWindowTextLengthW(hwnd).clamp(0, 8192);
-    if length != 0 && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd {
+    let focused = GetFocus() == hwnd;
+    if length != 0 && focused {
         return false;
     }
     let mut text = vec![
@@ -659,15 +689,15 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
             length as usize + 1
         }
     ];
-    if length == 0 {
+    if length != 0 {
+        GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+    } else if !focused || style != EditStyle::CenteredHint as usize {
         SendMessageW(
             hwnd,
             windows_sys::Win32::UI::Controls::EM_GETCUEBANNER,
             text.as_mut_ptr() as _,
             text.len() as _,
         );
-    } else {
-        GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
     }
     let mut paint = zeroed();
     let dc = if message == WM_PAINT {
@@ -700,6 +730,8 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
             crate::theme::mix(address_background(), address_ink(), 75)
         } else if style == EditStyle::Blended as usize {
             address_ink()
+        } else if style == EditStyle::CenteredHint as usize {
+            settings_palette().field_ink
         } else {
             0x00ffffff
         },
@@ -726,6 +758,77 @@ unsafe fn draw_edit_text(hwnd: HWND, message: u32, w: WPARAM, style: usize) -> b
         EndPaint(hwnd, &paint);
     }
     true
+}
+
+unsafe fn center_empty_caret(hwnd: HWND) {
+    if GetFocus() != hwnd || GetWindowTextLengthW(hwnd) != 0 {
+        return;
+    }
+    let mut caret: POINT = zeroed();
+    let mut bounds: RECT = zeroed();
+    if GetCaretPos(&mut caret) != 0 && GetClientRect(hwnd, &mut bounds) != 0 {
+        SetCaretPos((bounds.left + bounds.right) / 2, caret.y);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_search_centers_an_empty_caret_and_hides_the_focused_cue() {
+    nwg::init().unwrap();
+    let mut owner = nwg::Window::default();
+    nwg::Window::builder()
+        .position((-10000, -10000))
+        .size((340, 160))
+        .build(&mut owner)
+        .unwrap();
+    let paint = nwg::bind_raw_event_handler(&owner.handle, 0x10071, |_, msg, w, _| {
+        (msg == WM_CTLCOLOREDIT).then(|| unsafe { crate::paint_edit(w as isize) })
+    }).unwrap();
+    let mut edit = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(&owner)
+        .size((220, 30))
+        .placeholder_text(Some("Find in Settings"))
+        .build(&mut edit)
+        .unwrap();
+    style_centered_edit(&edit, 9);
+    unsafe {
+        let hwnd = edit.handle.hwnd().unwrap() as HWND;
+        let owner_hwnd = owner.handle.hwnd().unwrap() as HWND;
+        let mut bounds: RECT = zeroed();
+        GetClientRect(hwnd, &mut bounds);
+        let screen = GetDC(hwnd);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, bounds.right, bounds.bottom);
+        let previous = SelectObject(dc, bitmap);
+        let contrast = || {
+            SendMessageW(hwnd, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+            let background = GetPixel(dc, 1, 1);
+            (0..bounds.bottom)
+                .any(|y| (0..bounds.right).any(|x| GetPixel(dc, x, y) != background))
+        };
+        let centered = || {
+            let mut caret: POINT = zeroed();
+            assert_ne!(GetCaretPos(&mut caret), 0);
+            assert_eq!(caret.x, bounds.right / 2);
+        };
+        SetFocus(owner_hwnd);
+        assert!(contrast());
+        SetFocus(hwnd);
+        assert_eq!(GetFocus(), hwnd);
+        centered();
+        assert!(!contrast());
+        SendMessageW(hwnd, WM_CHAR, 'x' as usize, 1);
+        assert_eq!(edit.text(), "x");
+        SendMessageW(hwnd, WM_CHAR, 8, 1);
+        assert!(edit.text().is_empty());
+        centered();
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(hwnd, screen);
+    }
+    nwg::unbind_raw_event_handler(&paint).unwrap();
 }
 
 const ADDRESS_CARET_TIMER: usize = 0xC0CA;
@@ -776,6 +879,7 @@ unsafe extern "system" fn flat_edit(
 ) -> LRESULT {
     let blended = style == EditStyle::Blended as usize;
     let history_search = style == EditStyle::HistorySearch as usize;
+    let center_caret = style == EditStyle::CenteredHint as usize;
     let custom_caret = blended || history_search;
     let caret_offset = if history_search { 1 } else { 2 };
     match message {
@@ -803,6 +907,9 @@ unsafe extern "system" fn flat_edit(
             let result = DefSubclassProc(hwnd, message, w, l);
             if custom_caret && message == WM_SETFOCUS {
                 restart_edit_caret(hwnd, caret_offset);
+            }
+            if center_caret && message == WM_SETFOCUS {
+                center_empty_caret(hwnd);
             }
             edit_margins(hwnd);
             InvalidateRect(hwnd, ptr::null(), 0);
@@ -843,6 +950,11 @@ unsafe extern "system" fn flat_edit(
             0
         }
         WM_PAINT | WM_PRINTCLIENT if draw_edit_text(hwnd, message, w, style) => 0,
+        WM_SIZE | WM_MOUSEMOVE if center_caret && (message == WM_SIZE || w & 1 != 0) => {
+            let result = DefSubclassProc(hwnd, message, w, l);
+            center_empty_caret(hwnd);
+            result
+        }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
             if custom_caret && (message != WM_MOUSEMOVE || w & 1 != 0) && IsWindowVisible(hwnd) != 0 =>
         {
@@ -873,6 +985,9 @@ unsafe extern "system" fn flat_edit(
             if custom_caret {
                 restart_edit_caret(hwnd, caret_offset);
             }
+            if center_caret {
+                center_empty_caret(hwnd);
+            }
             // Native input can paint directly over the hint. Restore it when the field is empty.
             if message == WM_SETTEXT || was_empty || GetWindowTextLengthW(hwnd) == 0 {
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -895,6 +1010,9 @@ unsafe extern "system" fn flat_edit(
             );
             if custom_caret {
                 restart_edit_caret(hwnd, caret_offset);
+            }
+            if center_caret {
+                center_empty_caret(hwnd);
             }
             result
         }
@@ -966,6 +1084,7 @@ pub unsafe fn clip_to_tab_pill(hwnd: HWND, pill: RECT) {
 pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
+    SettingsAction(&'a str),
     AddonCategory(&'a str, bool),
     Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
@@ -1500,6 +1619,20 @@ fn shortcut_highlight(r: RECT, progress: u32) -> (f32, f32, f32, f32) {
     (x - side / 2., y - side / 2., side, side)
 }
 
+fn shortcut_label_has_shadow(ink: u32) -> bool {
+    // Treat the near-white label colors in the built-in dark themes as white.
+    [0, 8, 16].into_iter().all(|shift| (ink >> shift) & 255 >= 232)
+}
+
+#[test]
+fn shortcut_label_shadows_follow_the_actual_text_color() {
+    assert!(shortcut_label_has_shadow(0x00ffffff));
+    assert!(shortcut_label_has_shadow(crate::theme::SILENTFOX.panel_ink));
+    assert!(shortcut_label_has_shadow(crate::theme::DARK.panel_ink));
+    assert!(!shortcut_label_has_shadow(crate::theme::LIGHT.panel_ink));
+    assert!(!shortcut_label_has_shadow(0x0000ffff));
+}
+
 #[test]
 fn shortcut_hover_grows_from_the_center() {
     let tile = RECT {
@@ -1591,13 +1724,16 @@ unsafe fn draw_shortcut(
         top: r.top + shortcut_pixels(r, 93),
         ..r
     };
-    let mut shadow = text;
-    OffsetRect(&mut shadow, 1, 2);
     let format = DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_WORDBREAK | DT_EDITCONTROL;
     let name = wide(name);
-    SetTextColor(dc, 0x00070503);
-    DrawTextW(dc, name.as_ptr(), -1, &mut shadow, format);
-    SetTextColor(dc, crate::theme::current().panel_ink);
+    let ink = crate::theme::current().panel_ink;
+    if shortcut_label_has_shadow(ink) {
+        let mut shadow = text;
+        OffsetRect(&mut shadow, 1, 2);
+        SetTextColor(dc, 0x00070503);
+        DrawTextW(dc, name.as_ptr(), -1, &mut shadow, format);
+    }
+    SetTextColor(dc, ink);
     DrawTextW(dc, name.as_ptr(), -1, &mut text, format);
     RestoreDC(dc, saved);
     DeleteObject(label);
@@ -1607,6 +1743,10 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
     if matches!(
         face,
         Face::Tab(..)
+            | Face::Preference(_)
+            | Face::Category(..)
+            | Face::SettingsAction(_)
+            | Face::More
             | Face::CloseTab(..)
             | Face::NewTab
             | Face::FieldGlyph(_)
@@ -1632,7 +1772,7 @@ pub unsafe fn draw_home(item: &DRAWITEMSTRUCT, face: Face<'_>, background: impl 
 
 #[cfg(test)]
 #[test]
-fn translation_button_repaints_idle_after_mouse_activation() {
+fn address_buttons_have_light_theme_contrast_and_translate_clears_its_highlight() {
     unsafe {
         let _graphics = crate::icons::GraphicsRuntime::start();
         let hwnd = CreateWindowExW(0, windows_sys::w!("BUTTON"), ptr::null(), WS_POPUP,
@@ -1642,18 +1782,29 @@ fn translation_button_repaints_idle_after_mouse_activation() {
         let dc = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, 28, 28);
         let previous = SelectObject(dc, bitmap);
-        let render = |state| {
+        let render = |glyph, state| {
             let item = DRAWITEMSTRUCT {
                 hDC: dc, hwndItem: hwnd, itemState: state,
                 rcItem: RECT { left: 0, top: 0, right: 28, bottom: 28 }, ..zeroed()
             };
-            draw(&item, Face::FieldGlyph("文"));
+            draw(&item, Face::FieldGlyph(glyph));
             (0..784).map(|i| GetPixel(dc, i % 28, i / 28)).collect::<Vec<_>>()
         };
-        let idle = render(0);
-        let pressed = render(ODS_SELECTED | ODS_FOCUS | ODS_NOFOCUSRECT);
+        let idle = render("文", 0);
+        let pressed = render("文", ODS_SELECTED | ODS_FOCUS | ODS_NOFOCUSRECT);
         finish_translation_menu(hwnd);
-        let dismissed = render(ODS_FOCUS | ODS_NOFOCUSRECT);
+        let dismissed = render("文", ODS_FOCUS | ODS_NOFOCUSRECT);
+        let prefs = crate::personalize::Prefs {
+            toolbar_theme: 2,
+            ..Default::default()
+        };
+        crate::theme::apply(&prefs);
+        for glyph in ["→", "文", "☆", "★"] {
+            let pixels = render(glyph, 0);
+            let background = relative_luminance(pixels[0]);
+            let ink = pixels.into_iter().map(relative_luminance).fold(1.0, f32::min);
+            assert!((background + 0.05) / (ink + 0.05) >= 4.5, "{glyph} needs a darker glyph");
+        }
         SelectObject(dc, previous);
         DeleteObject(bitmap);
         DeleteDC(dc);
@@ -1665,7 +1816,8 @@ fn translation_button_repaints_idle_after_mouse_activation() {
 }
 unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let dc = item.hDC;
-    let palette = crate::theme::current();
+    let settings = matches!(face, Face::Preference(_) | Face::Category(..) | Face::SettingsAction(_));
+    let palette = if settings { settings_palette() } else { crate::theme::current() };
     let saved = SaveDC(dc);
     let r = item.rcItem;
     let strip = matches!(
@@ -1678,13 +1830,17 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let bookmark = matches!(face, Face::FieldGlyph("★" | "☆"));
     let translate = matches!(face, Face::FieldGlyph("文"));
     let extensions = matches!(face, Face::Glyph("⊞"));
+    let field_glyph = matches!(face, Face::FieldGlyph(_));
+    let light_field = field_glyph && relative_luminance(address_background()) > 0.179;
     let base = if matches!(face, Face::More) {
         crate::theme::mix(palette.panel, palette.panel_ink, 8)
-    } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
+    } else if matches!(face, Face::AddonCategory(..)) {
         crate::theme::mix(palette.panel, palette.panel_ink, 5)
     } else if matches!(
         face,
         Face::Action(_)
+            | Face::SettingsAction(_)
+            | Face::Category(..)
             | Face::Tile(..)
             | Face::Preference(_)
             | Face::CenteredAction(_)
@@ -1698,12 +1854,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         } else {
             palette.inactive
         }
-    } else if matches!(face, Face::FieldGlyph(_)) {
-        edit_background()
+    } else if field_glyph {
+        if light_field { address_background() } else { edit_background() }
     } else {
         palette.toolbar
     };
-    let field_glyph = matches!(face, Face::FieldGlyph(_));
+    let field_ink = field_glyph.then(|| {
+        if light_field {
+            address_ink()
+        } else if base == palette.field {
+            palette.field_ink
+        } else {
+            0x00ffffff
+        }
+    });
     if field_glyph {
         address_surface(dc, item.hwndItem, r);
     } else if !over_home {
@@ -1718,6 +1882,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let (text, label, selected) = match face {
         Face::Tab(s, a, ..) => (s, true, a),
         Face::Action(s) | Face::CenteredAction(s) => (s, true, true),
+        Face::SettingsAction(s) => (s, true, true),
         Face::Vpn(_) => ("VPN", true, false),
         Face::Weather(s) => (s, true, true),
         Face::Customize => ("", false, true),
@@ -1877,6 +2042,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let focused = !matches!(face, Face::NewTab) && !translate && item.itemState & ODS_FOCUS != 0;
     let shade = if pressed {
         crate::theme::mix(base, palette.accent, 24)
+    } else if matches!(face, Face::Action(_) | Face::SettingsAction(_)) {
+        crate::theme::mix(palette.selected, palette.selected_ink, 17 * hover_fade / 100)
     } else if selected {
         palette.selected
     } else if !matches!(face, Face::Category(..)) && focused {
@@ -1930,7 +2097,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     }
     let brush = CreateSolidBrush(shade);
     SelectObject(dc, brush);
-    let outline = CreatePen(PS_SOLID, 1, if selected { 0x004e3e31 } else { shade });
+    let outline = CreatePen(PS_SOLID, 1, if selected && !settings { 0x004e3e31 } else { shade });
     SelectObject(dc, outline);
     let interacted = hover_fade != 0 || pressed || focused;
     if over_home {
@@ -2002,12 +2169,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else if home || bookmark || translate {
         if interacted && !disabled {
             let side = ((r.right - r.left).min(r.bottom - r.top) - 2).max(0) as f32;
-            let (color, alpha) = if bookmark || translate {
-                let ink = if base == palette.field {
-                    palette.field_ink
-                } else {
-                    0x00ffffff
-                };
+            let (color, alpha) = if let Some(ink) = field_ink {
                 let strength = if pressed {
                     62
                 } else if focused {
@@ -2082,12 +2244,8 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         palette.selected_ink
     } else if strip {
         palette.tab_ink
-    } else if matches!(face, Face::FieldGlyph(_)) {
-        if edit_background() == palette.field {
-            palette.field_ink
-        } else {
-            0x00ffffff
-        }
+    } else if let Some(ink) = field_ink {
+        ink
     } else if matches!(
         face,
         Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(..)
@@ -2149,6 +2307,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::FieldGlyph("→") => Some(Icon::Go),
         Face::FieldGlyph("文") => Some(Icon::Translate),
         Face::Glyph("↻") | Face::Navigation("↻") => Some(Icon::Reload),
+        Face::Navigation("×") => Some(Icon::StopLoading),
         Face::Glyph("⌂") => Some(Icon::Home),
         Face::Glyph("⊞") => Some(Icon::Extensions),
         Face::FieldGlyph("★") => Some(Icon::Saved),
@@ -2181,19 +2340,25 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 InflateRect(&mut bounds, -3, -6);
             } else if matches!(face, Face::Customize) {
                 InflateRect(&mut bounds, -3, -5);
+            } else if matches!(face, Face::Navigation("←" | "→" | "↻" | "×")) {
+                let height = bounds.bottom - bounds.top;
+                let smaller = (height * 9 + 5) / 10;
+                bounds.top += (height - smaller) / 2
+                    + (2.0 * nwg::scale_factor()).round() as i32;
+                bounds.bottom = bounds.top + smaller;
             }
             shape.paint(dc, bounds, ink)
         });
     let mut text = text;
     if let Face::Preference(s) = face {
-        if let Some((label, value)) = s.split_once("   ·   ") {
+        if let Some((label, value)) = s.split_once(crate::personalize::CHOICE_SEPARATOR) {
             text = label;
             let mut value_rect = r;
             let width = ((r.right - r.left) / 2).clamp(80, 178);
             value_rect.left = (r.right - width).max(r.left);
-            value_rect.right -= 3;
-            value_rect.top += 2;
-            value_rect.bottom -= 2;
+            value_rect.right -= 7;
+            value_rect.top += 5;
+            value_rect.bottom -= 5;
             let surface = CreateSolidBrush(crate::theme::mix(
                 palette.panel,
                 palette.panel_ink,
@@ -2303,65 +2468,91 @@ unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, det
     DeleteObject(font);
 }
 const MENU_TAG: usize = 0x436f7665;
+const SETTINGS_MENU_TAG: usize = MENU_TAG + 8;
+const MENU_GROUPS: [(&str, &[usize]); 4] = [
+    ("Bookmarks", &[9, 10]),
+    ("Extensions", &[3, 5, 6]),
+    ("Zoom", &[12, 13, 14]),
+    ("More tools", &[4, 20, 21, 26]),
+];
+
+fn themed_menu_item(kind: u32, tag: usize) -> bool {
+    kind == ODT_MENU && (tag == SETTINGS_MENU_TAG || (MENU_TAG..=MENU_TAG + MENU_GROUPS.len()).contains(&tag))
+}
+
+unsafe fn style_menu_item(menu: HMENU, item: u32, by_position: bool, tag: usize) {
+    let info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as _,
+        fMask: MIIM_FTYPE | MIIM_DATA,
+        fType: MFT_OWNERDRAW,
+        dwItemData: tag,
+        ..zeroed()
+    };
+    SetMenuItemInfoW(menu, item, i32::from(by_position), &info);
+}
+
 pub unsafe fn measure_menu(l: isize) -> bool {
     let Some(item) = (l as *mut MEASUREITEMSTRUCT).as_mut() else {
         return false;
     };
-    if item.CtlType != ODT_MENU || item.itemData != MENU_TAG {
+    if !themed_menu_item(item.CtlType, item.itemData) {
         return false;
     }
-    item.itemWidth = 245;
-    item.itemHeight = 29;
+    item.itemWidth = if item.itemData == SETTINGS_MENU_TAG { 208 } else { 245 };
+    item.itemHeight = 30;
     true
 }
 pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
-    if item.CtlType != ODT_MENU || item.itemData != MENU_TAG {
+    if !themed_menu_item(item.CtlType, item.itemData) {
         return false;
     }
     let mut label = [0u16; 512];
-    let len = GetMenuStringW(
-        item.hwndItem,
-        item.itemID,
-        label.as_mut_ptr(),
-        label.len() as _,
-        MF_BYCOMMAND,
-    );
-    let saved = SaveDC(item.hDC);
+    let len = if matches!(item.itemData, MENU_TAG | SETTINGS_MENU_TAG) {
+        GetMenuStringW(
+            item.hwndItem,
+            item.itemID,
+            label.as_mut_ptr(),
+            label.len() as _,
+            MF_BYCOMMAND,
+        )
+    } else {
+        let title = wide(MENU_GROUPS[item.itemData - MENU_TAG - 1].0);
+        label[..title.len()].copy_from_slice(&title);
+        title.len() as i32 - 1
+    };
     let selected = item.itemState & ODS_SELECTED != 0;
-    let palette = crate::theme::current();
-    fill(
-        item.hDC,
-        &item.rcItem,
-        crate::theme::mix(
-            palette.panel,
-            palette.panel_ink,
-            if selected { 17 } else { 8 },
-        ),
-    );
-    SetBkMode(item.hDC, TRANSPARENT as i32);
-    SetTextColor(
-        item.hDC,
-        if item.itemState & ODS_DISABLED != 0 {
-            crate::theme::mix(palette.panel, palette.panel_ink, 50)
-        } else {
-            palette.panel_ink
-        },
-    );
-    let mut r = item.rcItem;
-    r.left += 15;
-    r.right -= 10;
-    DrawTextW(
-        item.hDC,
-        label.as_ptr(),
-        len,
-        &mut r,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-    );
-    RestoreDC(item.hDC, saved);
+    let settings = item.itemData == SETTINGS_MENU_TAG;
+    let palette = if settings { settings_palette() } else { crate::theme::current() };
+    let surface = if settings { palette.toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
+    let font = GetCurrentObject(item.hDC, OBJ_FONT as u32);
+    buffered(item.hDC, item.rcItem, |dc| {
+        let saved = SaveDC(dc);
+        fill(dc, &item.rcItem, surface);
+        if selected && item.itemState & ODS_DISABLED == 0 {
+            let r = item.rcItem;
+            let hover = crate::theme::mix(surface, palette.panel_ink, 12);
+            rounded_fill(dc, ((r.left + 4) as f32, (r.top + 1) as f32, (r.right - r.left - 8) as f32, (r.bottom - r.top - 2) as f32), Some(4.), hover, 255);
+        }
+        if font != 0 {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, palette.panel_ink);
+        let mut r = item.rcItem;
+        r.left += if settings { 12 } else { 15 };
+        r.right -= 10;
+        DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        RestoreDC(dc, saved);
+    });
     true
 }
 pub unsafe fn menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
     anchored_menu(anchor, owner, items, false)
+}
+pub unsafe fn settings_menu(anchor: HWND, owner: HWND, items: &[(usize, String, bool)]) -> usize {
+    let mut rect: RECT = zeroed();
+    GetWindowRect(anchor, &mut rect);
+    popup(owner, anchor, items, false, (rect.right - 7, rect.bottom + 4), TPM_RIGHTALIGN, true)
 }
 pub unsafe fn browser_menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
     anchored_menu(anchor, owner, items, true)
@@ -2376,10 +2567,12 @@ unsafe fn anchored_menu(
     GetWindowRect(anchor, &mut rect);
     popup(
         owner,
+        anchor,
         items,
         grouped,
         (rect.right, rect.bottom),
         TPM_RIGHTALIGN,
+        false,
     )
 }
 pub unsafe fn context_menu(
@@ -2387,21 +2580,24 @@ pub unsafe fn context_menu(
     items: &[(usize, String, bool)],
     point: (i32, i32),
 ) -> usize {
-    popup(owner, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN)
+    popup(owner, 0, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false)
 }
 unsafe fn popup(
     owner: isize,
+    anchor: HWND,
     items: &[(usize, String, bool)],
     grouped: bool,
     point: (i32, i32),
     flags: u32,
+    settings: bool,
 ) -> usize {
     let m = CreatePopupMenu();
     if m == 0 {
         return 0;
     }
     let palette = crate::theme::current();
-    let background = CreateSolidBrush(crate::theme::mix(palette.panel, palette.panel_ink, 8));
+    let color = if settings { settings_palette().toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
+    let background = CreateSolidBrush(color);
     let info = MENUINFO {
         cbSize: std::mem::size_of::<MENUINFO>() as _,
         fMask: MIM_BACKGROUND,
@@ -2411,27 +2607,25 @@ unsafe fn popup(
     SetMenuInfo(m, &info);
     let mut groups = Vec::new();
     if grouped {
-        for (title, ids) in [
-            ("Bookmarks", &[9usize, 10][..]),
-            ("Extensions", &[3, 5, 6][..]),
-            ("Zoom", &[12, 13, 14][..]),
-            ("More tools", &[4, 20, 21, 26][..]),
-        ] {
+        for (index, (_, ids)) in MENU_GROUPS.iter().enumerate() {
             if ids.iter().any(|id| items.iter().any(|i| i.0 == *id)) {
                 let sub = CreatePopupMenu();
                 if sub != 0 {
                     SetMenuInfo(sub, &info);
-                    groups.push((title, ids, sub, false));
+                    groups.push((index, ids, sub, false));
                 }
             }
         }
     }
     for (id, label, enabled) in items {
-        let parent = if let Some((title, _, sub, inserted)) =
+        let parent = if let Some((index, _, sub, inserted)) =
             groups.iter_mut().find(|(_, ids, _, _)| ids.contains(id))
         {
             if !*inserted {
-                AppendMenuW(m, MF_POPUP, *sub as usize, wide(title).as_ptr());
+                let position = GetMenuItemCount(m);
+                let title = wide(MENU_GROUPS[*index].0);
+                AppendMenuW(m, MF_POPUP, *sub as usize, title.as_ptr());
+                style_menu_item(m, position as u32, true, MENU_TAG + *index + 1);
                 *inserted = true;
             }
             *sub
@@ -2447,25 +2641,13 @@ unsafe fn popup(
                 *id,
                 wide(label).as_ptr(),
             );
-            let info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as _,
-                fMask: MIIM_FTYPE | MIIM_DATA,
-                fType: MFT_OWNERDRAW,
-                dwItemData: MENU_TAG,
-                ..zeroed()
-            };
-            SetMenuItemInfoW(parent, *id as u32, 0, &info);
+            style_menu_item(parent, *id as u32, false, if settings { SETTINGS_MENU_TAG } else { MENU_TAG });
         }
     }
-    let result = TrackPopupMenu(
-        m,
-        TPM_RETURNCMD | flags,
-        point.0,
-        point.1,
-        0,
-        owner,
-        ptr::null(),
-    );
+    let menus = std::iter::once(m).chain(groups.iter().filter(|group| group.3).map(|group| group.2)).collect();
+    let result = crate::menu_window::track(owner, anchor, menus, color, || TrackPopupMenu(
+        m, TPM_RETURNCMD | TPM_NOANIMATION | flags, point.0, point.1, 0, owner, ptr::null(),
+    ));
     DestroyMenu(m);
     DeleteObject(background);
     result as usize

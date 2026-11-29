@@ -11,6 +11,7 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -682,7 +683,7 @@ pub enum Event {
 #[derive(Default)]
 struct SiteIcon {
     loading: Option<Url>,
-    bitmap: Option<Bitmap>,
+    bitmap: Option<Rc<Bitmap>>,
 }
 
 pub struct PageData {
@@ -820,19 +821,16 @@ impl PageData {
                 .as_ref()
                 .is_none_or(|current| side > current.width.min(current.height))
             {
-                icon.bitmap = Some(bitmap);
+                icon.bitmap = Some(Rc::new(bitmap));
             }
         }
     }
     pub fn with_icon(&self, url: &str, draw: impl FnOnce(Option<&Bitmap>)) {
-        let origin = origin(url);
-        let icons = self.icons.borrow();
-        draw(
-            origin
-                .as_ref()
-                .and_then(|url| icons.get(url.as_str()))
-                .and_then(|icon| icon.bitmap.as_ref()),
-        );
+        draw(self.cached_icon(url).as_deref());
+    }
+    pub fn cached_icon(&self, url: &str) -> Option<Rc<Bitmap>> {
+        let origin = origin(url)?;
+        self.icons.borrow().get(origin.as_str())?.bitmap.clone()
     }
     pub fn lookup(&self, term: String, notice: nwg::NoticeSender) {
         if self.finding.replace(true) {

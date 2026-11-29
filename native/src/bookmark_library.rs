@@ -347,6 +347,8 @@ impl Manager {
         list.set_headers_enabled(true);
         unsafe {
             let list = hwnd(list.handle);
+            crate::scrollbar::install(hwnd(tree.handle), palette.panel);
+            crate::scrollbar::install(list, palette.panel);
             let header = SendMessageW(list, LVM_GETHEADER, 0, 0);
             if header != 0 {
                 SetWindowLongW(

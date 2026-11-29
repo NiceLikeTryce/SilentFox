@@ -210,14 +210,20 @@ pub fn options_page(row: &Entry) -> Option<OptionsPage> {
 }
 pub const UBO: &str = "uBlock0@raymondhill.net";
 const HIDE_SHORTS: &str = "{88ebde3a-4581-4c6b-8019-2a05a9e3e938}";
-pub fn active_ubo() -> Option<String> {
+pub fn managed_ubo() -> Option<PathBuf> {
     let store = store().ok()?;
     installed(&store)
         .into_iter()
-        .find(|e| {
-            e.guid == UBO && e.enabled && e.registered_path.as_ref() == Some(&store.join(&e.folder))
+        .filter(|record| record.guid == UBO && record.enabled)
+        .find_map(|record| {
+            if !record.folder.starts_with("addon-")
+                || !record.folder.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            let folder = store.join(&record.folder);
+            folder.join("manifest.json").is_file().then_some(folder)
         })
-        .map(|e| e.id)
 }
 pub fn remove_bundled() -> Result<(), String> {
     fs::write(store()?.with_file_name("ublock.removed"), b"removed\n").map_err(|e| e.to_string())

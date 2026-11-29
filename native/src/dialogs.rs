@@ -130,11 +130,14 @@ pub(super) fn themed_popup(
     unsafe {
         let disabled = 1i32;
         let _ = DwmSetWindowAttribute(hwnd, 2, (&disabled as *const i32).cast(), 4);
+        let no_border = 0xffff_fffeu32;
+        let _ = DwmSetWindowAttribute(hwnd, 34, (&no_border as *const u32).cast(), 4);
         SetWindowLongW(
             hwnd,
             GWL_STYLE,
             GetWindowLongW(hwnd, GWL_STYLE) | WS_CLIPCHILDREN as i32,
         );
+        EnumChildWindows(hwnd, Some(flatten_popup_input), 0);
     }
     nwg::bind_raw_event_handler(&win.handle, 0x10010, move |raw, message, w, l| unsafe {
         let hwnd = raw as isize;
@@ -343,6 +346,33 @@ pub(super) fn themed_popup(
     })
 }
 
+unsafe fn remove_field_outline(hwnd: isize) {
+    use windows_sys::Win32::UI::Controls::SetWindowTheme;
+    let empty = windows_sys::w!("");
+    let _ = SetWindowTheme(hwnd, empty, empty);
+    SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(WS_BORDER as i32));
+    SetWindowLongW(
+        hwnd,
+        GWL_EXSTYLE,
+        GetWindowLongW(hwnd, GWL_EXSTYLE)
+            & !(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32,
+    );
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+unsafe extern "system" fn flatten_popup_input(hwnd: isize, _: isize) -> i32 {
+    let mut class = [0u16; 32];
+    let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+    if length > 0 {
+        let class = String::from_utf16_lossy(&class[..length as usize]).to_ascii_lowercase();
+        if class == "edit" || class.starts_with("richedit") {
+            remove_field_outline(hwnd);
+        }
+    }
+    1
+}
+
 fn style_rich_text(input: &nwg::TextBox) {
     #[repr(C)]
     struct CharFormat {
@@ -370,16 +400,11 @@ fn style_rich_text(input: &nwg::TextBox) {
         font: [0; 32],
     };
     unsafe {
+        remove_field_outline(hwnd);
         SetWindowLongW(
             hwnd,
             GWL_STYLE,
             GetWindowLongW(hwnd, GWL_STYLE) & !(WS_BORDER | WS_VSCROLL | WS_HSCROLL) as i32,
-        );
-        SetWindowLongW(
-            hwnd,
-            GWL_EXSTYLE,
-            GetWindowLongW(hwnd, GWL_EXSTYLE)
-                & !(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as i32,
         );
         SetWindowPos(
             hwnd,
@@ -833,6 +858,8 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
         let scale = nwg::scale_factor();
         PROBE.set(
             body != 0
+                && windows_sys::Win32::UI::Controls::GetWindowTheme(body) == 0
+                && GetWindowLongW(body, GWL_STYLE) & WS_BORDER as i32 == 0
                 && GetWindowLongW(body, GWL_STYLE) & ES_CENTER as i32 != 0
                 && GetWindowLongW(dialog, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME) as i32 == 0
                 && (bounds.right - bounds.left) as f64 <= 362. * scale as f64
@@ -1204,6 +1231,7 @@ pub fn saved_logins(
     let mut list = nwg::ListBox::<String>::default();
     nwg::ListBox::builder().parent(&win).position((16, 56)).size((282, 296))
         .collection(labels(&indices.borrow(), &rows)).build(&mut list)?;
+    unsafe { crate::scrollbar::install(list.handle.hwnd().unwrap() as isize, crate::theme::current().panel); }
     let label = |value: &str, y| -> Result<nwg::Label, nwg::NwgError> {
         let mut label = nwg::Label::default();
         nwg::Label::builder().parent(&win).position((330, y)).size((478, 28)).text(value).build(&mut label)?;
@@ -1315,6 +1343,7 @@ pub fn choose(
         .size((666, 344))
         .collection(items.iter().map(|(label, _)| label.clone()).collect())
         .build(&mut list)?;
+    unsafe { crate::scrollbar::install(list.handle.hwnd().unwrap() as isize, crate::theme::current().panel); }
     let open = button(&w, action, 590, 411)?;
     let primary = open.handle.hwnd().unwrap() as isize;
     let cancel = button(&w, "Close", 490, 411)?;

@@ -311,6 +311,10 @@ pub(super) fn open(
         header
     };
     round_panel(list.handle);
+    unsafe {
+        crate::scrollbar::install(tree_handle, sidebar);
+        crate::scrollbar::install(list_handle, results);
+    }
     let view = Rc::new(Library {
         tree,
         search,

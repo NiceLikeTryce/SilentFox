@@ -2,7 +2,7 @@
 
 ## Browser proxy
 
-The **VPN** toolbar button and browser menu switch apply to SilentFox web traffic. The button turns green when enabled. Use **Settings → Privacy & Security → VPN toolbar button** to show or hide it. **Configure browser proxy** accepts a trusted HTTP or HTTPS CONNECT endpoint. Distributors can provide `silentfox-proxy.json` beside the executable with `{"endpoint":"https://proxy.example:8443","enabled":false}` so users can switch with one click.
+The **VPN** toolbar button opens a new SilentFox process through the configured proxy. Only windows and tabs in that process use the proxy. Its button is green and closes the VPN window when clicked. Use **Settings → Privacy & Security → VPN toolbar button** to show or hide it. **Configure browser proxy** accepts a trusted HTTP or HTTPS CONNECT endpoint. Distributors can provide `silentfox-proxy.json` beside the executable with `{"endpoint":"https://proxy.example:8443","enabled":false}`.
 
 Choose **Install with WARP (1-Click VPN)** in **SilentFoxSetup.exe** to add WARP during installation. You can review Cloudflare's terms in setup. Setup uses Local proxy mode for personal WARP accounts and verifies the connection before launching SilentFox. The toggle is visible and starts off. If you choose **Install browser only**, add the toggle later from **Settings → Privacy & Security → Install 1-Click VPN**.
 
@@ -12,7 +12,7 @@ The portable browser can also detect an existing personal WARP connection in **L
 
 For a single-executable release, set `SILENTFOX_RELEASE_PROXY_URL` to the authorized HTTPS CONNECT relay when running `cargo build --release --locked`. A fresh installation starts with the proxy off and can enable it straight from the toolbar. Saved proxy settings take precedence. The compiled address is public information, so keep credentials and enrollment secrets out of it.
 
-Switching relaunches SilentFox and reloads the open tabs. The lightweight external video player is unavailable while the proxy is on.
+VPN windows open to a fresh tab and keep their own WebView2 cookies and site sessions under `silentfox-vpn-web-profile`. Bookmarks, settings, and local browsing history are shared with regular windows. The lightweight external video player is unavailable in VPN windows.
 
 The address bar defaults to HTTPS. Enter an explicit `http://` address to access an unencrypted page. SilentFox asks for confirmation before sending the request, including when a site redirects to HTTP. The lightweight reader uses HTTPS.
 
@@ -36,7 +36,7 @@ Privacy & Security includes HTTPS-only browsing, a WebView2 third-party cookie r
 
 The address-bar Translate button opens a language menu for Google Translate. Selecting a language sends the public HTTPS page address without its query or fragment and opens the translated page in a new tab.
 
-If the first site consistently takes several seconds to open on a PC running RivaTuner Statistics Server, check its application profile for `SilentFox.exe`. Setting **Application detection level** to **None** turns off RTSS hooking for the browser. On the development PC this removed a repeatable delay in WebView2 startup.
+**Settings → General → Allow RivaTuner compatibility** defaults to **Disabled**. Change it and restart SilentFox to allow RivaTuner to apply its own profile for the browser. If an older RTSS version still hooks the browser while disabled, set **Application detection level** to **None** for `SilentFox.exe`.
 
 ## Add-ons
 
