@@ -72,6 +72,7 @@ const LOADING_TIMER: usize = 0xC073;
 const READER_SCROLL_TIMER: usize = 0xC07A;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
+const VIDEO_FOCUS_TIMER: usize = 0xC07B;
 const WARM_TAB_LIFETIME_MS: u32 = 30_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -155,6 +156,7 @@ struct Browser {
     address_brush: RefCell<Option<chrome::EditBackdrop>>,
     address: nwg::TextInput,
     allow_page_focus: Cell<bool>,
+    video_focus_until: Cell<Option<Instant>>,
     back: nwg::Button,
     go: nwg::Button,
     forward: nwg::Button,
@@ -338,6 +340,7 @@ impl Browser {
         let app = Self {
             closing: Cell::new(false),
             allow_page_focus: Cell::new(true),
+            video_focus_until: Cell::new(None),
             dropped_url: Default::default(),
             surface,
             home_data: Default::default(),
@@ -1068,6 +1071,7 @@ impl Browser {
             Event::Ready(..) | Event::ExtensionResult(..) => unreachable!(),
             Event::DocumentReady(i)
             | Event::PageFocus(i)
+            | Event::VideoFocus(i, _)
             | Event::Listing(i, _)
             | Event::InsecureNavigation(i, ..)
             | Event::Changed(i)
@@ -1114,6 +1118,12 @@ impl Browser {
                 }
             }
             Event::PageFocus(_) if active => self.focus_active_page(),
+            Event::VideoFocus(_, source) if active => {
+                if let Some(web) = self.video_focus_candidate().filter(|web| web.state().0 == source) {
+                    self.stop_video_focus();
+                    web.focus_video();
+                }
+            }
             Event::Listing(_, listing) if active => {
                 if self
                     .current_web()
@@ -2862,17 +2872,36 @@ impl Browser {
         self.focus_active_page();
     }
     fn focus_active_page(&self) {
+        self.video_focus_until.set(Some(Instant::now() + std::time::Duration::from_secs(2)));
+        unsafe {
+            SetTimer(self.window.handle.hwnd().unwrap() as _, VIDEO_FOCUS_TIMER, 160, None);
+        }
+        self.probe_video_focus();
+    }
+    fn video_focus_candidate(&self) -> Option<Rc<engine::Tab>> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         let editing_address = !self.allow_page_focus.get()
             && unsafe { GetFocus() } == self.address.handle.hwnd().unwrap() as isize;
         if editing_address || self.is_minimized()
             || self.http_prompt_open.get()
             || unsafe { GetForegroundWindow() } != self.window.handle.hwnd().unwrap() as isize
+            || self.video_focus_until.get().is_none_or(|until| Instant::now() >= until)
         {
-            return;
+            return None;
         }
-        if let Some(web) = self.current_web() {
-            web.focus_page();
+        self.current_web().filter(|web| web.is_presentable())
+    }
+    fn probe_video_focus(&self) {
+        if let Some(web) = self.video_focus_candidate() {
+            web.probe_video_focus();
+        } else {
+            self.stop_video_focus();
+        }
+    }
+    fn stop_video_focus(&self) {
+        self.video_focus_until.set(None);
+        unsafe {
+            KillTimer(self.window.handle.hwnd().unwrap() as _, VIDEO_FOCUS_TIMER);
         }
     }
     fn finish_web_handoff(&self) {
@@ -3562,6 +3591,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     WM_TIMER if w == WEB_HANDOFF_TIMER => {
                         a.finish_web_handoff();
+                        Some(0)
+                    }
+                    WM_TIMER if w == VIDEO_FOCUS_TIMER => {
+                        a.probe_video_focus();
                         Some(0)
                     }
                     WM_TIMER if w == WARM_TAB_TIMER => {

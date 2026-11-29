@@ -39,6 +39,7 @@ pub enum Event {
     Favicon(u64, Option<(Url, Rc<Bitmap>)>),
     DocumentReady(u64),
     PageFocus(u64),
+    VideoFocus(u64, String),
     InsecureNavigation(u64, u64, Url),
     Popup(
         u64,
@@ -1363,7 +1364,7 @@ impl Tab {
     pub fn is_presentable(&self) -> bool {
         self.presentable.get()
     }
-    pub fn focus_page(&self) {
+    pub fn probe_video_focus(&self) {
         if !self.is_presentable() || self.ubo_start.borrow().is_some() {
             return;
         }
@@ -1371,9 +1372,22 @@ impl Tab {
         if !matches!(Url::parse(&source).ok().as_ref().map(Url::scheme), Some("http" | "https")) {
             return;
         }
+        let id = self.id;
+        let events = self.events.clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, output| {
+            if status.is_ok() && output == "true" {
+                events.borrow().post(Event::VideoFocus(id, source));
+            }
+            Ok(())
+        }));
+        let script = HSTRING::from(concat!("(", include_str!("page-focus.js"), ")(false)"));
+        let _ = unsafe { self.core.ExecuteScript(&script, &handler) };
+    }
+    pub fn focus_video(&self) {
         unsafe {
             if self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC).is_ok() {
-                let _ = self.core.ExecuteScript(&HSTRING::from(include_str!("page-focus.js")), None);
+                let script = HSTRING::from(concat!("(", include_str!("page-focus.js"), ")(true)"));
+                let _ = self.core.ExecuteScript(&script, None);
             }
         }
     }
