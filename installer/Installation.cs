@@ -101,7 +101,12 @@ internal static class Installation
     {
         string cli = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             @"Cloudflare\Cloudflare WARP\warp-cli.exe");
-        if (!File.Exists(cli))
+        bool installed = File.Exists(cli);
+        if (installed)
+            RejectManagedWarp(cli, ReadWarp(cli, "status"));
+        DisableWarpUpdatePrompts();
+
+        if (!installed)
         {
             progress.Report("Downloading Cloudflare WARP…");
             string package = Path.Combine(work, "Cloudflare-WARP.msi");
@@ -135,11 +140,19 @@ internal static class Installation
         var status = ReadWarp(cli, "status");
         var reason = Field(status, "reason") as Dictionary<string, object>;
         bool unregistered = reason != null && reason.ContainsKey("RegistrationMissing");
-        if (!unregistered && Equals(Field(ReadWarp(cli, "registration show"), "managed"), true))
-            throw new InvalidOperationException("This PC uses a managed WARP profile. Choose Install browser only.");
+        RejectManagedWarp(cli, status);
         DisableWarpGuiStartup(Path.Combine(Path.GetDirectoryName(cli), "Cloudflare WARP.exe"));
 
         var settings = WarpSettings(cli);
+        var policyWait = Stopwatch.StartNew();
+        while (!Equals(Field(settings, "allow_updates"), false) && policyWait.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            Thread.Sleep(500);
+            settings = WarpSettings(cli);
+        }
+        if (!Equals(Field(settings, "allow_updates"), false))
+            throw new InvalidOperationException("Cloudflare did not apply the manual update policy.");
+
         if (Field(settings, "operation_mode") as string != "proxy")
         {
             int freePort = AvailablePort();
@@ -166,6 +179,62 @@ internal static class Installation
             Thread.Sleep(900);
         } while (deadline.Elapsed < TimeSpan.FromSeconds(45));
         throw new InvalidOperationException("The WARP local proxy could not connect. Check your connection and retry.");
+    }
+
+    private static void RejectManagedWarp(string cli, Dictionary<string, object> status)
+    {
+        var reason = Field(status, "reason") as Dictionary<string, object>;
+        if ((reason == null || !reason.ContainsKey("RegistrationMissing"))
+            && Equals(Field(ReadWarp(cli, "registration show"), "managed"), true))
+            throw new InvalidOperationException("This PC uses a managed WARP profile. Choose Install browser only.");
+    }
+
+    private static void DisableWarpUpdatePrompts()
+    {
+        // Cloudflare watches this machine-wide policy file, including after manual upgrades.
+        const string script = @"
+$ErrorActionPreference = 'Stop'
+$folder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Cloudflare'
+[IO.Directory]::CreateDirectory($folder) | Out-Null
+$path = Join-Path $folder 'mdm.xml'
+$xml = New-Object System.Xml.XmlDocument
+if ([IO.File]::Exists($path)) {
+    $xml.Load($path)
+} else {
+    $xml.LoadXml('<dict/>')
+}
+$dict = $xml.SelectSingleNode('/dict | /plist/dict')
+if ($null -eq $dict) { throw 'Unexpected Cloudflare policy format.' }
+$keys = $dict.SelectNodes('key[. = ""allow_updates""]')
+if ($keys.Count -gt 1) { throw 'Duplicate Cloudflare update policy.' }
+$value = $xml.CreateElement('false')
+if ($keys.Count -eq 1) {
+    $current = $keys[0].SelectSingleNode('following-sibling::*[1]')
+    if ($null -eq $current -or $current.Name -eq 'key') { throw 'Missing Cloudflare policy value.' }
+    if ($current.Name -eq 'false') { exit 0 }
+    $null = $dict.ReplaceChild($value, $current)
+} else {
+    $key = $xml.CreateElement('key')
+    $key.InnerText = 'allow_updates'
+    $null = $dict.AppendChild($key)
+    $null = $dict.AppendChild($value)
+}
+$stage = Join-Path $folder ([Guid]::NewGuid().ToString('N') + '.tmp')
+try {
+    $xml.Save($stage)
+    if ([IO.File]::Exists($path)) {
+        [IO.File]::Replace($stage, $path, [NullString]::Value)
+    } else {
+        [IO.File]::Move($stage, $path)
+    }
+} finally {
+    [IO.File]::Delete($stage)
+}
+";
+        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        string command = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        if (RunInstaller(powershell, "-NoProfile -NonInteractive -EncodedCommand " + command, true) != 0)
+            throw new InvalidOperationException("Setup could not disable automatic Cloudflare updates.");
     }
 
     private static bool HasWarpGuiStartup(string gui)
