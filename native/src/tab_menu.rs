@@ -63,6 +63,9 @@ impl Browser {
             3 => {
                 if let (Some(web), Some(muted)) = (web, mute) {
                     web.set_muted(!muted);
+                    if let Some(tab) = self.tabs.borrow().get(index) {
+                        chrome::invalidate_tab(&tab.button);
+                    }
                 }
             }
             action @ (4 | 5) => {

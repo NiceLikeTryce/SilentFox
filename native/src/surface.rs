@@ -17,6 +17,22 @@ pub enum Screen {
     Settings,
     Extensions,
 }
+struct CachedWallpaper {
+    key: Background,
+    color: u32,
+    width: i32,
+    height: i32,
+    bitmap: HBITMAP,
+}
+impl Drop for CachedWallpaper {
+    fn drop(&mut self) {
+        if self.bitmap != 0 {
+            unsafe {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
 pub struct Surface {
     pub screen: Cell<Screen>,
     pub native_page: nwg::ExternCanvas,
@@ -30,6 +46,7 @@ pub struct Surface {
     pub customize: nwg::Button,
     pub weather: nwg::Button,
     background: RefCell<(Background, Option<Bitmap>)>,
+    wallpaper_cache: RefCell<Option<CachedWallpaper>>,
     logo: Option<Bitmap>,
     brand_y: Cell<i32>,
     search_bounds: Cell<Option<RECT>>,
@@ -123,7 +140,7 @@ impl Surface {
         nwg::ExternCanvas::builder()
             .parent(Some(w))
             .flags(nwg::ExternCanvasFlags::NONE)
-            .ex_flags(WS_EX_COMPOSITED | WS_EX_CONTROLPARENT)
+            .ex_flags(WS_EX_CONTROLPARENT)
             .build(&mut native_page)?;
         let parent = native_page.handle;
         let search_clip = chrome::SearchClip::new(parent, false)?;
@@ -156,6 +173,7 @@ impl Surface {
             weather: chrome::button(parent, "Set weather location")?,
             native_page,
             background: Default::default(),
+            wallpaper_cache: Default::default(),
             logo: Bitmap::silentfox_logo(),
             brand_y: Cell::new(0),
             search_bounds: Cell::new(None),
@@ -201,6 +219,7 @@ impl Surface {
                     _ => None,
                 };
                 *background = (p.home_background.clone(), image);
+                self.wallpaper_cache.borrow_mut().take();
             }
         }
         let brand_y = ((h - top) * 16 / 100).clamp(46, 151);
@@ -356,15 +375,10 @@ impl Surface {
             );
             if staged {
                 let _ = DwmFlush();
-                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
-                    let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if style & WS_EX_LAYERED as i32 != 0 {
                     SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
-                    RedrawWindow(
-                        hwnd,
-                        std::ptr::null(),
-                        0,
-                        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                    );
                 }
             }
         }
@@ -412,7 +426,9 @@ impl Surface {
         }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        chrome::buffered(dc, ps.rcPaint, |buffer| self.paint_contents(buffer, r, w));
+        chrome::buffered(dc, ps.rcPaint, |buffer| {
+            self.paint_contents(buffer, r, ps.rcPaint, w)
+        });
         EndPaint(h, &ps);
     }
     pub unsafe fn paint_home_behind(&self, control: isize, dc: isize, rect: RECT) {
@@ -431,19 +447,94 @@ impl Surface {
             Background::Color(color) => color,
             _ => crate::theme::current().panel,
         };
-        chrome::fill(dc, &paint, color);
-        if let Some(image) = background.1.as_ref() {
+        let width = canvas.right - canvas.left;
+        let height = canvas.bottom - canvas.top;
+        if let Some(image) = background.1.as_ref().filter(|_| width > 0 && height > 0) {
+            let mut cache = self.wallpaper_cache.borrow_mut();
+            let valid = cache.as_ref().is_some_and(|entry| {
+                entry.key == background.0
+                    && entry.color == color
+                    && entry.width == width
+                    && entry.height == height
+            });
+            if !valid {
+                cache.take();
+                let screen = GetDC(0);
+                let mem = CreateCompatibleDC(if screen != 0 { screen } else { dc });
+                let bitmap = if mem != 0 {
+                    CreateCompatibleBitmap(if screen != 0 { screen } else { dc }, width, height)
+                } else {
+                    0
+                };
+                if screen != 0 {
+                    ReleaseDC(0, screen);
+                }
+                if mem != 0 && bitmap != 0 {
+                    let previous = SelectObject(mem, bitmap);
+                    let full = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    };
+                    chrome::fill(mem, &full, color);
+                    image.paint(mem, full, true);
+                    SelectObject(mem, previous);
+                    DeleteDC(mem);
+                    *cache = Some(CachedWallpaper {
+                        key: background.0.clone(),
+                        color,
+                        width,
+                        height,
+                        bitmap,
+                    });
+                } else {
+                    if bitmap != 0 {
+                        DeleteObject(bitmap);
+                    }
+                    if mem != 0 {
+                        DeleteDC(mem);
+                    }
+                }
+            }
+            if let Some(entry) = cache.as_ref() {
+                let mem = CreateCompatibleDC(dc);
+                if mem != 0 {
+                    let previous = SelectObject(mem, entry.bitmap);
+                    let pw = paint.right - paint.left;
+                    let ph = paint.bottom - paint.top;
+                    if pw > 0 && ph > 0 {
+                        BitBlt(
+                            dc,
+                            paint.left,
+                            paint.top,
+                            pw,
+                            ph,
+                            mem,
+                            paint.left - canvas.left,
+                            paint.top - canvas.top,
+                            SRCCOPY,
+                        );
+                    }
+                    SelectObject(mem, previous);
+                    DeleteDC(mem);
+                    return;
+                }
+            }
+            chrome::fill(dc, &paint, color);
             image.paint(dc, canvas, true);
+            return;
         }
+        chrome::fill(dc, &paint, color);
     }
-    unsafe fn paint_contents(&self, dc: isize, r: RECT, w: u32) {
+    unsafe fn paint_contents(&self, dc: isize, r: RECT, paint: RECT, w: u32) {
         let settings = self.screen.get() == Screen::Settings;
         let palette = if settings { chrome::settings_palette() } else { crate::theme::current() };
         let home = self.screen.get() == Screen::Home;
         if home {
-            self.paint_home_background(dc, r, r);
+            self.paint_home_background(dc, r, paint);
         } else {
-            chrome::fill(dc, &r, palette.panel);
+            chrome::fill(dc, &paint, palette.panel);
         }
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;

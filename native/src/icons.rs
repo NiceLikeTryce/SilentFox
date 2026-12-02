@@ -54,6 +54,8 @@ pub enum Icon {
     CloseWindow,
     Plus,
     Pencil,
+    AudioOn,
+    AudioMuted,
 }
 impl Icon {
     fn segments(self) -> &'static [Segment] {
@@ -189,6 +191,32 @@ impl Icon {
                 M(14.7, 5.3),
                 L(18.7, 9.3),
             ],
+            Self::AudioOn => &[
+                M(3., 9.5),
+                L(7.2, 9.5),
+                L(12.2, 4.8),
+                L(12.2, 19.2),
+                L(7.2, 14.5),
+                L(3., 14.5),
+                Z,
+                M(15.4, 8.6),
+                C(17.3, 10.2, 17.3, 13.8, 15.4, 15.4),
+                M(18.0, 5.8),
+                C(21.4, 9.0, 21.4, 15.0, 18.0, 18.2),
+            ],
+            Self::AudioMuted => &[
+                M(3., 9.5),
+                L(7.2, 9.5),
+                L(12.2, 4.8),
+                L(12.2, 19.2),
+                L(7.2, 14.5),
+                L(3., 14.5),
+                Z,
+                M(15.8, 9.0),
+                L(21.2, 15.0),
+                M(21.2, 9.0),
+                L(15.8, 15.0),
+            ],
         }
     }
     pub unsafe fn paint(self, dc: HDC, r: RECT, color: u32) -> bool {
@@ -221,6 +249,8 @@ impl Icon {
                 56.
             } else if self == Self::CloseWindow {
                 46.
+            } else if matches!(self, Self::AudioOn | Self::AudioMuted) {
+                28.
             } else {
                 36.
             };

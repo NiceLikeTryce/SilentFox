@@ -37,6 +37,7 @@ pub enum Event {
     Changed(u64),
     Loading(u64),
     Favicon(u64, Option<(Url, Rc<Bitmap>)>),
+    Audio(u64),
     DocumentReady(u64),
     PageFocus(u64),
     VideoFocus(u64, String),
@@ -45,6 +46,7 @@ pub enum Event {
         u64,
         ICoreWebView2NewWindowRequestedEventArgs,
         ICoreWebView2Deferral,
+        bool,
     ),
     OpenImage(u64, Url),
     Key(u64, crate::shortcuts::Action),
@@ -70,6 +72,8 @@ pub struct Tab {
     controller: ICoreWebView2Controller,
     presentable: std::cell::Cell<bool>,
     favicon: Rc<RefCell<Option<Rc<Bitmap>>>>,
+    playing_audio: Rc<Cell<bool>>,
+    muted_state: Rc<Cell<bool>>,
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
     loading: Rc<Cell<Option<u64>>>,
@@ -99,11 +103,99 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
     }
 }
 
+type MiddleClickState = Rc<Cell<(bool, Option<std::time::Instant>)>>;
+
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
+const VK_MBUTTON: i32 = 0x04;
+const MIDDLE_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(crate) fn drain_middle_button() {
+    unsafe {
+        let _ = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_MBUTTON);
+    }
+}
+
+fn is_middle_click_popup(
+    js_state: (bool, Option<std::time::Instant>),
+    mbutton: i16,
+    lbutton: i16,
+    rbutton: i16,
+) -> bool {
+    let (down, last) = js_state;
+    let js_middle = down || last.is_some_and(|at| at.elapsed() <= MIDDLE_CLICK_WINDOW);
+    let os_middle = mbutton < 0 || ((mbutton & 1) != 0 && lbutton >= 0 && rbutton >= 0);
+    js_middle || os_middle
+}
+
+fn middle_click_nonce() -> Rc<str> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::fmt::Write;
+    let mut bytes = [0u8; 16];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Rc::from(hex)
+}
+
+fn handle_middle_click_message(message: &str, nonce: &str, state: &Cell<(bool, Option<std::time::Instant>)>) {
+    let Some(action) = message
+        .strip_prefix(nonce)
+        .and_then(|rest| rest.strip_prefix(':'))
+    else {
+        return;
+    };
+    match action {
+        "down" => state.set((true, Some(std::time::Instant::now()))),
+        "up" => state.set((false, Some(std::time::Instant::now()))),
+        "clear" => {
+            state.set((false, None));
+            drain_middle_button();
+        }
+        _ => {}
+    }
+}
+
+unsafe fn track_frame_middle_click(
+    frame: &ICoreWebView2Frame,
+    nonce: Rc<str>,
+    state: MiddleClickState,
+) {
+    if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
+        let nonce_msg = nonce.clone();
+        let state_msg = state.clone();
+        let _ = frame2.add_WebMessageReceived(
+            &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let message = text(|p| args.TryGetWebMessageAsString(p));
+                    handle_middle_click_message(&message, &nonce_msg, &state_msg);
+                }
+                Ok(())
+            })),
+            &mut 0,
+        );
+    }
+    if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
+        let _ = frame7.add_FrameCreated(
+            &FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(child) = args.and_then(|a| a.Frame().ok()) {
+                    track_frame_middle_click(&child, nonce.clone(), state.clone());
+                }
+                Ok(())
+            })),
+            &mut 0,
+        );
+    }
+}
+
 unsafe fn image_context_menu(
     core: &ICoreWebView2,
     env: &ICoreWebView2Environment,
     events: Rc<RefCell<Events>>,
     id: u64,
+    middle_click: MiddleClickState,
 ) -> windows::core::Result<()> {
     let (Ok(core), Ok(env)) = (
         core.cast::<ICoreWebView2_11>(),
@@ -129,6 +221,8 @@ unsafe fn image_context_menu(
     )?;
     core.add_ContextMenuRequested(
         &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            middle_click.set((false, None));
+            drain_middle_button();
             image.borrow_mut().take();
             let Some(args) = args else { return Ok(()) };
             let target = args.ContextMenuTarget()?;
@@ -308,6 +402,8 @@ impl Opening {
                         controller,
                         presentable: std::cell::Cell::new(false),
                         favicon: Default::default(),
+                        playing_audio: Default::default(),
+                        muted_state: Default::default(),
                         options_url: Default::default(),
                         ubo_start: Default::default(),
                         loading: Default::default(),
@@ -509,11 +605,22 @@ impl Opening {
                 || crate::webpackages::bundled_enabled());
         tab.youtube_startup_check = tab.full_ubo;
         tab.extension_id = id;
+        let nonce = middle_click_nonce();
         unsafe {
-            tab.configure(self.addons.clone())?;
+            tab.configure(self.addons.clone(), nonce.clone())?;
         }
 
         let tab = Rc::new(tab);
+        let middle_script = include_str!("middle-click.js").replace("__NONCE__", &nonce);
+        let document_script = if tab.full_ubo {
+            format!(
+                "{}\n{}",
+                include_str!("youtube-ubo.js"),
+                include_str!("scrollbar.js"),
+            )
+        } else {
+            include_str!("scrollbar.js").to_string()
+        };
         let ready = tab.clone();
         let events = self.events.clone();
         let token = self.token;
@@ -522,9 +629,15 @@ impl Opening {
             crate::startup_timing::mark("tab_ready");
             Ok(())
         }));
+        unsafe {
+            let _ = tab.core.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(middle_script),
+                None,
+            );
+        }
         if unsafe {
             tab.core.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(include_str!("scrollbar.js")),
+                &HSTRING::from(document_script),
                 &registered,
             )
         }.is_err() {
@@ -611,20 +724,53 @@ impl Tab {
             request.fail(e)
         }
     }
-    unsafe fn configure(&self, addons: Rc<RefCell<Addons>>) -> windows::core::Result<()> {
+    unsafe fn configure(
+        &self,
+        addons: Rc<RefCell<Addons>>,
+        nonce: Rc<str>,
+    ) -> windows::core::Result<()> {
         let events = self.events.clone();
         let core = &self.core;
         let id = self.id;
         let settings = core.Settings()?;
-        settings.SetIsWebMessageEnabled(false)?;
+        settings.SetIsWebMessageEnabled(true)?;
         settings.SetAreHostObjectsAllowed(false)?;
         if let Ok(s) = settings.cast::<ICoreWebView2Settings4>() {
             s.SetIsPasswordAutosaveEnabled(false)?;
             s.SetIsGeneralAutofillEnabled(false)?;
         }
         let mut token = 0;
-        image_context_menu(core, &self.env, events.clone(), id)?;
+        let middle_click: MiddleClickState = Rc::new(Cell::new((false, None)));
+        {
+            let nonce_msg = nonce.clone();
+            let state_msg = middle_click.clone();
+            let _ = core.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let message = text(|p| args.TryGetWebMessageAsString(p));
+                        handle_middle_click_message(&message, &nonce_msg, &state_msg);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
+            let nonce_frame = nonce;
+            let state_frame = middle_click.clone();
+            let _ = core4.add_FrameCreated(
+                &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(frame) = args.and_then(|a| a.Frame().ok()) {
+                        track_frame_middle_click(&frame, nonce_frame.clone(), state_frame.clone());
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        image_context_menu(core, &self.env, events.clone(), id, middle_click.clone())?;
         self.track_favicon();
+        self.track_audio();
         let blocks = self.permission_blocks.clone();
         core.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -895,6 +1041,7 @@ impl Tab {
             &mut token,
         )?;
         let signal = events.clone();
+        let middle_popup = middle_click.clone();
         core.add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, a| {
                 if let Some(a) = a {
@@ -907,8 +1054,12 @@ impl Tab {
                             || s == "about:blank"
                             || crate::url_drop::parse(&s).is_some())
                     {
+                        let mbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_MBUTTON);
+                        let lbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_LBUTTON);
+                        let rbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_RBUTTON);
+                        let middle = is_middle_click_popup(middle_popup.get(), mbutton, lbutton, rbutton);
                         let d = a.GetDeferral()?;
-                        signal.borrow().post(Event::Popup(id, a, d));
+                        signal.borrow().post(Event::Popup(id, a, d, !middle));
                     }
                 }
                 Ok(())
@@ -923,6 +1074,12 @@ impl Tab {
                     a.KeyEventKind(&mut kind)?;
                     let mut key = 0;
                     a.VirtualKey(&mut key)?;
+                    if matches!(kind, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                        && !matches!(key as u16, 0x10..=0x12 | 0x5B | 0x5C)
+                    {
+                        middle_click.set((false, None));
+                        drain_middle_button();
+                    }
                     let modifiers = crate::shortcuts::modifiers();
                     let action = shortcut_keys.borrow().action(key as u16, modifiers);
                     if matches!(kind, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
@@ -1524,15 +1681,74 @@ impl Tab {
             }
         }
     }
+    fn track_audio(&self) {
+        let Ok(core) = self.core.cast::<ICoreWebView2_8>() else {
+            return;
+        };
+        let mut playing = BOOL::default();
+        if unsafe { core.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+            self.playing_audio.set(playing.as_bool());
+        }
+        let mut muted = BOOL::default();
+        if unsafe { core.IsMuted(&mut muted) }.is_ok() {
+            self.muted_state.set(muted.as_bool());
+        }
+        let playing_flag = self.playing_audio.clone();
+        let events = self.events.clone();
+        let id = self.id;
+        let playing_handler =
+            IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core.and_then(|c| c.cast::<ICoreWebView2_8>().ok()) {
+                    let mut value = BOOL::default();
+                    if unsafe { core.IsDocumentPlayingAudio(&mut value) }.is_ok() {
+                        let next = value.as_bool();
+                        if playing_flag.replace(next) != next {
+                            events.borrow().post(Event::Audio(id));
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        let _ = unsafe { core.add_IsDocumentPlayingAudioChanged(&playing_handler, &mut 0) };
+
+        let muted_flag = self.muted_state.clone();
+        let events = self.events.clone();
+        let muted_handler = IsMutedChangedEventHandler::create(Box::new(move |core, _| {
+            if let Some(core) = core.and_then(|c| c.cast::<ICoreWebView2_8>().ok()) {
+                let mut value = BOOL::default();
+                if unsafe { core.IsMuted(&mut value) }.is_ok() {
+                    let next = value.as_bool();
+                    if muted_flag.replace(next) != next {
+                        events.borrow().post(Event::Audio(id));
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let _ = unsafe { core.add_IsMutedChanged(&muted_handler, &mut 0) };
+    }
+    pub fn audio_indicator(&self) -> Option<bool> {
+        if self.muted_state.get() {
+            Some(true)
+        } else if self.playing_audio.get() {
+            Some(false)
+        } else {
+            None
+        }
+    }
     pub fn muted(&self) -> Option<bool> {
         let core = self.core.cast::<ICoreWebView2_8>().ok()?;
         let mut muted = BOOL::default();
         unsafe { core.IsMuted(&mut muted).ok()? };
-        Some(muted.as_bool())
+        let value = muted.as_bool();
+        self.muted_state.set(value);
+        Some(value)
     }
     pub fn set_muted(&self, muted: bool) {
         if let Ok(core) = self.core.cast::<ICoreWebView2_8>() {
-            let _ = unsafe { core.SetIsMuted(muted) };
+            if unsafe { core.SetIsMuted(muted) }.is_ok() {
+                self.muted_state.set(muted);
+            }
         }
     }
     pub fn step(&self, d: isize) {
@@ -1593,5 +1809,54 @@ impl Tab {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn middle_click_messages_track_state() {
+        let state = Cell::new((false, None));
+        handle_middle_click_message("wrong:down", "nonce", &state);
+        assert_eq!(state.get().0, false);
+        assert!(state.get().1.is_none());
+
+        handle_middle_click_message("nonce:down", "nonce", &state);
+        assert!(state.get().0);
+        assert!(state.get().1.is_some());
+
+        handle_middle_click_message("nonce:up", "nonce", &state);
+        assert!(!state.get().0);
+        assert!(state.get().1.is_some());
+
+        handle_middle_click_message("nonce:clear", "nonce", &state);
+        assert!(!state.get().0);
+        assert!(state.get().1.is_none());
+    }
+
+    #[test]
+    fn middle_click_popup_combines_js_and_os_state() {
+        let now = Instant::now();
+        let stale = now - Duration::from_secs(2);
+
+        // JS says middle click down or recent up
+        assert!(is_middle_click_popup((true, Some(stale)), 0, 0, 0));
+        assert!(is_middle_click_popup((false, Some(now)), 0, 0, 0));
+        assert!(!is_middle_click_popup((false, Some(stale)), 0, 0, 0));
+
+        // OS says middle button currently held or pressed since last check (even if JS raced)
+        assert!(is_middle_click_popup((false, None), i16::MIN, 0, 0));
+        assert!(is_middle_click_popup((false, None), 1, 0, 0));
+
+        // Stale OS bit ignored while left/right button is physically down
+        assert!(!is_middle_click_popup((false, None), 1, i16::MIN, 0));
+        assert!(!is_middle_click_popup((false, None), 1, 0, i16::MIN));
+
+        // Plain left click does not trigger middle-click background mode
+        assert!(!is_middle_click_popup((false, None), 0, i16::MIN, 0));
+        assert!(!is_middle_click_popup((false, None), 0, 1, 0));
     }
 }

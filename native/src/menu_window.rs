@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS: usize = 0x534d;
+const CLIPPED_REGION: usize = 1 << (usize::BITS - 1);
 const BORDER_COLOR: u32 = 34; // DWMWA_BORDER_COLOR
 const STAGED_MENU: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxStagedMenu");
 
@@ -219,20 +220,70 @@ pub(crate) unsafe fn rounded_region(width: i32, height: i32, diameter: i32) -> H
     CreateRoundRectRgn(0, 0, width, height, diameter, diameter)
 }
 
-unsafe fn menu_region(window: HWND, bounds: RECT) -> HRGN {
+unsafe fn menu_dpi(window: HWND) -> i32 {
     let dc = GetDC(window);
-    let diameter = if dc == 0 {
-        16
+    if dc == 0 {
+        96
     } else {
-        let diameter = 16 * GetDeviceCaps(dc, LOGPIXELSX as i32).max(96) / 96;
+        let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
         ReleaseDC(window, dc);
-        diameter
-    };
+        dpi
+    }
+}
+
+unsafe fn menu_region(window: HWND, bounds: RECT) -> HRGN {
     rounded_region(
         bounds.right - bounds.left,
         bounds.bottom - bounds.top,
-        diameter,
+        16 * menu_dpi(window) / 96,
     )
+}
+
+unsafe fn menu_bounds(window: HWND) -> Option<(RECT, RECT)> {
+    let mut bounds = zeroed();
+    let mut client: RECT = zeroed();
+    if GetWindowRect(window, &mut bounds) == 0 || GetClientRect(window, &mut client) == 0 {
+        return None;
+    }
+    MapWindowPoints(window, 0, (&mut client as *mut RECT).cast(), 2);
+    OffsetRect(&mut client, -bounds.left, -bounds.top);
+    Some((bounds, client))
+}
+
+unsafe fn set_menu_shape(window: HWND, bounds: RECT, id: usize, previous_size: usize, cascade: bool) {
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let size = ((width as usize) << 16) | height as usize | if cascade { CLIPPED_REGION } else { 0 };
+    if size == previous_size {
+        return;
+    }
+    let region = if cascade {
+        let Some((_, client)) = menu_bounds(window) else { return };
+        // The native submenu paints its own frame and a shadow inside the trailing edges.
+        let dpi = menu_dpi(window);
+        let shadow = 3 * dpi / 96;
+        let right = client.right - shadow;
+        let bottom = client.bottom - shadow;
+        let diameter = (16 * dpi / 96).min(right - client.left).min(bottom - client.top);
+        if diameter <= 0 {
+            return;
+        }
+        CreateRoundRectRgn(client.left, client.top, right + 1, bottom + 1, diameter, diameter)
+    } else {
+        menu_region(window, bounds)
+    };
+    if region != 0 {
+        // SetWindowRgn sends nested position messages.
+        if SetWindowSubclass(window, Some(menu_proc), id, size) == 0 {
+            DeleteObject(region);
+        } else if SetWindowRgn(window, region, cascade as i32) == 0 {
+            DeleteObject(region);
+            SetWindowSubclass(window, Some(menu_proc), id, previous_size);
+        }
+    }
 }
 
 unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
@@ -240,17 +291,11 @@ unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
     else {
         return false;
     };
-    let mut bounds = zeroed();
-    let mut client: RECT = zeroed();
-    if GetWindowRect(window, &mut bounds) == 0 || GetClientRect(window, &mut client) == 0 {
-        return false;
-    }
+    let Some((bounds, client)) = menu_bounds(window) else { return false };
     let saved = SaveDC(dc);
     if saved == 0 {
         return false;
     }
-    MapWindowPoints(window, 0, (&mut client as *mut RECT).cast(), 2);
-    OffsetRect(&mut client, -bounds.left, -bounds.top);
     ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
     let region = menu_region(window, bounds);
     let brush = CreateSolidBrush(color);
@@ -286,23 +331,25 @@ unsafe extern "system" fn menu_proc(
             } else if showing {
                 GetWindowRect(window, &mut bounds);
             }
-            let width = bounds.right - bounds.left;
-            let height = bounds.bottom - bounds.top;
-            let size = ((width as usize) << 16) | height as usize;
-            if width > 0 && height > 0 && size != previous_size {
-                let region = menu_region(window, bounds);
-                if region != 0 {
-                    // SetWindowRgn sends nested position messages.
-                    if SetWindowSubclass(window, Some(menu_proc), id, size) == 0 {
-                        DeleteObject(region);
-                    } else if SetWindowRgn(window, region, 0) == 0 {
-                        DeleteObject(region);
-                        SetWindowSubclass(window, Some(menu_proc), id, previous_size);
-                    }
+            set_menu_shape(window, bounds, id, previous_size, false);
+        }
+        WM_WINDOWPOSCHANGED if l != 0 => {
+            let flags = (*(l as *const WINDOWPOS)).flags;
+            let result = DefSubclassProc(window, message, w, l);
+            if GetPropW(window, STAGED_MENU) == 1 {
+                reveal_popup(window);
+            } else if (flags & SWP_SHOWWINDOW != 0 || flags & SWP_NOSIZE == 0)
+                && IsWindowVisible(window) != 0
+                && popup_menu(window).is_some_and(|menu| !is_root_popup(menu))
+            {
+                let mut bounds = zeroed();
+                if GetWindowRect(window, &mut bounds) != 0 {
+                    set_menu_shape(window, bounds, id, previous_size, true);
                 }
             }
+            return result;
         }
-        WM_WINDOWPOSCHANGED | WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
+        WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
             let result = DefSubclassProc(window, message, w, l);
             reveal_popup(window);
             return result;
@@ -348,6 +395,7 @@ mod tests {
         static CASCADE: Cell<HMENU> = const { Cell::new(0) };
         static TICKS: Cell<u32> = const { Cell::new(0) };
         static OPAQUE: Cell<bool> = const { Cell::new(false) };
+        static FRAME_CLIPPED: Cell<bool> = const { Cell::new(false) };
     }
 
     unsafe extern "system" fn open_cascade(owner: HWND, _: u32, _: usize, _: u32) {
@@ -377,6 +425,20 @@ mod tests {
                     GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED as isize == 0
                         && GetPropW(window, STAGED_MENU) == 0,
                 );
+                let region = CreateRectRgn(0, 0, 0, 0);
+                let mut actual = zeroed();
+                FRAME_CLIPPED.set(
+                    GetWindowRgn(window, region) > 1
+                        && GetRgnBox(region, &mut actual) > 1
+                        && menu_bounds(window).is_some_and(|(_, client)| {
+                            let shadow = 3 * menu_dpi(window) / 96;
+                            [actual.left, actual.top, actual.right, actual.bottom]
+                                == [client.left, client.top, client.right - shadow, client.bottom - shadow]
+                                && PtInRegion(region, actual.left, actual.top) == 0
+                                && PtInRegion(region, actual.right / 2, actual.bottom / 2) != 0
+                        }),
+                );
+                DeleteObject(region);
                 PostThreadMessageW(thread, WM_KEYDOWN, 0x0d, 0);
             }
         }
@@ -384,6 +446,12 @@ mod tests {
 
     #[test]
     fn submenu_stays_opaque_and_can_be_selected() {
+        for color in [0x202020, 0xf8f8f8] {
+            verify_submenu(color);
+        }
+    }
+
+    fn verify_submenu(color: u32) {
         unsafe {
             let owner = CreateWindowExW(
                 0,
@@ -418,8 +486,9 @@ mod tests {
             CASCADE.set(submenu);
             TICKS.set(0);
             OPAQUE.set(false);
+            FRAME_CLIPPED.set(false);
             assert_ne!(SetTimer(owner, 1, 40, Some(open_cascade)), 0);
-            let selected = track(owner, 0, vec![menu, submenu], 0x202020, || {
+            let selected = track(owner, 0, vec![menu, submenu], color, || {
                 TrackPopupMenu(
                     menu,
                     TPM_RETURNCMD | TPM_NOANIMATION,
@@ -438,6 +507,7 @@ mod tests {
                 "the visible cascade must use native opaque painting"
             );
             assert_eq!(selected, 42);
+            assert!(FRAME_CLIPPED.get(), "the native frame and shadow must be outside the region");
         }
     }
 }

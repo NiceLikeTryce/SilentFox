@@ -18,6 +18,104 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+pub const PRIVATE_BADGE_WIDTH: u32 = 38;
+const PRIVATE_PURPLE: u32 = 0x00f987bd;
+
+pub unsafe fn paint_private_outline(hwnd: HWND, width: i32) {
+    let mut rect: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut rect) == 0 {
+        return;
+    }
+    rect = RECT {
+        left: 0,
+        top: 0,
+        right: rect.right - rect.left,
+        bottom: rect.bottom - rect.top,
+    };
+    let dc = GetWindowDC(hwnd);
+    if dc == 0 {
+        return;
+    }
+    for edge in [
+        RECT {
+            bottom: width,
+            ..rect
+        },
+        RECT {
+            top: rect.bottom - width,
+            ..rect
+        },
+        RECT {
+            right: width,
+            ..rect
+        },
+        RECT {
+            left: rect.right - width,
+            ..rect
+        },
+    ] {
+        fill(dc, &edge, PRIVATE_PURPLE);
+    }
+    ReleaseDC(hwnd, dc);
+}
+
+pub unsafe fn paint_private_badge(dc: HDC, controls: RECT, scale: f32) {
+    let x = controls.left as f32 - 35. * scale;
+    let y = (controls.top + controls.bottom) as f32 * 0.5 - 12. * scale;
+    let purple = 0x009e3977;
+    rounded_fill(
+        dc,
+        (x, y, 28. * scale, 24. * scale),
+        Some(10. * scale),
+        purple,
+        255,
+    );
+    let mut graphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let mut path = ptr::null_mut();
+    let mut brush = ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+        for points in [
+            [(5., 8.), (8., 6.), (11., 7.), (14., 9.)],
+            [(14., 9.), (17., 7.), (20., 6.), (23., 8.)],
+            [(23., 8.), (23., 16.), (19., 19.), (14., 13.)],
+            [(14., 13.), (9., 19.), (5., 16.), (5., 8.)],
+        ] {
+            let [(a, b), (c, d), (e, f), (g, h)] = points;
+            GdipAddPathBezier(
+                path,
+                x + a * scale,
+                y + b * scale,
+                x + c * scale,
+                y + d * scale,
+                x + e * scale,
+                y + f * scale,
+                x + g * scale,
+                y + h * scale,
+            );
+        }
+        GdipClosePathFigure(path);
+        for eye in [8., 15.5] {
+            GdipAddPathEllipse(
+                path,
+                x + eye * scale,
+                y + 10. * scale,
+                4.5 * scale,
+                2.8 * scale,
+            );
+        }
+        if GdipCreateSolidFill(0xffffffff, &mut brush) == 0 {
+            GdipFillPath(graphics, brush, path);
+            GdipDeleteBrush(brush);
+        }
+        GdipDeletePath(path);
+    }
+    GdipDeleteGraphics(graphics);
+}
+
 unsafe fn is_text_field(hwnd: HWND) -> bool {
     let mut name = [0u16; 32];
     let count = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
@@ -96,6 +194,8 @@ const HOVER_PEER: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxHoverPee
 const SHORTCUT_CURSOR: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxShortcutCursor");
 const TAB_HIGHLIGHTED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabHighlighted");
 const CLOSE_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabCloseHover");
+const AUDIO_HOVER_STATE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabAudioHover");
+const AUDIO_PRESSED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTabAudioPressed");
 const DRAGGED_TAB: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxDraggedTab");
 const HOVER_TIMER: usize = 0xC077;
 const TRANSLATE_DISMISSED: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxTranslateDismissed");
@@ -235,7 +335,26 @@ unsafe extern "system" fn hover_button(
         0x02A3 => GetPropW(hwnd, CLOSE_HOVER_STATE) == 2, // WM_MOUSELEAVE
         _ => false,
     };
-    if close_transition {
+    let audio_transition = match message {
+        WM_MOUSEMOVE if w & 1 == 0 => {
+            let state = GetPropW(hwnd, AUDIO_HOVER_STATE);
+            if state != 0 {
+                let mut client: RECT = zeroed();
+                GetClientRect(hwnd, &mut client);
+                let pt = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                let inside = tab_audio_rect(client).is_some_and(|r| PtInRect(&r, pt) != 0);
+                (inside && state == 1) || (!inside && state == 2)
+            } else {
+                false
+            }
+        }
+        0x02A3 => GetPropW(hwnd, AUDIO_HOVER_STATE) == 2, // WM_MOUSELEAVE
+        _ => false,
+    };
+    if close_transition || audio_transition {
         RedrawWindow(
             hwnd,
             ptr::null(),
@@ -306,6 +425,8 @@ unsafe extern "system" fn hover_button(
             });
             RemovePropW(hwnd, TAB_HIGHLIGHTED);
             RemovePropW(hwnd, CLOSE_HOVER_STATE);
+            RemovePropW(hwnd, AUDIO_HOVER_STATE);
+            RemovePropW(hwnd, AUDIO_PRESSED);
             RemovePropW(hwnd, SHORTCUT_CURSOR);
             let peer = RemovePropW(hwnd, HOVER_PEER);
             if peer != 0 {
@@ -1081,6 +1202,59 @@ pub unsafe fn clip_to_tab_pill(hwnd: HWND, pill: RECT) {
     DeleteObject(part);
 }
 
+pub fn tab_audio_rect(rect: RECT) -> Option<RECT> {
+    let height = rect.bottom - rect.top;
+    let width = rect.right - rect.left;
+    if height <= 0 || width <= 0 {
+        return None;
+    }
+    let pixels = |n| (height * n + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32;
+    let body = tab_body(rect);
+    let side = pixels(20).clamp(12, (body.bottom - body.top).max(12));
+    if width < side + pixels(4) {
+        return None;
+    }
+    let right = rect.right - pixels(2);
+    let left = right - side;
+    let top = (body.top + body.bottom - side) / 2;
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom: top + side,
+    })
+}
+
+pub unsafe fn point_in_tab_audio(hwnd: HWND, lparam: LPARAM) -> bool {
+    let mut client: RECT = zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        return false;
+    }
+    let pt = POINT {
+        x: lparam as i16 as i32,
+        y: (lparam >> 16) as i16 as i32,
+    };
+    tab_audio_rect(client).is_some_and(|r| PtInRect(&r, pt) != 0)
+}
+
+pub unsafe fn set_tab_audio_pressed(hwnd: HWND, pressed: bool) {
+    let prev = GetPropW(hwnd, AUDIO_PRESSED) != 0;
+    if prev == pressed {
+        return;
+    }
+    if pressed {
+        SetPropW(hwnd, AUDIO_PRESSED, 1);
+    } else {
+        RemovePropW(hwnd, AUDIO_PRESSED);
+    }
+    RedrawWindow(
+        hwnd,
+        ptr::null(),
+        0,
+        RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+    );
+}
+
 pub enum Face<'a> {
     Preference(&'a str),
     Category(&'a str, bool),
@@ -1088,7 +1262,7 @@ pub enum Face<'a> {
     AddonCategory(&'a str, bool),
     Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
-    Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>),
+    Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>, Option<bool>),
     Glyph(&'a str),
     Navigation(&'a str),
     NewTab,
@@ -1403,6 +1577,7 @@ pub unsafe fn draw_tab_preview(
     close_left: i32,
     title: &str,
     favicon: Option<&crate::home_page::Bitmap>,
+    audio: Option<bool>,
     color: u32,
     ink: u32,
 ) {
@@ -1415,6 +1590,8 @@ pub unsafe fn draw_tab_preview(
         },
         title,
         favicon,
+        audio,
+        false,
         ink,
     );
     let mut close = tab_body(RECT {
@@ -1430,12 +1607,15 @@ unsafe fn draw_tab_label(
     rect: RECT,
     text: &str,
     favicon: Option<&crate::home_page::Bitmap>,
+    audio: Option<bool>,
+    audio_hot: bool,
     ink: u32,
 ) {
     let pixels = |n| {
         ((rect.bottom - rect.top) * n + TAB_CONTROL_HEIGHT as i32 / 2) / TAB_CONTROL_HEIGHT as i32
     };
     let mut text_bounds = tab_body(rect);
+    let audio_slot = audio.and_then(|muted| tab_audio_rect(rect).map(|bounds| (muted, bounds)));
     let left = rect.left + pixels(8);
     let size = pixels(16).min((rect.right - left).max(0));
     let top = (text_bounds.top + text_bounds.bottom - size) / 2;
@@ -1445,35 +1625,67 @@ unsafe fn draw_tab_label(
         right: left + size,
         bottom: top + size,
     };
-    if size > 0 && !favicon.is_some_and(|icon| icon.paint_icon(dc, slot)) {
+    let show_favicon = audio_slot.is_none_or(|(_, bounds)| slot.right + pixels(2) <= bounds.left);
+    if show_favicon && size > 0 && !favicon.is_some_and(|icon| icon.paint_icon(dc, slot)) {
         crate::icons::Icon::Globe.paint(dc, slot, ink);
     }
-    text_bounds.left = slot.right + pixels(5);
-    text_bounds.right -= pixels(1);
-    let font = chrome_font(-pixels(12).max(1));
-    let saved = SaveDC(dc);
-    SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, ink);
-    let title = tab_title(dc, text, text_bounds.right - text_bounds.left);
-    DrawTextW(
-        dc,
-        title.as_ptr(),
-        -1,
-        &mut text_bounds,
-        DT_LEFT | DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
-    );
-    RestoreDC(dc, saved);
-    DeleteObject(font);
+    if show_favicon {
+        text_bounds.left = slot.right + pixels(5);
+        text_bounds.right = match audio_slot {
+            Some((_, bounds)) => (bounds.left - pixels(4)).max(text_bounds.left),
+            None => rect.right - pixels(1),
+        };
+        let font = chrome_font(-pixels(12).max(1));
+        let saved = SaveDC(dc);
+        SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, ink);
+        let title = tab_title(dc, text, text_bounds.right - text_bounds.left);
+        DrawTextW(
+            dc,
+            title.as_ptr(),
+            -1,
+            &mut text_bounds,
+            DT_LEFT | DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
+        );
+        RestoreDC(dc, saved);
+        DeleteObject(font);
+    }
+    if let Some((muted, bounds)) = audio_slot {
+        let mut icon_ink = ink;
+        if audio_hot {
+            let palette = crate::theme::current();
+            let side = (bounds.right - bounds.left) as f32;
+            let highlight = crate::theme::mix(palette.selected, palette.selected_ink, 35);
+            rounded_fill(
+                dc,
+                (bounds.left as f32, bounds.top as f32, side, side),
+                Some(side),
+                white_text_background(highlight),
+                255,
+            );
+            icon_ink = 0x00ffffff;
+        }
+        let icon = if muted {
+            crate::icons::Icon::AudioMuted
+        } else {
+            crate::icons::Icon::AudioOn
+        };
+        icon.paint(dc, bounds, icon_ink);
+    }
 }
 
 unsafe fn chrome_font(height: i32) -> HFONT {
+    chrome_font_weight(height, 400)
+}
+
+unsafe fn chrome_font_weight(height: i32, weight: i32) -> HFONT {
     CreateFontW(
         height,
         0,
         0,
         0,
-        400,
+        weight,
         0,
         0,
         0,
@@ -1543,6 +1755,28 @@ fn tab_titles_use_two_dots_only_when_truncated() {
         assert_eq!(long, wide("Page.."));
         assert!(String::from_utf16(&unicode).is_ok());
     }
+}
+
+#[test]
+fn tab_audio_button_fits_before_close_and_hides_when_too_narrow() {
+    let normal = RECT {
+        left: 0,
+        top: 0,
+        right: 192,
+        bottom: TAB_CONTROL_HEIGHT as i32,
+    };
+    let audio = tab_audio_rect(normal).expect("audio button fits in normal tab");
+    assert_eq!(audio.right - audio.left, 20);
+    assert_eq!(audio.bottom - audio.top, 20);
+    assert_eq!(audio.right, 190);
+
+    let tiny = RECT {
+        left: 0,
+        top: 0,
+        right: 19,
+        bottom: TAB_CONTROL_HEIGHT as i32,
+    };
+    assert!(tab_audio_rect(tiny).is_none());
 }
 
 pub unsafe fn buffered(dc: HDC, rect: RECT, paint: impl FnOnce(HDC)) {
@@ -1918,7 +2152,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         r
     };
     let tab = match face {
-        Face::Tab(_, _, peer, _) | Face::CloseTab(_, peer) => {
+        Face::Tab(_, _, peer, _, _) | Face::CloseTab(_, peer) => {
             let mut other: RECT = zeroed();
             GetWindowRect(peer, &mut other);
             MapWindowPoints(0, item.hwndItem, (&mut other as *mut RECT).cast(), 2);
@@ -2259,23 +2493,38 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         ink
     };
-    if let Face::Tab(title, _, _, favicon) = face {
-        draw_tab_label(dc, item.rcItem, title, favicon, ink);
+    if let Face::Tab(title, _, _, favicon, audio) = face {
+        let audio_hot = if audio.is_some() {
+            let over_audio = drag == 0
+                && !disabled
+                && tab_audio_rect(item.rcItem).is_some_and(|bounds| PtInRect(&bounds, point) != 0);
+            SetPropW(item.hwndItem, AUDIO_HOVER_STATE, if over_audio { 2 } else { 1 });
+            over_audio || GetPropW(item.hwndItem, AUDIO_PRESSED) != 0
+        } else {
+            RemovePropW(item.hwndItem, AUDIO_HOVER_STATE);
+            false
+        };
+        draw_tab_label(dc, item.rcItem, title, favicon, audio, audio_hot, ink);
         RestoreDC(dc, saved);
         DeleteObject(brush);
         DeleteObject(outline);
         return;
     }
-    let font = chrome_font(match face {
+    let font_height = match face {
         Face::AddonCategory(..) => -16,
         Face::Category(..) => -15,
         Face::CenteredAction(_) | Face::Vpn(_) => -14,
         _ if label => -13,
         _ => -19,
-    });
+    };
+    let vpn_label = matches!(face, Face::Vpn(_));
+    let font = chrome_font_weight(font_height, if vpn_label { 600 } else { 400 });
     SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     let mut glyph_bounds = r;
+    if vpn_label {
+        OffsetRect(&mut glyph_bounds, 0, 1);
+    }
     if extensions {
         // Keep the glyph aligned with the menu in the taller click target.
         OffsetRect(&mut glyph_bounds, 0, -2);

@@ -194,6 +194,7 @@ impl TabStrip {
                     false,
                     close,
                     item.favicon.as_deref(),
+                    None,
                 ))
             } else if hwnd == close {
                 Some(Face::CloseTab(false, tab))

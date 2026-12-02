@@ -118,6 +118,10 @@ impl Preview {
         Some(Self { hwnd, image })
     }
 
+    pub(super) unsafe fn hide(&self) {
+        ShowWindow(self.hwnd, SW_HIDE);
+    }
+
     pub(super) unsafe fn move_to(&self, x: i32, y: i32) {
         SetWindowPos(
             self.hwnd,
@@ -126,7 +130,7 @@ impl Preview {
             y,
             0,
             0,
-            SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
 

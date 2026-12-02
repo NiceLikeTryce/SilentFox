@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::mem::{size_of, zeroed};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    mem::{size_of, zeroed},
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+};
 use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
 
 fn was_maximized(placement: WINDOWPLACEMENT) -> bool {
@@ -26,6 +33,59 @@ pub unsafe fn restore_placement(hwnd: isize, mut placement: WINDOWPLACEMENT) -> 
 pub struct WindowState {
     bounds: [i32; 4],
     maximized: bool,
+}
+
+struct WindowSave {
+    folder: PathBuf,
+    state: WindowState,
+    titles: HashMap<String, String>,
+}
+
+struct Saver {
+    sender: mpsc::Sender<WindowSave>,
+    worker: thread::JoinHandle<()>,
+}
+
+thread_local! {
+    static SAVER: RefCell<Option<Saver>> = const { RefCell::new(None) };
+}
+
+pub(super) fn save(folder: PathBuf, state: WindowState, titles: HashMap<String, String>) {
+    SAVER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let (sender, queue) = mpsc::channel::<WindowSave>();
+            let worker = thread::Builder::new()
+                .name("SilentFox window settings".into())
+                .spawn(move || {
+                    for save in queue {
+                        let _ = crate::personalize::Prefs::update(&save.folder, |prefs| {
+                            if !silentfox::proxy::enabled() {
+                                prefs.window_state = Some(save.state);
+                            }
+                            for (url, _) in &prefs.address_choices {
+                                if let Some(title) = save.titles.get(url) {
+                                    prefs.address_titles.insert(url.clone(), title.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            if let Ok(worker) = worker {
+                *slot = Some(Saver { sender, worker });
+            }
+        }
+        if let Some(saver) = slot.as_ref() {
+            let _ = saver.sender.send(WindowSave { folder, state, titles });
+        }
+    });
+}
+
+pub(super) fn flush_saves() {
+    if let Some(Saver { sender, worker }) = SAVER.with(|slot| slot.borrow_mut().take()) {
+        drop(sender);
+        let _ = worker.join();
+    }
 }
 
 impl WindowState {

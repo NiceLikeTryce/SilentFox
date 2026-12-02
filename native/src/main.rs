@@ -73,6 +73,8 @@ const READER_SCROLL_TIMER: usize = 0xC07A;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
+const DRAG_FLUSH_TIMER: usize = 0xC07C;
+const DRAG_MOVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
 const WARM_TAB_LIFETIME_MS: u32 = 30_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -222,6 +224,9 @@ fn private_window() -> bool {
             .skip(1)
             .any(|arg| arg == "--private-window")
     })
+}
+fn private_border_width() -> i32 {
+    (2.0 * nwg::scale_factor()).round().max(1.0) as i32
 }
 
 fn browser_name() -> &'static str {
@@ -469,27 +474,18 @@ impl Browser {
         if let Some(state) = window_state::WindowState::capture(hwnd, before_fullscreen) {
             if let Ok(executable) = std::env::current_exe() {
                 if let Some(folder) = executable.parent() {
-                    let titles = self.recent_titles.borrow();
-                    let _ = Prefs::update(folder, |prefs| {
-                        if !silentfox::proxy::enabled() {
-                            prefs.window_state = Some(state);
-                        }
-                        for (url, _) in &prefs.address_choices {
-                            if let Some(title) = titles.get(url) {
-                                prefs.address_titles.insert(url.clone(), title.clone());
-                            }
-                        }
-                    });
+                    window_state::save(folder.to_owned(), state, self.recent_titles.borrow().clone());
                 }
             }
         }
     }
     fn layout_tabs(&self, w: u32) {
         let tabs = self.tabs.borrow();
+        let reserved = 196 + if private_window() { chrome::PRIVATE_BADGE_WIDTH } else { 0 };
         let visible = tabs
             .len()
-            .min((w.saturating_sub(196) / 100).max(1) as usize);
-        let width = ((w.saturating_sub(196) / visible as u32).clamp(46, 219)) as i32;
+            .min((w.saturating_sub(reserved) / 100).max(1) as usize);
+        let width = ((w.saturating_sub(reserved) / visible.max(1) as u32).clamp(46, 219)) as i32;
         let first = (self.active.get() + 1).saturating_sub(visible);
         let scale = nwg::scale_factor();
         let px = |n: i32| (n as f64 * scale).round() as i32;
@@ -733,7 +729,7 @@ impl Browser {
             InvalidateRect(self.canvas.handle.hwnd().unwrap() as _, ptr::null(), 0);
         }
     }
-    unsafe fn paint_frame(&self, hwnd: isize, dc: isize) {
+    unsafe fn paint_frame(&self, hwnd: isize, dc: isize, dirty: Option<RECT>) {
         use windows_sys::Win32::Graphics::Gdi::*;
         let mut rect: RECT = zeroed();
         GetClientRect(hwnd, &mut rect);
@@ -743,25 +739,46 @@ impl Browser {
         if page.top > 0 {
             rect.bottom = rect.bottom.min(page.top);
         }
+        let clip = match dirty {
+            Some(d) => RECT {
+                left: rect.left.max(d.left),
+                top: rect.top.max(d.top),
+                right: rect.right.min(d.right),
+                bottom: rect.bottom.min(d.bottom),
+            },
+            None => rect,
+        };
+        if clip.right <= clip.left || clip.bottom <= clip.top {
+            return;
+        }
         let palette = theme::current();
         let mut bounds: RECT = zeroed();
         GetWindowRect(self.new_tab.handle.hwnd().unwrap() as isize, &mut bounds);
         MapWindowPoints(0, hwnd, &mut bounds as *mut RECT as _, 2);
-        chrome::buffered(dc, rect, |buffer| {
-            chrome::fill(buffer, &rect, palette.toolbar);
-            chrome::fill(
-                buffer,
-                &RECT {
-                    bottom: bounds.bottom + 2,
-                    ..rect
-                },
-                if GetForegroundWindow() == hwnd {
-                    palette.frame
-                } else {
-                    palette.inactive
-                },
-            );
-            theme::paint_header(buffer, hwnd, rect);
+        chrome::buffered(dc, clip, |buffer| {
+            chrome::fill(buffer, &clip, palette.toolbar);
+            let frame_bottom = (bounds.bottom + 2).min(clip.bottom);
+            if frame_bottom > clip.top {
+                chrome::fill(
+                    buffer,
+                    &RECT {
+                        bottom: frame_bottom,
+                        ..clip
+                    },
+                    if GetForegroundWindow() == hwnd {
+                        palette.frame
+                    } else {
+                        palette.inactive
+                    },
+                );
+            }
+            theme::paint_header(buffer, hwnd, clip);
+            if private_window() {
+                let mut controls: RECT = zeroed();
+                GetWindowRect(self.minimize.handle.hwnd().unwrap() as isize, &mut controls);
+                MapWindowPoints(0, hwnd, (&mut controls as *mut RECT).cast(), 2);
+                chrome::paint_private_badge(buffer, controls, nwg::scale_factor() as f32);
+            }
             chrome::translucent_field(buffer, self.address_pill_bounds(hwnd), true);
         });
     }
@@ -996,7 +1013,14 @@ impl Browser {
                 match target {
                     Destination::Address(u) => web.navigate(&u),
                     Destination::ExtensionOptions(page) => web.open_options(&page),
-                    Destination::Popup(p) => web.attach_popup(&p.0, active && !self.is_minimized()),
+                    Destination::Popup(p) => {
+                        let outcome = web.attach_popup(&p.0, active && !self.is_minimized());
+                        drop(p);
+                        if !active {
+                            web.visible(false);
+                        }
+                        outcome
+                    }
                 }
             });
             if let Err(e) = result {
@@ -1077,6 +1101,7 @@ impl Browser {
             | Event::Changed(i)
             | Event::Loading(i)
             | Event::Favicon(i, ..)
+            | Event::Audio(i)
             | Event::Popup(i, ..)
             | Event::OpenImage(i, _)
             | Event::Key(i, _) => *i,
@@ -1103,6 +1128,11 @@ impl Browser {
                     completion.remember_favicon(&url, icon);
                     completion.refresh_icons(|url| self.home_data.cached_icon(url));
                 }
+                if let Some(i) = index {
+                    chrome::invalidate_tab(&self.tabs.borrow()[i].button);
+                }
+            }
+            Event::Audio(_) => {
                 if let Some(i) = index {
                     chrome::invalidate_tab(&self.tabs.borrow()[i].button);
                 }
@@ -1183,9 +1213,9 @@ impl Browser {
                     }
                 }
             }
-            Event::Popup(_, args, deferral) => {
+            Event::Popup(_, args, deferral, activate) => {
                 if index.is_some() && !self.busy.get() {
-                    self.open_web_tab(Destination::Popup(PopupTarget(args, deferral)), false);
+                    self.open_web_tab(Destination::Popup(PopupTarget(args, deferral)), activate);
                 } else {
                     let _ = unsafe { deferral.Complete() };
                 }
@@ -3509,6 +3539,7 @@ impl Drop for BrowserWindow {
 }
 fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
     let app = Rc::new(Browser::new(source)?);
+    unsafe { tab_drag::register(&app); }
     let drop_registration = url_drop::register(&app);
     let addon_search_clip = nwg::bind_raw_event_handler(
         &app.panel.search_clip.handle,
@@ -3580,11 +3611,36 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     let repaint_pending = Cell::new(false);
     let last_artwork_frame = Cell::new(None);
     let minimized = Cell::new(false);
+    let dragging_window = Cell::new(false);
+    let last_drag_move = Cell::new(None::<Instant>);
+    let pending_drag_pos = Cell::new(None::<(i32, i32)>);
+    let flushing_drag_pos = Cell::new(false);
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
             unsafe {
+                if let Some(result) = tab_drag::receive(&a, msg, w, l) {
+                    return Some(result);
+                }
                 match msg {
+                    WM_TIMER if w == DRAG_FLUSH_TIMER => {
+                        KillTimer(raw as _, DRAG_FLUSH_TIMER);
+                        if let Some((x, y)) = pending_drag_pos.take() {
+                            last_drag_move.set(Some(Instant::now()));
+                            flushing_drag_pos.set(true);
+                            SetWindowPos(
+                                raw as _,
+                                0,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            flushing_drag_pos.set(false);
+                        }
+                        Some(0)
+                    }
                     WM_TIMER if w == manager::SWITCH_TIMER => {
                         a.panel.tick(raw as _);
                         Some(0)
@@ -3644,13 +3700,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         let mut paint = zeroed();
                         let dc = BeginPaint(raw as _, &mut paint);
                         if dc != 0 {
-                            a.paint_frame(raw as _, dc);
+                            a.paint_frame(raw as _, dc, Some(paint.rcPaint));
                             EndPaint(raw as _, &paint);
                         }
                         Some(0)
                     }
                     WM_PRINTCLIENT => {
-                        a.paint_frame(raw as _, w as _);
+                        a.paint_frame(raw as _, w as _, None);
                         Some(0)
                     }
                     WM_NCCALCSIZE if a.fullscreen.get().is_some() => Some(0),
@@ -3703,7 +3759,22 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(0)
                     }
                     WM_NCACTIVATE => Some(DefWindowProcW(raw as _, msg, w, -1)),
+                    WM_NCPAINT if private_window() && a.fullscreen.get().is_none() => {
+                        chrome::paint_private_outline(raw as _, private_border_width());
+                        Some(0)
+                    }
                     WM_NCPAINT => Some(0),
+                    WM_NCCALCSIZE if private_window() && IsIconic(raw as _) == 0 && l != 0 => {
+                        // RECT is the first field of NCCALCSIZE_PARAMS when wParam is true.
+                        let bounds = &mut *(l as *mut RECT);
+                        let width = private_border_width();
+                        if bounds.right - bounds.left > 2 * width
+                            && bounds.bottom - bounds.top > 2 * width
+                        {
+                            InflateRect(bounds, -width, -width);
+                        }
+                        Some(0)
+                    }
                     WM_NCCALCSIZE if IsIconic(raw as _) == 0 => Some(0),
                     WM_GETMINMAXINFO => {
                         let info = &mut *(l as *mut MINMAXINFO);
@@ -3748,6 +3819,68 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(chrome::settings_edit_color(w as isize))
                     }
                     WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
+                    WM_ENTERSIZEMOVE => {
+                        dragging_window.set(true);
+                        last_drag_move.set(None);
+                        pending_drag_pos.set(None);
+                        None
+                    }
+                    WM_EXITSIZEMOVE => {
+                        dragging_window.set(false);
+                        KillTimer(raw as _, DRAG_FLUSH_TIMER);
+                        if let Some((x, y)) = pending_drag_pos.take() {
+                            flushing_drag_pos.set(true);
+                            SetWindowPos(
+                                raw as _,
+                                0,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            flushing_drag_pos.set(false);
+                        }
+                        None
+                    }
+                    WM_WINDOWPOSCHANGING
+                        if dragging_window.get() && !flushing_drag_pos.get() && l != 0 =>
+                    {
+                        let pos = &mut *(l as *mut WINDOWPOS);
+                        let mut current: RECT = zeroed();
+                        let has_rect = GetWindowRect(raw as _, &mut current) != 0;
+                        let same_size = pos.flags & SWP_NOSIZE != 0
+                            || (has_rect
+                                && pos.cx == current.right - current.left
+                                && pos.cy == current.bottom - current.top);
+                        if same_size
+                            && pos.flags & SWP_NOMOVE == 0
+                            && pos.flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED) == 0
+                        {
+                            if has_rect && pos.x == current.left && pos.y == current.top {
+                                pos.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
+                                return Some(0);
+                            }
+                            let now = Instant::now();
+                            if last_drag_move
+                                .get()
+                                .is_some_and(|prev| now.duration_since(prev) < DRAG_MOVE_INTERVAL)
+                            {
+                                let had_pending =
+                                    pending_drag_pos.replace(Some((pos.x, pos.y))).is_some();
+                                if !had_pending {
+                                    SetTimer(raw as _, DRAG_FLUSH_TIMER, 10, None);
+                                }
+                                pos.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
+                                return Some(0);
+                            }
+                            last_drag_move.set(Some(now));
+                            if pending_drag_pos.take().is_some() {
+                                KillTimer(raw as _, DRAG_FLUSH_TIMER);
+                            }
+                        }
+                        None
+                    }
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
                         let returned = match msg {
                             WM_ACTIVATE => {
@@ -3755,6 +3888,8 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                     if let Some(completion) = &a.completion {
                                         completion.hide();
                                     }
+                                } else if w as u16 == WA_ACTIVE as u16 {
+                                    engine::drain_middle_button();
                                 }
                                 a.address_brush.borrow_mut().take();
                                 RedrawWindow(
@@ -4044,6 +4179,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 }
                                 if t.button.handle.hwnd().unwrap() as isize == item.hwndItem {
                                     let favicon = t.web.as_ref().and_then(|web| web.favicon());
+                                    let audio = t.web.as_ref().and_then(|web| web.audio_indicator());
                                     chrome::draw(
                                         item,
                                         chrome::Face::Tab(
@@ -4051,6 +4187,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                             active,
                                             t.close.handle.hwnd().unwrap() as isize,
                                             favicon.as_deref(),
+                                            audio,
                                         ),
                                     );
                                     return Some(1);
@@ -4418,7 +4555,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11)
                         } < 0
                         {
-                            a.open_link_tab(url, false);
+                            a.open_link_tab(url, true);
                         } else {
                             a.navigate(url, None, false);
                         }
@@ -4582,9 +4719,10 @@ fn run() -> Result<(), nwg::NwgError> {
     startup_timing::mark("message_loop");
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyState, VK_CONTROL,
+            GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
         };
         let mut middle_down = 0;
+        let mut audio_down: isize = 0;
         let mut shortcuts = shortcut_drag::Gesture::default();
         let mut drag = tab_drag::Gesture::default();
         let mut address_drag = url_drop::AddressDrag::default();
@@ -4615,7 +4753,11 @@ fn run() -> Result<(), nwg::NwgError> {
                 window.app.new_window_requested.replace(false).then(|| window.app.clone())
             }) {
                 match create_window(Some(&app)) {
-                    Ok(window) => windows.push(window),
+                    Ok(window) => {
+                        window.app.window.set_visible(true);
+                        window.app.address.set_focus();
+                        windows.push(window);
+                    }
                     Err(error) => dialogs::info(&app.window, "New window", &error.to_string()),
                 }
             }
@@ -4690,6 +4832,69 @@ fn run() -> Result<(), nwg::NwgError> {
                     }
                 }
             }
+            if audio_down != 0 {
+                if GetCapture() != audio_down
+                    || matches!(msg.message, WM_CAPTURECHANGED | WM_CANCELMODE)
+                    || (msg.message == WM_KEYDOWN && msg.wParam == 0x1b)
+                {
+                    let hwnd = std::mem::take(&mut audio_down);
+                    chrome::set_tab_audio_pressed(hwnd, false);
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                    if msg.message == WM_KEYDOWN && msg.wParam == 0x1b {
+                        continue;
+                    }
+                } else if msg.message == WM_MOUSEMOVE {
+                    let inside = chrome::point_in_tab_audio(audio_down, msg.lParam);
+                    chrome::set_tab_audio_pressed(audio_down, inside);
+                    continue;
+                } else if msg.message == WM_LBUTTONUP {
+                    let hwnd = std::mem::take(&mut audio_down);
+                    chrome::set_tab_audio_pressed(hwnd, false);
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                    if chrome::point_in_tab_audio(hwnd, msg.lParam) {
+                        let target = app.tabs.borrow().iter().find_map(|tab| {
+                            (tab.button.handle.hwnd() == Some(hwnd as _))
+                                .then(|| tab.web.clone())
+                                .flatten()
+                        });
+                        if let Some(web) = target {
+                            if let Some(muted) = web.muted() {
+                                web.set_muted(!muted);
+                                if let Some(tab) = app
+                                    .tabs
+                                    .borrow()
+                                    .iter()
+                                    .find(|tab| tab.button.handle.hwnd() == Some(hwnd as _))
+                                {
+                                    chrome::invalidate_tab(&tab.button);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                let has_audio = app.tabs.borrow().iter().any(|tab| {
+                    tab.button.handle.hwnd() == Some(msg.hwnd as _)
+                        && tab
+                            .web
+                            .as_ref()
+                            .and_then(|web| web.audio_indicator())
+                            .is_some()
+                });
+                if has_audio && chrome::point_in_tab_audio(msg.hwnd, msg.lParam) {
+                    engine::drain_middle_button();
+                    audio_down = msg.hwnd;
+                    chrome::set_tab_audio_pressed(msg.hwnd, true);
+                    SetCapture(msg.hwnd);
+                    continue;
+                }
+            }
             if address_drag.handle(&app, &msg)
                 || drag.handle(&app, &msg, &mut windows)
                 || shortcuts.handle(&app, &msg)
@@ -4713,6 +4918,9 @@ fn run() -> Result<(), nwg::NwgError> {
                 }
                 continue;
             }
+            if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+                engine::drain_middle_button();
+            }
             if root == app.window.handle.hwnd().unwrap() as isize
                 && matches!(msg.message, WM_MBUTTONDOWN | WM_MBUTTONUP)
             {
@@ -4724,6 +4932,7 @@ fn run() -> Result<(), nwg::NwgError> {
                 if msg.message == WM_MBUTTONDOWN {
                     middle_down = msg.hwnd;
                 } else if std::mem::take(&mut middle_down) == msg.hwnd {
+                    engine::drain_middle_button();
                     if let Some(i) = idx {
                         app.close_at(i);
                         continue;
@@ -4813,6 +5022,7 @@ fn run() -> Result<(), nwg::NwgError> {
             }
         }
     }
+    window_state::flush_saves();
     if !private_window() {
         drop(windows);
         if let Ok(profile) = proxy_switch::web_profile() {

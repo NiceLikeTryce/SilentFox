@@ -630,6 +630,7 @@ fn message(
         },
     )?;
     let mut label = nwg::Label::default();
+    let mut label_frame = None;
     let mut rich_text = nwg::TextBox::default();
     let label_height = if bookmark {
         nwg::Label::builder()
@@ -639,6 +640,18 @@ fn message(
             .v_align(nwg::VTextAlign::Top)
             .text(text)
             .build(&mut label)?;
+        // NWG reserves non-client space for label alignment and paints it with
+        // the system window brush. Let the themed label use its whole area.
+        label_frame = Some(nwg::bind_raw_event_handler(&label.handle, 0x10012, |_, msg, _, _| {
+            matches!(msg, WM_NCCALCSIZE | WM_NCPAINT).then_some(0)
+        })?);
+        unsafe {
+            SetWindowPos(
+                label.handle.hwnd().unwrap() as isize,
+                0, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
         let height = prompt_label_height(owner, &label, text, text_width, reserved);
         if height.is_none() {
             label.set_visible(false);
@@ -712,6 +725,9 @@ fn message(
     });
     modal_with_entry(owner, &w, &done, Some((&[default], default)), primary);
     nwg::unbind_event_handler(&handler);
+    if let Some(frame) = label_frame {
+        let _ = nwg::unbind_raw_event_handler(&frame);
+    }
     Ok(accepted.get())
 }
 pub fn install(
@@ -898,9 +914,16 @@ fn confirmation_and_install_details_are_borderless_and_can_scroll() {
             && PtInRegion(region, width - 1, height - 1) == 0;
         DeleteObject(region);
         let scale = nwg::scale_factor() as f64;
+        let mut body_window: RECT = std::mem::zeroed();
+        let mut body_client: RECT = std::mem::zeroed();
+        let body_has_no_frame = GetWindowRect(body, &mut body_window) != 0
+            && GetClientRect(body, &mut body_client) != 0
+            && body_window.right - body_window.left == body_client.right
+            && body_window.bottom - body_window.top == body_client.bottom;
         PROBE.set(
             body != 0
                 && !has_edit
+                && body_has_no_frame
                 && GetWindowLongW(body, GWL_STYLE) & (WS_BORDER | WS_HSCROLL | WS_VSCROLL) as i32
                     == 0
                 && GetWindowLongW(body, GWL_EXSTYLE)
