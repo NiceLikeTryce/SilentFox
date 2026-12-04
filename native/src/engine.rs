@@ -1496,11 +1496,14 @@ impl Tab {
             }
         }
     }
-    pub fn restore_surface(&self, parent: isize) {
-        self.resize(parent);
+    pub fn notify_position_changed(&self) {
         unsafe {
             let _ = self.controller.NotifyParentWindowPositionChanged();
         }
+    }
+    pub fn restore_surface(&self, parent: isize) {
+        self.resize(parent);
+        self.notify_position_changed();
         self.visible(true);
     }
     pub fn present(&self, show: bool) {

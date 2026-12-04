@@ -44,6 +44,7 @@ mod packages;
 mod variant;
 mod view;
 mod webpackages;
+mod window_drag;
 mod window_state;
 use native_windows_gui as nwg;
 use silentfox::{
@@ -73,8 +74,6 @@ const READER_SCROLL_TIMER: usize = 0xC07A;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
-const DRAG_FLUSH_TIMER: usize = 0xC07C;
-const DRAG_MOVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
 const WARM_TAB_LIFETIME_MS: u32 = 30_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -3611,10 +3610,8 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     let repaint_pending = Cell::new(false);
     let last_artwork_frame = Cell::new(None);
     let minimized = Cell::new(false);
-    let dragging_window = Cell::new(false);
-    let last_drag_move = Cell::new(None::<Instant>);
-    let pending_drag_pos = Cell::new(None::<(i32, i32)>);
-    let flushing_drag_pos = Cell::new(false);
+    let drag_pacer = window_drag::DragPacer::new();
+    let titlebar_drag = window_drag::TitlebarDrag::new();
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
@@ -3622,22 +3619,23 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 if let Some(result) = tab_drag::receive(&a, msg, w, l) {
                     return Some(result);
                 }
+                let finish_drag_ui = || {
+                    theme::arm_animation(raw as _);
+                    if private_window() && a.fullscreen.get().is_none() {
+                        chrome::paint_private_outline(raw as _, private_border_width());
+                    }
+                    if let Some(web) = a.current_web() {
+                        web.notify_position_changed();
+                    }
+                };
                 match msg {
-                    WM_TIMER if w == DRAG_FLUSH_TIMER => {
-                        KillTimer(raw as _, DRAG_FLUSH_TIMER);
-                        if let Some((x, y)) = pending_drag_pos.take() {
-                            last_drag_move.set(Some(Instant::now()));
-                            flushing_drag_pos.set(true);
-                            SetWindowPos(
-                                raw as _,
-                                0,
-                                x,
-                                y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            flushing_drag_pos.set(false);
+                    WM_TIMER if w == window_drag::FLUSH_TIMER => {
+                        drag_pacer.on_flush_timer(raw as _);
+                        Some(0)
+                    }
+                    WM_TIMER if w == window_drag::TITLEBAR_TIMER => {
+                        if titlebar_drag.on_timer(raw as _) == Some(true) {
+                            finish_drag_ui();
                         }
                         Some(0)
                     }
@@ -3650,7 +3648,9 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(0)
                     }
                     WM_TIMER if w == VIDEO_FOCUS_TIMER => {
-                        a.probe_video_focus();
+                        if !drag_pacer.is_active() && !titlebar_drag.is_dragging() {
+                            a.probe_video_focus();
+                        }
                         Some(0)
                     }
                     WM_TIMER if w == WARM_TAB_TIMER => {
@@ -3670,6 +3670,9 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(0)
                     }
                     WM_TIMER if w == theme::ARTWORK_TIMER => {
+                        if drag_pacer.is_active() || titlebar_drag.is_dragging() {
+                            return Some(0);
+                        }
                         let hwnd = raw as isize;
                         let stamp = theme::animation_stamp();
                         if stamp.is_none() || IsIconic(hwnd) != 0 {
@@ -3754,13 +3757,60 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         Some(HTCLIENT as isize)
                     }
+                    WM_NCLBUTTONDOWN
+                        if w == HTCAPTION as usize && a.fullscreen.get().is_none() =>
+                    {
+                        let point = windows_sys::Win32::Foundation::POINT {
+                            x: l as i16 as i32,
+                            y: (l >> 16) as i16 as i32,
+                        };
+                        titlebar_drag
+                            .on_nc_lbutton_down(raw as _, point)
+                            .then_some(0)
+                    }
+                    WM_MOUSEMOVE if titlebar_drag.is_captured() => {
+                        let was_dragging = titlebar_drag.is_dragging();
+                        let mut tab: RECT = zeroed();
+                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut tab);
+                        let mut outer: RECT = zeroed();
+                        GetWindowRect(raw as _, &mut outer);
+                        let titlebar_height = (tab.bottom - outer.top).max(32);
+                        let right_controls = (128.0 * nwg::scale_factor()).round() as i32;
+                        if titlebar_drag.on_mouse_move(raw as _, titlebar_height, right_controls)
+                            == Some(true)
+                        {
+                            finish_drag_ui();
+                        } else if !was_dragging && titlebar_drag.is_dragging() {
+                            KillTimer(raw as _, theme::ARTWORK_TIMER);
+                        }
+                        Some(0)
+                    }
+                    WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
+                        if titlebar_drag.is_captured() =>
+                    {
+                        if titlebar_drag.finish(raw as _, msg == WM_LBUTTONUP) {
+                            finish_drag_ui();
+                        }
+                        (msg == WM_LBUTTONUP).then_some(0)
+                    }
+                    WM_KEYDOWN if w == 0x1b && titlebar_drag.is_captured() => {
+                        if titlebar_drag.cancel_and_revert(raw as _) {
+                            finish_drag_ui();
+                        }
+                        Some(0)
+                    }
                     WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
+                        if titlebar_drag.finish(raw as _, false) {
+                            finish_drag_ui();
+                        }
                         a.maximize_restore();
                         Some(0)
                     }
                     WM_NCACTIVATE => Some(DefWindowProcW(raw as _, msg, w, -1)),
                     WM_NCPAINT if private_window() && a.fullscreen.get().is_none() => {
-                        chrome::paint_private_outline(raw as _, private_border_width());
+                        if !drag_pacer.is_moving() && !titlebar_drag.is_moving() {
+                            chrome::paint_private_outline(raw as _, private_border_width());
+                        }
                         Some(0)
                     }
                     WM_NCPAINT => Some(0),
@@ -3820,65 +3870,22 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     WM_CTLCOLOREDIT => Some(paint_edit(w as isize)),
                     WM_ENTERSIZEMOVE => {
-                        dragging_window.set(true);
-                        last_drag_move.set(None);
-                        pending_drag_pos.set(None);
+                        KillTimer(raw as _, theme::ARTWORK_TIMER);
+                        drag_pacer.on_enter(raw as _);
                         None
                     }
                     WM_EXITSIZEMOVE => {
-                        dragging_window.set(false);
-                        KillTimer(raw as _, DRAG_FLUSH_TIMER);
-                        if let Some((x, y)) = pending_drag_pos.take() {
-                            flushing_drag_pos.set(true);
-                            SetWindowPos(
-                                raw as _,
-                                0,
-                                x,
-                                y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            flushing_drag_pos.set(false);
-                        }
+                        drag_pacer.on_exit(raw as _);
+                        finish_drag_ui();
                         None
                     }
-                    WM_WINDOWPOSCHANGING
-                        if dragging_window.get() && !flushing_drag_pos.get() && l != 0 =>
-                    {
+                    WM_WINDOWPOSCHANGING if drag_pacer.is_active() && l != 0 => {
                         let pos = &mut *(l as *mut WINDOWPOS);
-                        let mut current: RECT = zeroed();
-                        let has_rect = GetWindowRect(raw as _, &mut current) != 0;
-                        let same_size = pos.flags & SWP_NOSIZE != 0
-                            || (has_rect
-                                && pos.cx == current.right - current.left
-                                && pos.cy == current.bottom - current.top);
-                        if same_size
-                            && pos.flags & SWP_NOMOVE == 0
-                            && pos.flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED) == 0
-                        {
-                            if has_rect && pos.x == current.left && pos.y == current.top {
-                                pos.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
-                                return Some(0);
-                            }
-                            let now = Instant::now();
-                            if last_drag_move
-                                .get()
-                                .is_some_and(|prev| now.duration_since(prev) < DRAG_MOVE_INTERVAL)
-                            {
-                                let had_pending =
-                                    pending_drag_pos.replace(Some((pos.x, pos.y))).is_some();
-                                if !had_pending {
-                                    SetTimer(raw as _, DRAG_FLUSH_TIMER, 10, None);
-                                }
-                                pos.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
-                                return Some(0);
-                            }
-                            last_drag_move.set(Some(now));
-                            if pending_drag_pos.take().is_some() {
-                                KillTimer(raw as _, DRAG_FLUSH_TIMER);
-                            }
-                        }
+                        drag_pacer.on_pos_changing(raw as _, pos).then_some(0)
+                    }
+                    WM_WINDOWPOSCHANGED if titlebar_drag.is_moving() => Some(0),
+                    WM_WINDOWPOSCHANGED if drag_pacer.is_active() => {
+                        drag_pacer.on_pos_changed(raw as _);
                         None
                     }
                     WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW => {
