@@ -225,46 +225,28 @@ pub fn capture(code: u16) -> Option<String> {
 }
 
 pub(super) fn settings(app: &crate::Browser) {
-    use crate::dialogs;
+    use crate::dialogs::{self, ShortcutCommand};
     loop {
         let current = app.prefs.borrow().keyboard.clone();
-        let mut rows = Vec::with_capacity(ACTIONS.len() + 1);
-        rows.push(("Restore defaults".to_owned(), "reset".to_owned()));
-        rows.extend(
-            ACTIONS
-                .iter()
-                .enumerate()
-                .map(|(index, (action, label, _))| {
-                    let value = current.label(*action);
-                    (
-                        format!(
-                            "{label}    {}",
-                            if value.is_empty() {
-                                "Unassigned"
-                            } else {
-                                &value
-                            }
-                        ),
-                        index.to_string(),
-                    )
-                }),
-        );
-        let Ok(Some(choice)) = dialogs::choose(&app.window, "Keyboard shortcuts", rows, "Change")
-        else {
+        let rows: Vec<_> = ACTIONS
+            .iter()
+            .map(|(action, label, _)| ((*label).to_owned(), current.label(*action)))
+            .collect();
+        let Ok(Some(choice)) = dialogs::keyboard_shortcuts(&app.window, rows) else {
             return;
         };
-        if choice == "reset" {
-            if dialogs::confirm(
-                &app.window,
-                "Restore defaults",
-                "Reset all keyboard shortcuts to defaults?",
-            ) {
-                app.edit_pref(|prefs| prefs.keyboard = Bindings::default());
+        let index = match choice {
+            ShortcutCommand::Reset => {
+                if dialogs::confirm(
+                    &app.window,
+                    "Restore defaults",
+                    "Reset all keyboard shortcuts to defaults?",
+                ) {
+                    app.edit_pref(|prefs| prefs.keyboard = Bindings::default());
+                }
+                continue;
             }
-            continue;
-        }
-        let Ok(index) = choice.parse::<usize>() else {
-            return;
+            ShortcutCommand::Edit(index) => index,
         };
         let (action, label, _) = ACTIONS[index];
         let value = current.label(action);

@@ -1488,6 +1488,71 @@ unsafe fn rounded_path(x: f32, y: f32, width: f32, height: f32, diameter: f32) -
     GdipClosePathFigure(path);
     path
 }
+pub(super) unsafe fn rounded_stroke(
+    dc: HDC,
+    (x, y, width, height): (f32, f32, f32, f32),
+    corner_diameter: f32,
+    stroke_width: f32,
+    color: u32,
+    alpha: u8,
+) {
+    let mut graphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let inset = stroke_width * 0.5;
+    let path = rounded_path(
+        x + inset,
+        y + inset,
+        (width - stroke_width).max(1.),
+        (height - stroke_width).max(1.),
+        (corner_diameter - stroke_width).max(1.),
+    );
+    if !path.is_null() {
+        let argb = (u32::from(alpha) << 24) | (color & 255) << 16 | color & 0xff00 | color >> 16;
+        let mut pen = ptr::null_mut();
+        if GdipCreatePen1(argb, stroke_width, UnitPixel, &mut pen) == 0 {
+            GdipDrawPath(graphics, pen, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
+    }
+    GdipDeleteGraphics(graphics);
+}
+
+pub(super) unsafe fn draw_checkmark(dc: HDC, (x, y, size): (f32, f32, f32), color: u32) {
+    let mut graphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
+    let mut pen = ptr::null_mut();
+    if GdipCreatePen1(argb, (size * 0.12).max(1.8), UnitPixel, &mut pen) == 0 {
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        let points = [
+            PointF {
+                X: x + size * 0.24,
+                Y: y + size * 0.53,
+            },
+            PointF {
+                X: x + size * 0.43,
+                Y: y + size * 0.72,
+            },
+            PointF {
+                X: x + size * 0.77,
+                Y: y + size * 0.31,
+            },
+        ];
+        GdipDrawLines(graphics, pen, points.as_ptr(), points.len() as i32);
+        GdipDeletePen(pen);
+    }
+    GdipDeleteGraphics(graphics);
+}
+
 unsafe fn tab_outline(dc: HDC, (x, y, width, height): (f32, f32, f32, f32), color: u32) {
     let mut graphics = ptr::null_mut();
     if GdipCreateFromHDC(dc, &mut graphics) != 0 {

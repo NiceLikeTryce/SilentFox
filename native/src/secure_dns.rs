@@ -1,5 +1,7 @@
 use std::{
+    fs, io,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -13,10 +15,54 @@ use ureq::{
     Agent, Error,
 };
 
-static PROVIDER: AtomicUsize = AtomicUsize::new(0);
+pub const DEFAULT_PROVIDER: usize = 1;
+
+static PROVIDER: AtomicUsize = AtomicUsize::new(DEFAULT_PROVIDER);
 
 pub fn select(provider: usize) {
     PROVIDER.store(provider, Ordering::Relaxed);
+}
+
+pub fn webview_config(provider: usize) -> (&'static str, &'static str) {
+    match provider {
+        1 => ("automatic", "https://cloudflare-dns.com/dns-query{?dns}"),
+        2 => ("automatic", "https://dns.google/dns-query{?dns}"),
+        _ => ("off", ""),
+    }
+}
+
+pub fn sync_webview_local_state(profile_dir: &Path, provider: usize) -> io::Result<()> {
+    let eb_dir = profile_dir.join("EBWebView");
+    let path = eb_dir.join("Local State");
+    let (mode, templates) = webview_config(provider);
+    let mut root = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(err),
+    };
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let desired = serde_json::json!({
+        "mode": mode,
+        "templates": templates,
+    });
+    if root.get("dns_over_https") == Some(&desired) && path.exists() {
+        return Ok(());
+    }
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert("dns_over_https".into(), desired);
+    }
+    fs::create_dir_all(&eb_dir)?;
+    let bytes = serde_json::to_vec(&root).map_err(io::Error::other)?;
+    let temp = eb_dir.join(format!("Local State.{}.tmp", std::process::id()));
+    fs::write(&temp, &bytes)?;
+    if fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        fs::write(&path, &bytes)?;
+    }
+    Ok(())
 }
 
 pub fn agent(config: Config) -> Agent {
@@ -157,6 +203,31 @@ fn answers_ignore_cname_data_and_failed_queries() {
 }
 
 #[test]
+fn webview_local_state_syncs_secure_dns_and_preserves_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let eb = dir.path().join("EBWebView");
+    fs::create_dir_all(&eb).unwrap();
+    let state_path = eb.join("Local State");
+    fs::write(&state_path, r#"{"profile":{"name":"Default"}}"#).unwrap();
+
+    sync_webview_local_state(dir.path(), 1).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["profile"]["name"], "Default");
+    assert_eq!(saved["dns_over_https"]["mode"], "automatic");
+    assert_eq!(
+        saved["dns_over_https"]["templates"],
+        "https://cloudflare-dns.com/dns-query{?dns}"
+    );
+
+    sync_webview_local_state(dir.path(), 0).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["dns_over_https"]["mode"], "off");
+    assert_eq!(saved["dns_over_https"]["templates"], "");
+}
+
+#[test]
 #[ignore = "contacts the public Cloudflare DNS resolver and example.com"]
 fn native_https_works_with_secure_dns() {
     select(1);
@@ -166,6 +237,6 @@ fn native_https_works_with_secure_dns() {
         .timeout_global(Some(Duration::from_secs(10)))
         .build();
     let response = agent(config).get("https://example.com/").call();
-    select(0);
+    select(DEFAULT_PROVIDER);
     assert!(response.unwrap().status().is_success());
 }

@@ -6,6 +6,10 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
 const PROMPT_TEXT: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxPromptText");
+const CUSTOM_BUTTON: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxCustomButton");
+const WINDOW_OUTLINE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxWindowOutline");
+const LIST_SURFACE: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxListSurface");
+const LIST_HOVER: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxListHover");
 
 pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -64,6 +68,10 @@ pub(super) fn modal_with_entry(
             }
             crate::chrome::blur_text_on_click(h, &msg);
             if msg.message == WM_KEYDOWN && msg.wParam == 27 {
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == h {
+                    SendMessageW(h, WM_KEYDOWN, 27, msg.lParam);
+                    continue;
+                }
                 break;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == 13 {
@@ -124,9 +132,10 @@ pub(super) fn themed_popup(
     use windows_sys::Win32::{
         Foundation::{POINT, RECT},
         Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
-        UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
+        UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
     };
     let hwnd = win.handle.hwnd().unwrap() as isize;
+    outline_window(win);
     unsafe {
         let disabled = 1i32;
         let _ = DwmSetWindowAttribute(hwnd, 2, (&disabled as *const i32).cast(), 4);
@@ -139,10 +148,50 @@ pub(super) fn themed_popup(
         );
         EnumChildWindows(hwnd, Some(flatten_popup_input), 0);
     }
+    let titlebar_drag = crate::window_drag::TitlebarDrag::new();
     nwg::bind_raw_event_handler(&win.handle, 0x10010, move |raw, message, w, l| unsafe {
         let hwnd = raw as isize;
         let palette = theme::current();
         match message {
+            WM_NCPAINT if titlebar_drag.is_moving() => Some(0),
+            WM_WINDOWPOSCHANGED if titlebar_drag.is_moving() => Some(0),
+            WM_TIMER if w == crate::window_drag::TITLEBAR_TIMER => {
+                titlebar_drag.on_timer(hwnd);
+                Some(0)
+            }
+            WM_NCLBUTTONDOWN if w == HTCAPTION as usize => {
+                let point = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                titlebar_drag.on_nc_lbutton_down(hwnd, point).then_some(0)
+            }
+            WM_MOUSEMOVE if titlebar_drag.is_captured() => {
+                let mut outer: RECT = std::mem::zeroed();
+                let mut origin: POINT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut outer);
+                ClientToScreen(hwnd, &mut origin);
+                let titlebar_height = (origin.y - outer.top).max(32);
+                titlebar_drag.on_mouse_move(hwnd, titlebar_height, 42);
+                Some(0)
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE if titlebar_drag.is_captured() => {
+                let can_maximize = GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX as i32 != 0;
+                titlebar_drag.finish(hwnd, message == WM_LBUTTONUP && can_maximize);
+                (message == WM_LBUTTONUP).then_some(0)
+            }
+            WM_KEYDOWN if w == 0x1b && titlebar_drag.is_captured() => {
+                titlebar_drag.cancel_and_revert(hwnd);
+                Some(0)
+            }
+            WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
+                titlebar_drag.finish(hwnd, false);
+                None
+            }
+            WM_DESTROY | WM_NCDESTROY if titlebar_drag.is_captured() => {
+                titlebar_drag.finish(hwnd, false);
+                None
+            }
             WM_NCPAINT | WM_NCACTIVATE => {
                 let dc = GetWindowDC(hwnd);
                 if dc != 0 {
@@ -217,6 +266,24 @@ pub(super) fn themed_popup(
                     );
                     SelectObject(dc, old);
                     DeleteObject(font);
+                    let outline = GetPropW(hwnd, WINDOW_OUTLINE) as u32;
+                    if outline != 0 {
+                        let scale = nwg::scale_factor() as f32;
+                        let diameter = (14. * scale).round();
+                        chrome::rounded_stroke(
+                            dc,
+                            (
+                                0.5,
+                                0.5,
+                                (width as f32 - 1.).max(1.),
+                                ((outer.bottom - outer.top) as f32 - 1.).max(1.),
+                            ),
+                            diameter,
+                            (1.5 * scale).max(1.5),
+                            outline & 0x00ff_ffff,
+                            255,
+                        );
+                    }
                     ReleaseDC(hwnd, dc);
                 }
                 Some(if message == WM_NCACTIVATE { 1 } else { 0 })
@@ -228,10 +295,16 @@ pub(super) fn themed_popup(
                 ClientToScreen(hwnd, &mut origin);
                 let x = l as i16 as i32;
                 let y = (l >> 16) as i16 as i32;
+                let resizable = GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME as i32 != 0;
+                let top_inset = if resizable { 4 } else { 0 };
                 if (outer.top..origin.y).contains(&y)
                     && ((outer.right - 42)..outer.right).contains(&x)
                 {
                     Some(HTCLOSE as isize)
+                } else if ((outer.top + top_inset)..origin.y).contains(&y)
+                    && (outer.left..(outer.right - 42)).contains(&x)
+                {
+                    Some(HTCAPTION as isize)
                 } else {
                     None
                 }
@@ -245,6 +318,23 @@ pub(super) fn themed_popup(
                 let mut rect: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
                 chrome::fill(w as isize, &rect, palette.panel);
+                let outline = GetPropW(hwnd, WINDOW_OUTLINE) as u32;
+                if outline != 0 && GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION as i32 == 0 {
+                    let scale = nwg::scale_factor() as f32;
+                    chrome::rounded_stroke(
+                        w as isize,
+                        (
+                            0.5,
+                            0.5,
+                            ((rect.right - rect.left) as f32 - 1.).max(1.),
+                            ((rect.bottom - rect.top) as f32 - 1.).max(1.),
+                        ),
+                        (14. * scale).round(),
+                        (1.5 * scale).max(1.5),
+                        outline & 0x00ff_ffff,
+                        255,
+                    );
+                }
                 Some(if message == WM_ERASEBKGND { 1 } else { 0 })
             }
             WM_CTLCOLOREDIT => Some(crate::paint_edit(w as isize)),
@@ -260,7 +350,20 @@ pub(super) fn themed_popup(
                     None
                 }
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_CTLCOLORDLG => {
+            WM_CTLCOLORLISTBOX => {
+                let dc = w as isize;
+                let surface = GetPropW(l, LIST_SURFACE) as u32;
+                let bg = if surface != 0 {
+                    surface & 0x00ff_ffff
+                } else {
+                    palette.panel
+                };
+                SetTextColor(dc, palette.panel_ink);
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                Some(GetStockObject(DC_BRUSH))
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORDLG => {
                 let dc = w as isize;
                 SetTextColor(dc, palette.panel_ink);
                 SetBkColor(dc, palette.panel);
@@ -273,7 +376,7 @@ pub(super) fn themed_popup(
                 if chrome::draw_menu(item) {
                     return Some(1);
                 }
-                if item.CtlType != ODT_BUTTON {
+                if item.CtlType != ODT_BUTTON || GetPropW(item.hwndItem, CUSTOM_BUTTON) != 0 {
                     return None;
                 }
                 let dc = item.hDC;
@@ -282,37 +385,48 @@ pub(super) fn themed_popup(
                 let mut point: POINT = std::mem::zeroed();
                 GetCursorPos(&mut point);
                 ScreenToClient(item.hwndItem, &mut point);
-                let hover = PtInRect(&rect, point) != 0 || item.itemState & ODS_FOCUS != 0;
-                let pressed = item.itemState & ODS_SELECTED != 0;
+                let disabled = item.itemState & ODS_DISABLED != 0;
+                let hover =
+                    !disabled && (PtInRect(&rect, point) != 0 || item.itemState & ODS_FOCUS != 0);
+                let pressed = !disabled && item.itemState & ODS_SELECTED != 0;
                 let primary = item.hwndItem == primary;
-                let strength = if pressed {
-                    34
-                } else if hover {
-                    24
+                let (surface, ink) = if disabled {
+                    (
+                        theme::mix(palette.panel, palette.panel_ink, 7),
+                        theme::mix(palette.panel, palette.panel_ink, 42),
+                    )
                 } else {
-                    12
-                };
-                let base = if primary {
-                    palette.accent
-                } else {
-                    palette.panel
-                };
-                let surface = theme::mix(
-                    base,
-                    if primary {
-                        palette.panel
+                    let strength = if pressed {
+                        34
+                    } else if hover {
+                        24
                     } else {
+                        12
+                    };
+                    let base = if primary {
+                        palette.accent
+                    } else {
+                        palette.panel
+                    };
+                    let surface = theme::mix(
+                        base,
+                        if primary {
+                            palette.panel
+                        } else {
+                            palette.panel_ink
+                        },
+                        strength,
+                    );
+                    let luminance =
+                        (surface & 255) * 3 + ((surface >> 8) & 255) * 6 + (surface >> 16);
+                    let ink = if !primary {
                         palette.panel_ink
-                    },
-                    strength,
-                );
-                let luminance = (surface & 255) * 3 + ((surface >> 8) & 255) * 6 + (surface >> 16);
-                let ink = if !primary {
-                    palette.panel_ink
-                } else if luminance >= 1450 {
-                    0x00141414
-                } else {
-                    0x00ffffff
+                    } else if luminance >= 1450 {
+                        0x00141414
+                    } else {
+                        0x00ffffff
+                    };
+                    (surface, ink)
                 };
                 chrome::fill(dc, &rect, palette.panel);
                 chrome::capsule(
@@ -689,9 +803,7 @@ fn message(
         width as u32,
         (body_height + reserved) as u32,
     );
-    if http || bookmark {
-        round_window(&w);
-    }
+    round_window(&w);
     let (yes_x, no_x) = match kind {
         MessageKind::Http => (width / 2 + 5, width / 2 - 97),
         MessageKind::BookmarkDelete => (text_left + text_width - 92, text_left + text_width - 195),
@@ -746,6 +858,7 @@ pub fn install(
     )?;
     // The builder sizes the outer frame; the controls use client-area coordinates.
     w.set_size(WIDTH, COLLAPSED_HEIGHT);
+    round_window(&w);
     let footer_y = w.size().1 as i32 - FOOTER_SPACE;
     let mut question = nwg::Label::default();
     nwg::Label::builder()
@@ -802,6 +915,7 @@ pub fn install(
                 WIDTH,
                 COLLAPSED_HEIGHT + if open { details_height + 28 } else { 0 },
             );
+            round_window(&dialog);
             let footer_y = dialog.size().1 as i32 - FOOTER_SPACE;
             details.set_position(18, 99);
             details.set_size(444, (footer_y - 107).max(1) as u32);
@@ -823,8 +937,12 @@ pub fn install(
 }
 
 #[cfg(test)]
+static DIALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 #[test]
 fn confirmation_and_install_details_are_borderless_and_can_scroll() {
+    let _guard = DIALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
     thread_local! {
@@ -981,10 +1099,333 @@ pub(super) fn round_window(window: &nwg::Window) {
                 diameter,
                 diameter,
             );
-            if rounded != 0 && SetWindowRgn(hwnd, rounded, 0) == 0 {
-                DeleteObject(rounded);
+            if rounded != 0 {
+                if SetWindowRgn(hwnd, rounded, 1) == 0 {
+                    DeleteObject(rounded);
+                } else {
+                    windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                        hwnd,
+                        std::ptr::null(),
+                        0,
+                        windows_sys::Win32::Graphics::Gdi::RDW_FRAME
+                            | windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE,
+                    );
+                }
             }
         }
+    }
+}
+
+fn outline_window(window: &nwg::Window) {
+    const DARK_GREY_OUTLINE: u32 = 0x0052_4d4a;
+    unsafe {
+        let hwnd = window.handle.hwnd().unwrap() as isize;
+        SetPropW(
+            hwnd,
+            WINDOW_OUTLINE,
+            (0x0100_0000u32 | DARK_GREY_OUTLINE) as isize,
+        );
+    }
+}
+
+fn owner_draw_listbox_flags() -> nwg::ListBoxFlags {
+    const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+    const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
+    unsafe {
+        nwg::ListBoxFlags::from_bits_unchecked(
+            (nwg::ListBoxFlags::VISIBLE | nwg::ListBoxFlags::TAB_STOP).bits()
+                | LBS_OWNERDRAWFIXED
+                | LBS_NOINTEGRALHEIGHT,
+        )
+    }
+}
+
+unsafe fn install_modern_list(hwnd: isize, row_height_logical: i32, surface: u32) {
+    const LB_SETITEMHEIGHT: u32 = 0x01A0;
+    remove_field_outline(hwnd);
+    SetPropW(hwnd, LIST_SURFACE, (0x0100_0000u32 | (surface & 0x00ff_ffff)) as isize);
+    SetPropW(hwnd, LIST_HOVER, 0);
+    let height = (row_height_logical as f32 * nwg::scale_factor() as f32)
+        .round()
+        .max(24.) as isize;
+    SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, height);
+    windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(modern_list_hover), 0x42, 0);
+    crate::scrollbar::install(hwnd, surface);
+}
+
+unsafe fn list_hovered_index(hwnd: isize) -> Option<usize> {
+    let raw = GetPropW(hwnd, LIST_HOVER);
+    (raw > 0).then_some((raw - 1) as usize)
+}
+
+unsafe extern "system" fn modern_list_hover(
+    hwnd: isize,
+    message: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::{
+        Graphics::Gdi::InvalidateRect,
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+            Shell::{DefSubclassProc, RemoveWindowSubclass},
+        },
+    };
+    const LB_GETITEMRECT: u32 = 0x0198;
+    const LB_ITEMFROMPOINT: u32 = 0x01A9;
+    let invalidate_row = |index: isize| {
+        if index > 0 {
+            let mut rect: RECT = std::mem::zeroed();
+            if SendMessageW(
+                hwnd,
+                LB_GETITEMRECT,
+                (index - 1) as usize,
+                (&mut rect as *mut RECT) as isize,
+            ) != -1
+            {
+                InvalidateRect(hwnd, &rect, 0);
+            }
+        }
+    };
+    match message {
+        WM_MOUSEMOVE => {
+            let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, l);
+            let next = if (hit >> 16) == 0 {
+                ((hit & 0xffff) as isize) + 1
+            } else {
+                0
+            };
+            let prev = GetPropW(hwnd, LIST_HOVER);
+            if next != prev {
+                SetPropW(hwnd, LIST_HOVER, next);
+                invalidate_row(prev);
+                invalidate_row(next);
+            }
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+        }
+        WM_MOUSELEAVE => {
+            let prev = GetPropW(hwnd, LIST_HOVER);
+            if prev != 0 {
+                SetPropW(hwnd, LIST_HOVER, 0);
+                invalidate_row(prev);
+            }
+        }
+        WM_NCDESTROY => {
+            RemovePropW(hwnd, LIST_SURFACE);
+            RemovePropW(hwnd, LIST_HOVER);
+            RemoveWindowSubclass(hwnd, Some(modern_list_hover), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, w, l)
+}
+
+pub fn about(owner: &nwg::Window) {
+    use crate::{chrome, theme};
+    use windows_sys::Win32::Graphics::Gdi::*;
+
+    const WIDTH: u32 = 430;
+    const HEIGHT: u32 = 228;
+    const MARGIN: i32 = 22;
+    let Ok(w) = window(owner, "About SilentFox", (WIDTH as i32, HEIGHT as i32)) else {
+        return;
+    };
+    w.set_size(WIDTH, HEIGHT);
+    round_window(&w);
+    let (client_w, client_h) = w.size();
+    let footer_y = (client_h as i32 - 46).max(140);
+    let Ok(ok) = button(&w, "OK", client_w as i32 - MARGIN - 92, footer_y) else {
+        return;
+    };
+    ok.set_size(92, 32);
+    let primary = ok.handle.hwnd().unwrap() as isize;
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001C, move |raw, message, _, _| unsafe {
+        if message != WM_PAINT {
+            return None;
+        }
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let muted = theme::mix(palette.panel, palette.panel_ink, 64);
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        if dc != 0 {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+            let px = |v: i32| (v as f32 * scale).round() as i32;
+            chrome::buffered(dc, ps.rcPaint, |buffer| {
+                chrome::fill(buffer, &client, palette.panel);
+                SetBkMode(buffer, TRANSPARENT as i32);
+
+                let brand_font = CreateFontW(
+                    -(20.0 * scale).round() as i32,
+                    0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0,
+                    chrome::wide("Segoe UI").as_ptr(),
+                );
+                let old = SelectObject(buffer, brand_font);
+                SetTextColor(buffer, palette.panel_ink);
+                let mut brand_r = RECT {
+                    left: px(MARGIN),
+                    top: px(16),
+                    right: px(MARGIN + 130),
+                    bottom: px(46),
+                };
+                DrawTextW(
+                    buffer,
+                    chrome::wide("SilentFox").as_ptr(),
+                    -1,
+                    &mut brand_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(buffer, old);
+                DeleteObject(brand_font);
+
+                let version = concat!("v", env!("CARGO_PKG_VERSION"));
+                let badge_font = CreateFontW(
+                    -(12.0 * scale).round() as i32,
+                    0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                    chrome::wide("Segoe UI").as_ptr(),
+                );
+                let old = SelectObject(buffer, badge_font);
+                let mut bm = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                DrawTextW(
+                    buffer,
+                    chrome::wide(version).as_ptr(),
+                    -1,
+                    &mut bm,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let bw = (bm.right - bm.left) + px(18);
+                let bh = px(22);
+                let bx = px(MARGIN + 102);
+                let by = px(21);
+                chrome::rounded_fill(
+                    buffer,
+                    (bx as f32, by as f32, bw as f32, bh as f32),
+                    Some(bh as f32),
+                    theme::mix(palette.panel, palette.accent, 22),
+                    255,
+                );
+                chrome::rounded_stroke(
+                    buffer,
+                    (bx as f32, by as f32, bw as f32, bh as f32),
+                    bh as f32,
+                    (1.0 * scale).max(1.0),
+                    theme::mix(palette.panel, palette.accent, 52),
+                    255,
+                );
+                SetTextColor(buffer, palette.panel_ink);
+                let mut br = RECT {
+                    left: bx,
+                    top: by,
+                    right: bx + bw,
+                    bottom: by + bh,
+                };
+                DrawTextW(
+                    buffer,
+                    chrome::wide(version).as_ptr(),
+                    -1,
+                    &mut br,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(buffer, old);
+                DeleteObject(badge_font);
+
+                let card = (
+                    px(MARGIN) as f32,
+                    px(56) as f32,
+                    (client.right - px(MARGIN * 2)) as f32,
+                    px(footer_y - 16 - 56) as f32,
+                );
+                chrome::rounded_fill(
+                    buffer,
+                    card,
+                    Some(18.0 * scale),
+                    theme::mix(palette.panel, palette.panel_ink, 5),
+                    255,
+                );
+                chrome::rounded_stroke(
+                    buffer,
+                    card,
+                    18.0 * scale,
+                    (1.0 * scale).max(1.0),
+                    theme::mix(palette.panel, palette.panel_ink, 14),
+                    255,
+                );
+
+                let body_font = CreateFontW(
+                    -(13.0 * scale).round() as i32,
+                    0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                    chrome::wide("Segoe UI").as_ptr(),
+                );
+                let old = SelectObject(buffer, body_font);
+                SetTextColor(buffer, palette.panel_ink);
+                let mut line1 = RECT {
+                    left: px(MARGIN + 14),
+                    top: px(66),
+                    right: client.right - px(MARGIN + 14),
+                    bottom: px(88),
+                };
+                DrawTextW(
+                    buffer,
+                    chrome::wide("Native Rust interface  ·  Microsoft Edge WebView2").as_ptr(),
+                    -1,
+                    &mut line1,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SetTextColor(buffer, muted);
+                let mut line2 = RECT {
+                    left: px(MARGIN + 14),
+                    top: px(90),
+                    right: client.right - px(MARGIN + 14),
+                    bottom: px(footer_y - 22),
+                };
+                DrawTextW(
+                    buffer,
+                    chrome::wide("Firefox-compatible packages run in the lightweight reader.").as_ptr(),
+                    -1,
+                    &mut line2,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                SelectObject(buffer, old);
+                DeleteObject(body_font);
+
+                let divider_y = px(footer_y - 10);
+                chrome::fill(
+                    buffer,
+                    &RECT {
+                        left: px(MARGIN),
+                        top: divider_y,
+                        right: client.right - px(MARGIN),
+                        bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                    },
+                    theme::mix(palette.panel, palette.panel_ink, 12),
+                );
+            });
+            EndPaint(hwnd, &ps);
+        }
+        Some(0)
+    });
+    let done = Rc::new(Cell::new(false));
+    let finished = done.clone();
+    let handler = nwg::full_bind_event_handler(&w.handle, move |event, _, item| match event {
+        nwg::Event::OnWindowClose => finished.set(true),
+        nwg::Event::OnButtonClick if item == ok => finished.set(true),
+        _ => {}
+    });
+    modal_with_entry(owner, &w, &done, Some((&[primary], primary)), primary);
+    nwg::unbind_event_handler(&handler);
+    if let Ok(paint) = paint_handler {
+        let _ = nwg::unbind_raw_event_handler(&paint);
     }
 }
 
@@ -994,49 +1435,125 @@ pub fn shortcut(
     old: Option<&Shortcut>,
     use_host_default: bool,
 ) -> Result<Option<Shortcut>, nwg::NwgError> {
-    let w = window(owner, title, (420, 214))?;
+    use crate::{chrome, theme};
+    use windows_sys::Win32::Graphics::Gdi::*;
+
+    const WIDTH: u32 = 444;
+    const HEIGHT: u32 = 246;
+    const MARGIN: i32 = 20;
+
+    let w = window(owner, title, (WIDTH as i32, HEIGHT as i32))?;
+    w.set_size(WIDTH, HEIGHT);
     round_window(&w);
+    let (client_w, client_h) = w.size();
+    let footer_y = (client_h as i32 - 46).max(162);
+
+    let name_clip = chrome::SearchClip::new(&w, true)?;
+    let url_clip = chrome::SearchClip::new(&w, true)?;
     let mut name = nwg::TextInput::default();
     let mut url = nwg::TextInput::default();
-    let mut labels = Vec::new();
-    for (i, (caption, field, value)) in [
+    for (i, (clip, field, hint, value)) in [
         (
-            "Title",
+            &name_clip,
             &mut name,
+            "Enter a name",
             old.map(|s| s.name.as_str()).unwrap_or(""),
         ),
         (
-            "Address",
+            &url_clip,
             &mut url,
+            "https://example.com",
             old.map(|s| s.url.as_str()).unwrap_or(""),
         ),
     ]
     .into_iter()
     .enumerate()
     {
-        let y = 8 + i as i32 * 54;
-        let mut label = nwg::Label::default();
-        nwg::Label::builder()
-            .parent(&w)
-            .position((16, y))
-            .size((380, 20))
-            .text(caption)
-            .build(&mut label)?;
-        labels.push(label);
+        let top = 36 + i as i32 * 64;
         nwg::TextInput::builder()
-            .parent(&w)
-            .position((16, y + 20))
-            .size((385, 26))
+            .parent(clip.handle())
+            .placeholder_text(Some(hint))
             .text(value)
             .build(field)?;
+        chrome::style_edit(field, 9);
+        clip.place(
+            field,
+            RECT {
+                left: MARGIN,
+                top,
+                right: client_w as i32 - MARGIN,
+                bottom: top + 32,
+            },
+        );
     }
-    let ok = button(&w, "Save", 308, 138)?;
-    let cancel = button(&w, "Cancel", 208, 138)?;
+    let ok = button(&w, "Save", client_w as i32 - MARGIN - 92, footer_y)?;
+    ok.set_size(92, 32);
+    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 194, footer_y)?;
+    cancel.set_size(92, 32);
     let primary = ok.handle.hwnd().unwrap() as isize;
     let fields = [
         name.handle.hwnd().unwrap() as isize,
         url.handle.hwnd().unwrap() as isize,
     ];
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001D, move |raw, message, _, _| unsafe {
+        if message != WM_PAINT {
+            return None;
+        }
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let muted = theme::mix(palette.panel, palette.panel_ink, 64);
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        if dc != 0 {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+            let px = |v: i32| (v as f32 * scale).round() as i32;
+            chrome::buffered(dc, ps.rcPaint, |buffer| {
+                chrome::fill(buffer, &client, palette.panel);
+                SetBkMode(buffer, TRANSPARENT as i32);
+                let label_font = CreateFontW(
+                    -(12.5 * scale).round() as i32,
+                    0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                    chrome::wide("Segoe UI").as_ptr(),
+                );
+                let old = SelectObject(buffer, label_font);
+                SetTextColor(buffer, muted);
+                for (i, caption) in ["Title", "Address"].into_iter().enumerate() {
+                    let y = 14 + i as i32 * 64;
+                    let mut r = RECT {
+                        left: px(MARGIN),
+                        top: px(y),
+                        right: client.right - px(MARGIN),
+                        bottom: px(y + 18),
+                    };
+                    DrawTextW(
+                        buffer,
+                        chrome::wide(caption).as_ptr(),
+                        -1,
+                        &mut r,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                SelectObject(buffer, old);
+                DeleteObject(label_font);
+
+                let divider_y = px(footer_y - 10);
+                chrome::fill(
+                    buffer,
+                    &RECT {
+                        left: px(MARGIN),
+                        top: divider_y,
+                        right: client.right - px(MARGIN),
+                        bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                    },
+                    theme::mix(palette.panel, palette.panel_ink, 12),
+                );
+            });
+            EndPaint(hwnd, &ps);
+        }
+        Some(0)
+    })?;
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let d = done.clone();
@@ -1065,6 +1582,7 @@ pub fn shortcut(
     });
     modal_with_entry(owner, &w, &done, Some((&fields, primary)), primary);
     nwg::unbind_event_handler(&h);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
     let value = result.borrow_mut().take();
     Ok(value)
 }
@@ -1146,37 +1664,73 @@ fn text_entry_impl<T: 'static>(
     style: EntryStyle,
     validate: impl Fn(&str) -> Result<T, &'static str> + 'static,
 ) -> Result<Option<T>, nwg::NwgError> {
-    let w = window(owner, title, (490, 144))?;
+    use crate::{chrome, theme};
+    use windows_sys::Win32::Graphics::Gdi::*;
+
+    const WIDTH: u32 = 472;
+    const HEIGHT: u32 = 160;
+    const MARGIN: i32 = 20;
+
+    let w = window(owner, title, (WIDTH as i32, HEIGHT as i32))?;
+    w.set_size(WIDTH, HEIGHT);
+    round_window(&w);
+    let (client_w, client_h) = w.size();
+    let footer_y = (client_h as i32 - 46).max(74);
     let secret = matches!(style, EntryStyle::Secret);
     let shortcut = matches!(style, EntryStyle::Shortcut);
-    let clip = if matches!(style, EntryStyle::Search) {
-        Some(crate::chrome::SearchClip::new(&w, true)?)
-    } else {
-        None
-    };
+    let clip = chrome::SearchClip::new(&w, true)?;
     let mut input = nwg::TextInput::default();
     nwg::TextInput::builder()
-        .parent(clip.as_ref().map_or(w.handle, |clip| clip.handle()))
-        .position((16, 18))
-        .size((458, 30))
+        .parent(clip.handle())
         .placeholder_text(Some(hint))
         .text(current)
         .build(&mut input)?;
-    if let Some(clip) = &clip {
-        crate::chrome::style_edit(&input, 9);
-        clip.place(
-            &input,
-            RECT {
-                left: 16,
-                top: 18,
-                right: 474,
-                bottom: 48,
-            },
-        );
-    }
-    let save = button(&w, action, 376, 66)?;
-    let cancel = button(&w, "Cancel", 267, 66)?;
+    chrome::style_edit(&input, 9);
+    clip.place(
+        &input,
+        RECT {
+            left: MARGIN,
+            top: 20,
+            right: client_w as i32 - MARGIN,
+            bottom: 52,
+        },
+    );
+    let save = button(&w, action, client_w as i32 - MARGIN - 96, footer_y)?;
+    save.set_size(96, 32);
+    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 198, footer_y)?;
+    cancel.set_size(92, 32);
     let field = input.handle.hwnd().unwrap() as isize;
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001E, move |raw, message, _, _| unsafe {
+        if message != WM_PAINT {
+            return None;
+        }
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        if dc != 0 {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+            let px = |v: i32| (v as f32 * scale).round() as i32;
+            chrome::buffered(dc, ps.rcPaint, |buffer| {
+                chrome::fill(buffer, &client, palette.panel);
+                let divider_y = px(footer_y - 10);
+                chrome::fill(
+                    buffer,
+                    &RECT {
+                        left: px(MARGIN),
+                        top: divider_y,
+                        right: client.right - px(MARGIN),
+                        bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                    },
+                    theme::mix(palette.panel, palette.panel_ink, 12),
+                );
+            });
+            EndPaint(hwnd, &ps);
+        }
+        Some(0)
+    })?;
     let capture = if shortcut {
         Some(nwg::bind_raw_event_handler(&input.handle, 0x10103, |hwnd, message, w, _| {
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
@@ -1222,6 +1776,7 @@ fn text_entry_impl<T: 'static>(
     });
     modal_with_entry(owner, &w, &done, Some((&[field], primary)), primary);
     nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
     if let Some(capture) = capture {
         let _ = nwg::unbind_raw_event_handler(&capture);
     }
@@ -1243,79 +1798,505 @@ pub fn saved_logins(
     owner: &nwg::Window,
     logins: &[crate::logins::Login],
 ) -> Result<Option<VaultCommand>, nwg::NwgError> {
-    let win = window(owner, "Saved passwords", (840, 465))?;
-    let mut search = nwg::TextInput::default();
-    nwg::TextInput::builder().parent(&win).position((16, 15)).size((282, 30))
-        .placeholder_text(Some("Search passwords")).build(&mut search)?;
-    let rows = Rc::new(logins.iter().map(|entry| (entry.origin.clone(), entry.username.clone())).collect::<Vec<_>>());
-    let labels = |indices: &[usize], rows: &[(String, String)]| indices.iter()
-        .map(|&index| format!("{}   ·   {}", rows[index].0, rows[index].1)).collect::<Vec<_>>();
-    let indices = RefCell::new((0..rows.len()).collect::<Vec<_>>());
-    let mut list = nwg::ListBox::<String>::default();
-    nwg::ListBox::builder().parent(&win).position((16, 56)).size((282, 296))
-        .collection(labels(&indices.borrow(), &rows)).build(&mut list)?;
-    unsafe { crate::scrollbar::install(list.handle.hwnd().unwrap() as isize, crate::theme::current().panel); }
-    let label = |value: &str, y| -> Result<nwg::Label, nwg::NwgError> {
-        let mut label = nwg::Label::default();
-        nwg::Label::builder().parent(&win).position((330, y)).size((478, 28)).text(value).build(&mut label)?;
-        Ok(label)
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_LISTBOX},
     };
-    let _title = label("Saved passwords", 58)?;
-    let website = label("", 122)?;
-    let username = label("", 184)?;
-    let password = label("", 246)?;
-    let add = button(&win, "Add login", 16, 367)?;
-    let fill = button(&win, "Fill login", 330, 294)?;
-    let edit = button(&win, "Edit", 432, 294)?;
-    let delete = button(&win, "Remove", 534, 294)?;
-    let primary = button(&win, "Primary password", 330, 367)?;
-    primary.set_size(145, 30);
-    let import = button(&win, "Import", 487, 367)?;
-    let export = button(&win, "Export", 589, 367)?;
-    let close = button(&win, "Close", 709, 367)?;
+
+    const WIDTH: u32 = 820;
+    const HEIGHT: u32 = 486;
+    const MARGIN: i32 = 18;
+    const LEFT_W: i32 = 294;
+    const RIGHT_X: i32 = 328;
+    const ROW_HEIGHT: i32 = 52;
+
+    let win = window(owner, "Saved passwords", (WIDTH as i32, HEIGHT as i32))?;
+    win.set_size(WIDTH, HEIGHT);
+    round_window(&win);
+    outline_window(&win);
+    let (client_w, client_h) = win.size();
+    let footer_y = (client_h as i32 - 46).max(388);
+    let panel_bottom = footer_y - 20;
+    let list_top = 60;
+    let list_h = (panel_bottom - list_top - 6).max(160);
+
+    let clip = chrome::SearchClip::new(&win, true)?;
+    let mut search = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(clip.handle())
+        .placeholder_text(Some("Search passwords"))
+        .build(&mut search)?;
+    chrome::style_edit(&search, 9);
+    clip.place(
+        &search,
+        RECT {
+            left: MARGIN,
+            top: 14,
+            right: MARGIN + LEFT_W,
+            bottom: 46,
+        },
+    );
+
+    let rows = Rc::new(
+        logins
+            .iter()
+            .map(|entry| (entry.origin.clone(), entry.username.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let labels = |indices: &[usize], rows: &[(String, String)]| {
+        indices
+            .iter()
+            .map(|&index| format!("{} · {}", rows[index].0, rows[index].1))
+            .collect::<Vec<_>>()
+    };
+    let indices = Rc::new(RefCell::new((0..rows.len()).collect::<Vec<_>>()));
+    let mut list = nwg::ListBox::<String>::default();
+    nwg::ListBox::builder()
+        .parent(&win)
+        .position((MARGIN + 6, list_top))
+        .size((LEFT_W - 12, list_h))
+        .flags(owner_draw_listbox_flags())
+        .collection(labels(&indices.borrow(), &rows))
+        .build(&mut list)?;
+    let list_hwnd = list.handle.hwnd().unwrap() as isize;
+    let initial_palette = theme::current();
+    let list_bg = theme::mix(initial_palette.panel, initial_palette.panel_ink, 4);
+    unsafe {
+        install_modern_list(list_hwnd, ROW_HEIGHT, list_bg);
+    }
+
+    let detail_btn_y = panel_bottom - 48;
+    let fill = button(&win, "Fill login", RIGHT_X + 22, detail_btn_y)?;
+    fill.set_size(98, 32);
+    let edit = button(&win, "Edit", RIGHT_X + 130, detail_btn_y)?;
+    edit.set_size(84, 32);
+    let delete = button(&win, "Remove", RIGHT_X + 224, detail_btn_y)?;
+    delete.set_size(92, 32);
+
+    let add = button(&win, "Add login", MARGIN, footer_y)?;
+    add.set_size(104, 32);
+    let close = button(&win, "Close", client_w as i32 - MARGIN - 88, footer_y)?;
+    close.set_size(88, 32);
+    let export = button(&win, "Export", client_w as i32 - MARGIN - 184, footer_y)?;
+    export.set_size(86, 32);
+    let import = button(&win, "Import", client_w as i32 - MARGIN - 280, footer_y)?;
+    import.set_size(86, 32);
+    let primary = button(&win, "Primary password", client_w as i32 - MARGIN - 436, footer_y)?;
+    primary.set_size(146, 32);
+
+    let selected_index = Rc::new(Cell::new(None::<usize>));
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
+    let win_hwnd = win.handle.hwnd().unwrap() as isize;
+    let main = add.handle.hwnd().unwrap() as isize;
+    let fill_hwnd = fill.handle.hwnd().unwrap() as isize;
+    let edit_hwnd = edit.handle.hwnd().unwrap() as isize;
+    let delete_hwnd = delete.handle.hwnd().unwrap() as isize;
+
+    let paint_rows = rows.clone();
+    let paint_indices = indices.clone();
+    let paint_selected = selected_index.clone();
+    let paint_handler = nwg::bind_raw_event_handler(&win.handle, 0x10019, move |raw, message, _, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let card_bg = theme::mix(palette.panel, palette.panel_ink, 4);
+        let card_border = theme::mix(palette.panel, palette.panel_ink, 14);
+        let muted = theme::mix(palette.panel, palette.panel_ink, 60);
+        match message {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if dc != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+                    let px = |v: i32| (v as f32 * scale).round() as i32;
+                    let radius = 20.0 * scale;
+                    let stroke = (1.0 * scale).max(1.0);
+                    chrome::buffered(dc, ps.rcPaint, |buffer| {
+                        chrome::fill(buffer, &client, palette.panel);
+
+                        // Left list card container
+                        let left_card = (
+                            px(MARGIN) as f32,
+                            px(list_top - 6) as f32,
+                            px(LEFT_W) as f32,
+                            px(panel_bottom - (list_top - 6)) as f32,
+                        );
+                        chrome::rounded_fill(buffer, left_card, Some(radius), card_bg, 255);
+                        chrome::rounded_stroke(buffer, left_card, radius, stroke, card_border, 255);
+
+                        // Right detail card container
+                        let right_w = (client.right - px(MARGIN) - px(RIGHT_X)).max(120);
+                        let right_card = (
+                            px(RIGHT_X) as f32,
+                            px(14) as f32,
+                            right_w as f32,
+                            px(panel_bottom - 14) as f32,
+                        );
+                        chrome::rounded_fill(buffer, right_card, Some(radius), card_bg, 255);
+                        chrome::rounded_stroke(buffer, right_card, radius, stroke, card_border, 255);
+
+                        SetBkMode(buffer, TRANSPARENT as i32);
+                        let inner_left = px(RIGHT_X + 22);
+                        let inner_right = client.right - px(MARGIN + 22);
+
+                        let title_font = CreateFontW(
+                            -(17.0 * scale).round() as i32,
+                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let label_font = CreateFontW(
+                            -(11.5 * scale).round() as i32,
+                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let value_font = CreateFontW(
+                            -(14.0 * scale).round() as i32,
+                            0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let sub_font = CreateFontW(
+                            -(12.5 * scale).round() as i32,
+                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+
+                        if let Some(index) = paint_selected.get() {
+                            if let Some((site, user)) = paint_rows.get(index) {
+                                let old = SelectObject(buffer, title_font);
+                                SetTextColor(buffer, palette.panel_ink);
+                                let mut r = RECT {
+                                    left: inner_left,
+                                    top: px(32),
+                                    right: inner_right,
+                                    bottom: px(58),
+                                };
+                                DrawTextW(
+                                    buffer,
+                                    chrome::wide(site).as_ptr(),
+                                    -1,
+                                    &mut r,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                                );
+                                SelectObject(buffer, sub_font);
+                                SetTextColor(buffer, muted);
+                                let mut sub = RECT {
+                                    left: inner_left,
+                                    top: px(58),
+                                    right: inner_right,
+                                    bottom: px(78),
+                                };
+                                DrawTextW(
+                                    buffer,
+                                    chrome::wide("Stored in your encrypted SilentFox password vault").as_ptr(),
+                                    -1,
+                                    &mut sub,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                                );
+
+                                let field_bg = theme::mix(palette.panel, palette.panel_ink, 7);
+                                let field_border = theme::mix(palette.panel, palette.panel_ink, 13);
+                                let fields = [
+                                    ("WEBSITE", site.as_str()),
+                                    ("USERNAME", user.as_str()),
+                                    ("PASSWORD", "••••••••••••"),
+                                ];
+                                for (i, (caption, value)) in fields.iter().enumerate() {
+                                    let fy = px(94 + i as i32 * 70);
+                                    let fh = px(58);
+                                    let box_rect = (
+                                        inner_left as f32,
+                                        fy as f32,
+                                        (inner_right - inner_left).max(40) as f32,
+                                        fh as f32,
+                                    );
+                                    chrome::rounded_fill(buffer, box_rect, Some(16.0 * scale), field_bg, 255);
+                                    chrome::rounded_stroke(buffer, box_rect, 16.0 * scale, stroke, field_border, 255);
+
+                                    SelectObject(buffer, label_font);
+                                    SetTextColor(buffer, muted);
+                                    let mut cap_r = RECT {
+                                        left: inner_left + px(14),
+                                        top: fy + px(8),
+                                        right: inner_right - px(14),
+                                        bottom: fy + px(24),
+                                    };
+                                    DrawTextW(
+                                        buffer,
+                                        chrome::wide(caption).as_ptr(),
+                                        -1,
+                                        &mut cap_r,
+                                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                    );
+
+                                    SelectObject(buffer, value_font);
+                                    SetTextColor(buffer, palette.panel_ink);
+                                    let mut val_r = RECT {
+                                        left: inner_left + px(14),
+                                        top: fy + px(26),
+                                        right: inner_right - px(14),
+                                        bottom: fy + px(50),
+                                    };
+                                    DrawTextW(
+                                        buffer,
+                                        chrome::wide(value).as_ptr(),
+                                        -1,
+                                        &mut val_r,
+                                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                                    );
+                                }
+                                SelectObject(buffer, old);
+                            }
+                        } else {
+                            let old = SelectObject(buffer, title_font);
+                            SetTextColor(buffer, palette.panel_ink);
+                            let mid_y = px((14 + panel_bottom) / 2 - 28);
+                            let mut heading = RECT {
+                                left: inner_left,
+                                top: mid_y,
+                                right: inner_right,
+                                bottom: mid_y + px(28),
+                            };
+                            let empty_title = if paint_rows.is_empty() {
+                                "No saved passwords yet"
+                            } else {
+                                "Select a saved login"
+                            };
+                            DrawTextW(
+                                buffer,
+                                chrome::wide(empty_title).as_ptr(),
+                                -1,
+                                &mut heading,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            SelectObject(buffer, sub_font);
+                            SetTextColor(buffer, muted);
+                            let mut body = RECT {
+                                left: inner_left + px(20),
+                                top: mid_y + px(32),
+                                right: inner_right - px(20),
+                                bottom: mid_y + px(72),
+                            };
+                            let empty_body = if paint_rows.is_empty() {
+                                "Click Add login below to save a website login."
+                            } else {
+                                "Choose an entry on the left to fill, edit, or remove it."
+                            };
+                            DrawTextW(
+                                buffer,
+                                chrome::wide(empty_body).as_ptr(),
+                                -1,
+                                &mut body,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                            );
+                            SelectObject(buffer, old);
+                        }
+
+                        DeleteObject(title_font);
+                        DeleteObject(label_font);
+                        DeleteObject(value_font);
+                        DeleteObject(sub_font);
+
+                        let divider_y = px(footer_y - 10);
+                        chrome::fill(
+                            buffer,
+                            &RECT {
+                                left: px(MARGIN),
+                                top: divider_y,
+                                right: client.right - px(MARGIN),
+                                bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                            },
+                            theme::mix(palette.panel, palette.panel_ink, 12),
+                        );
+                    });
+                    EndPaint(hwnd, &ps);
+                }
+                Some(0)
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_LISTBOX || item.hwndItem != list_hwnd {
+                    return None;
+                }
+                if item.itemID == u32::MAX {
+                    return Some(1);
+                }
+                let rect = item.rcItem;
+                let row_pos = item.itemID as usize;
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let hovered = list_hovered_index(list_hwnd) == Some(row_pos);
+                let scale = ((rect.bottom - rect.top) as f32 / ROW_HEIGHT as f32).max(0.75);
+                let entry = paint_indices
+                    .borrow()
+                    .get(row_pos)
+                    .and_then(|&idx| paint_rows.get(idx))
+                    .cloned();
+                chrome::buffered(item.hDC, rect, |dc| {
+                    chrome::fill(dc, &rect, card_bg);
+                    let pad_x = (4.0 * scale).round();
+                    let pad_y = (3.0 * scale).round();
+                    let pill = (
+                        rect.left as f32 + pad_x,
+                        rect.top as f32 + pad_y,
+                        ((rect.right - rect.left) as f32 - pad_x * 2.).max(1.),
+                        ((rect.bottom - rect.top) as f32 - pad_y * 2.).max(1.),
+                    );
+                    if selected {
+                        let fill = theme::mix(card_bg, palette.accent, 18);
+                        chrome::rounded_fill(dc, pill, Some(14.0 * scale), fill, 255);
+                        chrome::rounded_stroke(
+                            dc,
+                            pill,
+                            14.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            theme::mix(card_bg, palette.accent, 52),
+                            255,
+                        );
+                        chrome::rounded_fill(
+                            dc,
+                            (
+                                pill.0 + 3.0 * scale,
+                                pill.1 + 10.0 * scale,
+                                (3.0 * scale).max(2.0),
+                                (pill.3 - 20.0 * scale).max(8.0),
+                            ),
+                            Some(3.0 * scale),
+                            palette.accent,
+                            255,
+                        );
+                    } else if hovered {
+                        chrome::rounded_fill(
+                            dc,
+                            pill,
+                            Some(14.0 * scale),
+                            theme::mix(card_bg, palette.panel_ink, 8),
+                            255,
+                        );
+                    }
+                    if let Some((site, user)) = entry {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        let left = rect.left + (16.0 * scale).round() as i32;
+                        let right = rect.right - (12.0 * scale).round() as i32;
+                        let top_font = CreateFontW(
+                            -(13.5 * scale).round() as i32,
+                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, top_font);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut r1 = RECT {
+                            left,
+                            top: rect.top + (8.0 * scale).round() as i32,
+                            right,
+                            bottom: rect.top + (27.0 * scale).round() as i32,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&site).as_ptr(),
+                            -1,
+                            &mut r1,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(top_font);
+
+                        let bot_font = CreateFontW(
+                            -(12.0 * scale).round() as i32,
+                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, bot_font);
+                        SetTextColor(dc, muted);
+                        let mut r2 = RECT {
+                            left,
+                            top: rect.top + (27.0 * scale).round() as i32,
+                            right,
+                            bottom: rect.bottom - (6.0 * scale).round() as i32,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&user).as_ptr(),
+                            -1,
+                            &mut r2,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(bot_font);
+                    }
+                });
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+
     let finished = done.clone();
     let output = result.clone();
-    let detail_rows = rows.clone();
     let fill_handle = fill.handle;
     let edit_handle = edit.handle;
     let delete_handle = delete.handle;
-    let main = add.handle.hwnd().unwrap() as isize;
+    let sync_selected = selected_index.clone();
     let refresh = move |index: Option<usize>| {
-        if let Some(index) = index {
-            password.set_text("Password     ••••••••••••");
-            website.set_text(&format!("Website address    {}", detail_rows[index].0));
-            username.set_text(&format!("Username    {}", detail_rows[index].1));
-        } else {
-            website.set_text("Select a login");
-            username.set_text("");
-            password.set_text("");
-        }
-        for control in [&fill, &edit, &delete] {
+        sync_selected.set(index);
+        for (control, hwnd) in [(&fill, fill_hwnd), (&edit, edit_hwnd), (&delete, delete_hwnd)] {
+            control.set_visible(index.is_some());
             control.set_enabled(index.is_some());
+            unsafe {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        unsafe {
+            InvalidateRect(win_hwnd, std::ptr::null(), 0);
         }
     };
-    refresh(None);
+    if !rows.is_empty() {
+        list.set_selection(Some(0));
+        refresh(Some(0));
+    } else {
+        refresh(None);
+    }
+
     let handler = nwg::full_bind_event_handler(&win.handle, move |event, _, handle| {
         let selected = || list.selection().and_then(|index| indices.borrow().get(index).copied());
         let command = match event {
             nwg::Event::OnTextInput if handle == search => {
                 let query = search.text().to_lowercase();
-                let matches = rows.iter().enumerate().filter(|(_, (site, user))|
-                    site.to_lowercase().contains(&query) || user.to_lowercase().contains(&query)
-                ).map(|(index, _)| index).collect::<Vec<_>>();
+                let matches = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (site, user))| {
+                        site.to_lowercase().contains(&query) || user.to_lowercase().contains(&query)
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
                 list.set_collection(labels(&matches, &rows));
+                let first = matches.first().copied();
                 indices.replace(matches);
-                refresh(None);
+                if first.is_some() {
+                    list.set_selection(Some(0));
+                }
+                refresh(first);
                 None
             }
-            nwg::Event::OnListBoxSelect if handle == list => { refresh(selected()); None }
-            nwg::Event::OnWindowClose => { finished.set(true); None }
-            nwg::Event::OnButtonClick if handle == close => { finished.set(true); None }
+            nwg::Event::OnListBoxSelect if handle == list => {
+                refresh(selected());
+                None
+            }
+            nwg::Event::OnWindowClose => {
+                finished.set(true);
+                None
+            }
+            nwg::Event::OnButtonClick if handle == close => {
+                finished.set(true);
+                None
+            }
             nwg::Event::OnButtonClick if handle == add => Some(VaultCommand::Add),
             nwg::Event::OnButtonClick if handle == edit_handle => selected().map(VaultCommand::Edit),
-            nwg::Event::OnButtonClick if handle == delete_handle => selected().map(VaultCommand::Delete),
+            nwg::Event::OnButtonClick if handle == delete_handle => {
+                selected().map(VaultCommand::Delete)
+            }
             nwg::Event::OnButtonClick if handle == fill_handle => selected().map(VaultCommand::Fill),
             nwg::Event::OnButtonClick if handle == primary => Some(VaultCommand::Primary),
             nwg::Event::OnButtonClick if handle == import => Some(VaultCommand::Import),
@@ -1329,7 +2310,721 @@ pub fn saved_logins(
     });
     modal(owner, &win, &done, main);
     nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
     Ok(result.take())
+}
+
+pub enum ShortcutCommand {
+    Edit(usize),
+    Reset,
+}
+
+pub fn keyboard_shortcuts(
+    owner: &nwg::Window,
+    items: Vec<(String, String)>,
+) -> Result<Option<ShortcutCommand>, nwg::NwgError> {
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_LISTBOX},
+    };
+
+    const WIDTH: u32 = 560;
+    const HEIGHT: u32 = 500;
+    const MARGIN: i32 = 20;
+    const ROW_HEIGHT: i32 = 44;
+
+    let w = window(owner, "Keyboard shortcuts", (WIDTH as i32, HEIGHT as i32))?;
+    w.set_size(WIDTH, HEIGHT);
+    round_window(&w);
+    outline_window(&w);
+    let (client_w, client_h) = w.size();
+    let content_w = (client_w as i32 - MARGIN * 2).max(240);
+    let footer_y = (client_h as i32 - 46).max(380);
+    let list_card_top = 84;
+    let list_card_bottom = footer_y - 18;
+    let list_h = (list_card_bottom - list_card_top - 12).max(160);
+
+    let clip = chrome::SearchClip::new(&w, true)?;
+    let mut search = nwg::TextInput::default();
+    nwg::TextInput::builder()
+        .parent(clip.handle())
+        .placeholder_text(Some("Search shortcuts"))
+        .build(&mut search)?;
+    chrome::style_edit(&search, 9);
+    clip.place(
+        &search,
+        RECT {
+            left: MARGIN,
+            top: 40,
+            right: client_w as i32 - MARGIN,
+            bottom: 72,
+        },
+    );
+
+    let rows = Rc::new(items);
+    let indices = Rc::new(RefCell::new((0..rows.len()).collect::<Vec<_>>()));
+    let labels = |ix: &[usize], rows: &[(String, String)]| {
+        ix.iter().map(|&i| rows[i].0.clone()).collect::<Vec<_>>()
+    };
+    let mut list = nwg::ListBox::<String>::default();
+    nwg::ListBox::builder()
+        .parent(&w)
+        .position((MARGIN + 6, list_card_top + 6))
+        .size((content_w - 12, list_h))
+        .flags(owner_draw_listbox_flags())
+        .collection(labels(&indices.borrow(), &rows))
+        .build(&mut list)?;
+    let list_hwnd = list.handle.hwnd().unwrap() as isize;
+    let initial_palette = theme::current();
+    let list_bg = theme::mix(initial_palette.panel, initial_palette.panel_ink, 4);
+    unsafe {
+        install_modern_list(list_hwnd, ROW_HEIGHT, list_bg);
+    }
+
+    let reset = button(&w, "Restore defaults", MARGIN, footer_y)?;
+    reset.set_size(138, 32);
+    let cancel = button(&w, "Close", client_w as i32 - MARGIN - 220, footer_y)?;
+    cancel.set_size(88, 32);
+    let edit = button(&w, "Edit shortcut", client_w as i32 - MARGIN - 122, footer_y)?;
+    edit.set_size(122, 32);
+    let primary = edit.handle.hwnd().unwrap() as isize;
+
+    if !rows.is_empty() {
+        list.set_selection(Some(0));
+    } else {
+        edit.set_enabled(false);
+    }
+
+    let paint_rows = rows.clone();
+    let paint_indices = indices.clone();
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001A, move |raw, message, _, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let card_bg = theme::mix(palette.panel, palette.panel_ink, 4);
+        let card_border = theme::mix(palette.panel, palette.panel_ink, 14);
+        let muted = theme::mix(palette.panel, palette.panel_ink, 62);
+        match message {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if dc != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+                    let px = |v: i32| (v as f32 * scale).round() as i32;
+                    chrome::buffered(dc, ps.rcPaint, |buffer| {
+                        chrome::fill(buffer, &client, palette.panel);
+                        SetBkMode(buffer, TRANSPARENT as i32);
+                        let sub_font = CreateFontW(
+                            -(13.0 * scale).round() as i32,
+                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(buffer, sub_font);
+                        SetTextColor(buffer, muted);
+                        let mut sub = RECT {
+                            left: px(MARGIN),
+                            top: px(10),
+                            right: client.right - px(MARGIN),
+                            bottom: px(32),
+                        };
+                        DrawTextW(
+                            buffer,
+                            chrome::wide("Select or double-click any action to change its keyboard shortcut.").as_ptr(),
+                            -1,
+                            &mut sub,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(buffer, old);
+                        DeleteObject(sub_font);
+
+                        let card = (
+                            px(MARGIN) as f32,
+                            px(list_card_top) as f32,
+                            (client.right - px(MARGIN * 2)) as f32,
+                            px(list_card_bottom - list_card_top) as f32,
+                        );
+                        chrome::rounded_fill(buffer, card, Some(20.0 * scale), card_bg, 255);
+                        chrome::rounded_stroke(
+                            buffer,
+                            card,
+                            20.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            card_border,
+                            255,
+                        );
+
+                        let divider_y = px(footer_y - 10);
+                        chrome::fill(
+                            buffer,
+                            &RECT {
+                                left: px(MARGIN),
+                                top: divider_y,
+                                right: client.right - px(MARGIN),
+                                bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                            },
+                            theme::mix(palette.panel, palette.panel_ink, 12),
+                        );
+                    });
+                    EndPaint(hwnd, &ps);
+                }
+                Some(0)
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_LISTBOX || item.hwndItem != list_hwnd {
+                    return None;
+                }
+                if item.itemID == u32::MAX {
+                    return Some(1);
+                }
+                let rect = item.rcItem;
+                let row_pos = item.itemID as usize;
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let hovered = list_hovered_index(list_hwnd) == Some(row_pos);
+                let scale = ((rect.bottom - rect.top) as f32 / ROW_HEIGHT as f32).max(0.75);
+                let entry = paint_indices
+                    .borrow()
+                    .get(row_pos)
+                    .and_then(|&idx| paint_rows.get(idx))
+                    .cloned();
+                chrome::buffered(item.hDC, rect, |dc| {
+                    chrome::fill(dc, &rect, card_bg);
+                    let pad_x = (4.0 * scale).round();
+                    let pad_y = (3.0 * scale).round();
+                    let pill = (
+                        rect.left as f32 + pad_x,
+                        rect.top as f32 + pad_y,
+                        ((rect.right - rect.left) as f32 - pad_x * 2.).max(1.),
+                        ((rect.bottom - rect.top) as f32 - pad_y * 2.).max(1.),
+                    );
+                    if selected {
+                        chrome::rounded_fill(
+                            dc,
+                            pill,
+                            Some(14.0 * scale),
+                            theme::mix(card_bg, palette.accent, 18),
+                            255,
+                        );
+                        chrome::rounded_stroke(
+                            dc,
+                            pill,
+                            14.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            theme::mix(card_bg, palette.accent, 52),
+                            255,
+                        );
+                    } else if hovered {
+                        chrome::rounded_fill(
+                            dc,
+                            pill,
+                            Some(14.0 * scale),
+                            theme::mix(card_bg, palette.panel_ink, 8),
+                            255,
+                        );
+                    }
+                    if let Some((label, shortcut)) = entry {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        let key_font = CreateFontW(
+                            -(12.0 * scale).round() as i32,
+                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, key_font);
+                        let display_key = if shortcut.is_empty() { "Unassigned" } else { shortcut.as_str() };
+                        let mut key_measure = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(display_key).as_ptr(),
+                            -1,
+                            &mut key_measure,
+                            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        let badge_pad_x = (11.0 * scale).round() as i32;
+                        let badge_w = (key_measure.right - key_measure.left + badge_pad_x * 2)
+                            .clamp((48.0 * scale).round() as i32, (200.0 * scale).round() as i32);
+                        let badge_h = (24.0 * scale).round() as i32;
+                        let badge_right = rect.right - (14.0 * scale).round() as i32;
+                        let badge_left = badge_right - badge_w;
+                        let badge_top = rect.top + ((rect.bottom - rect.top) - badge_h) / 2;
+
+                        if !shortcut.is_empty() {
+                            let badge_fill = if selected {
+                                theme::mix(card_bg, palette.panel_ink, 14)
+                            } else {
+                                theme::mix(card_bg, palette.panel_ink, 9)
+                            };
+                            let badge_border = theme::mix(card_bg, palette.panel_ink, 24);
+                            chrome::rounded_fill(
+                                dc,
+                                (badge_left as f32, badge_top as f32, badge_w as f32, badge_h as f32),
+                                Some(12.0 * scale),
+                                badge_fill,
+                                255,
+                            );
+                            chrome::rounded_stroke(
+                                dc,
+                                (badge_left as f32, badge_top as f32, badge_w as f32, badge_h as f32),
+                                12.0 * scale,
+                                (1.0 * scale).max(1.0),
+                                badge_border,
+                                255,
+                            );
+                            SetTextColor(dc, palette.panel_ink);
+                        } else {
+                            SetTextColor(dc, muted);
+                        }
+                        let mut badge_r = RECT {
+                            left: badge_left,
+                            top: badge_top,
+                            right: badge_right,
+                            bottom: badge_top + badge_h,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(display_key).as_ptr(),
+                            -1,
+                            &mut badge_r,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(key_font);
+
+                        let name_font = CreateFontW(
+                            -(13.5 * scale).round() as i32,
+                            0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, name_font);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut label_r = RECT {
+                            left: rect.left + (16.0 * scale).round() as i32,
+                            top: rect.top,
+                            right: badge_left - (12.0 * scale).round() as i32,
+                            bottom: rect.bottom,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&label).as_ptr(),
+                            -1,
+                            &mut label_r,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(name_font);
+                    }
+                });
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+    let d = done.clone();
+    let r = result.clone();
+    let edit_hwnd = primary;
+    let handler = nwg::full_bind_event_handler(&w.handle, move |ev, _, c| match ev {
+        nwg::Event::OnTextInput if c == search => {
+            let term = search.text().to_lowercase();
+            let ix: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (label, key))| {
+                    label.to_lowercase().contains(&term) || key.to_lowercase().contains(&term)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            list.set_collection(labels(&ix, &rows));
+            let has_any = !ix.is_empty();
+            indices.replace(ix);
+            if has_any {
+                list.set_selection(Some(0));
+            }
+            edit.set_enabled(has_any);
+            unsafe {
+                InvalidateRect(edit_hwnd, std::ptr::null(), 0);
+            }
+        }
+        nwg::Event::OnListBoxSelect if c == list => {
+            edit.set_enabled(list.selection().is_some());
+            unsafe {
+                InvalidateRect(edit_hwnd, std::ptr::null(), 0);
+            }
+        }
+        nwg::Event::OnWindowClose => d.set(true),
+        nwg::Event::OnButtonClick if c == cancel => d.set(true),
+        nwg::Event::OnButtonClick if c == reset => {
+            *r.borrow_mut() = Some(ShortcutCommand::Reset);
+            d.set(true);
+        }
+        nwg::Event::OnButtonClick | nwg::Event::OnListBoxDoubleClick if c == edit || c == list => {
+            if let Some(i) = list.selection() {
+                if let Some(&real) = indices.borrow().get(i) {
+                    *r.borrow_mut() = Some(ShortcutCommand::Edit(real));
+                    d.set(true);
+                }
+            }
+        }
+        _ => {}
+    });
+    modal(owner, &w, &done, primary);
+    nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
+    let value = result.borrow_mut().take();
+    Ok(value)
+}
+
+pub enum ImportChoice {
+    Profile(String),
+    ChooseFile,
+}
+
+pub fn import_browser_data(
+    owner: &nwg::Window,
+    sources: Vec<(String, String)>,
+) -> Result<Option<ImportChoice>, nwg::NwgError> {
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_LISTBOX},
+    };
+
+    const WIDTH: u32 = 500;
+    const MARGIN: i32 = 20;
+    const ROW_HEIGHT: i32 = 70;
+    let visible_rows = sources.len().clamp(1, 4) as i32;
+    let list_top = 44;
+    let list_h = visible_rows * ROW_HEIGHT;
+    let height = (list_top + list_h + 98) as u32;
+
+    let w = window(owner, "Import browser data", (WIDTH as i32, height as i32))?;
+    w.set_size(WIDTH, height);
+    round_window(&w);
+    outline_window(&w);
+    let (client_w, client_h) = w.size();
+    let content_w = (client_w as i32 - MARGIN * 2).max(240);
+    let footer_y = (client_h as i32 - 46).max(list_top + list_h + 18);
+
+    let items = Rc::new(sources);
+    let mut list = nwg::ListBox::<String>::default();
+    nwg::ListBox::builder()
+        .parent(&w)
+        .position((MARGIN, list_top))
+        .size((content_w, (footer_y - list_top - 16).max(ROW_HEIGHT)))
+        .flags(owner_draw_listbox_flags())
+        .collection(items.iter().map(|(label, _)| label.clone()).collect())
+        .build(&mut list)?;
+    let list_hwnd = list.handle.hwnd().unwrap() as isize;
+    let initial_palette = theme::current();
+    unsafe {
+        install_modern_list(list_hwnd, ROW_HEIGHT, initial_palette.panel);
+    }
+
+    let choose_file = button(&w, "Choose a file...", MARGIN, footer_y)?;
+    choose_file.set_size(126, 32);
+    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 196, footer_y)?;
+    cancel.set_size(88, 32);
+    let import_btn = button(&w, "Import", client_w as i32 - MARGIN - 98, footer_y)?;
+    import_btn.set_size(98, 32);
+    let primary = import_btn.handle.hwnd().unwrap() as isize;
+
+    if !items.is_empty() {
+        list.set_selection(Some(0));
+    } else {
+        import_btn.set_enabled(false);
+    }
+
+    let paint_items = items.clone();
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001B, move |raw, message, _, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let muted = theme::mix(palette.panel, palette.panel_ink, 62);
+        match message {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if dc != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+                    let px = |v: i32| (v as f32 * scale).round() as i32;
+                    chrome::buffered(dc, ps.rcPaint, |buffer| {
+                        chrome::fill(buffer, &client, palette.panel);
+                        SetBkMode(buffer, TRANSPARENT as i32);
+                        let sub_font = CreateFontW(
+                            -(13.5 * scale).round() as i32,
+                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(buffer, sub_font);
+                        SetTextColor(buffer, muted);
+                        let mut sub = RECT {
+                            left: px(MARGIN),
+                            top: px(10),
+                            right: client.right - px(MARGIN),
+                            bottom: px(34),
+                        };
+                        DrawTextW(
+                            buffer,
+                            chrome::wide("Choose a browser profile to import your bookmarks from.").as_ptr(),
+                            -1,
+                            &mut sub,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(buffer, old);
+                        DeleteObject(sub_font);
+
+                        let divider_y = px(footer_y - 10);
+                        chrome::fill(
+                            buffer,
+                            &RECT {
+                                left: px(MARGIN),
+                                top: divider_y,
+                                right: client.right - px(MARGIN),
+                                bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                            },
+                            theme::mix(palette.panel, palette.panel_ink, 12),
+                        );
+                    });
+                    EndPaint(hwnd, &ps);
+                }
+                Some(0)
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_LISTBOX || item.hwndItem != list_hwnd {
+                    return None;
+                }
+                if item.itemID == u32::MAX {
+                    return Some(1);
+                }
+                let rect = item.rcItem;
+                let row_pos = item.itemID as usize;
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let hovered = list_hovered_index(list_hwnd) == Some(row_pos);
+                let scale = ((rect.bottom - rect.top) as f32 / ROW_HEIGHT as f32).max(0.75);
+                let entry = paint_items.get(row_pos).cloned();
+                chrome::buffered(item.hDC, rect, |dc| {
+                    chrome::fill(dc, &rect, palette.panel);
+                    let gap_y = (4.0 * scale).round();
+                    let card = (
+                        rect.left as f32,
+                        rect.top as f32 + gap_y,
+                        (rect.right - rect.left) as f32,
+                        ((rect.bottom - rect.top) as f32 - gap_y * 2.).max(1.),
+                    );
+                    let base = if hovered {
+                        theme::mix(palette.panel, palette.panel_ink, 10)
+                    } else {
+                        theme::mix(palette.panel, palette.panel_ink, 5)
+                    };
+                    let fill = if selected {
+                        theme::mix(base, palette.accent, if hovered { 16 } else { 11 })
+                    } else {
+                        base
+                    };
+                    let border = if selected {
+                        theme::mix(palette.panel, palette.accent, if hovered { 72 } else { 52 })
+                    } else if hovered {
+                        theme::mix(palette.panel, palette.panel_ink, 28)
+                    } else {
+                        theme::mix(palette.panel, palette.panel_ink, 14)
+                    };
+                    let diameter = 20.0 * scale;
+                    chrome::rounded_fill(dc, card, Some(diameter), fill, 255);
+                    chrome::rounded_stroke(dc, card, diameter, (1.0 * scale).max(1.0), border, 255);
+
+                    if let Some((raw_label, _)) = entry {
+                        let lower = raw_label.to_lowercase();
+                        let (browser_title, profile_sub, badge_text, badge_color) =
+                            if let Some((left, right)) = raw_label.split_once('·') {
+                                let b = left.trim().trim_end_matches("profile").trim();
+                                let p = right.trim();
+                                if lower.contains("firefox") {
+                                    (b.to_owned(), format!("Profile: {p}  ·  Bookmarks"), "F", 0x001b_66ffu32)
+                                } else if lower.contains("chrome") {
+                                    (b.to_owned(), format!("Profile: {p}  ·  Bookmarks"), "C", 0x00e8_8a3bu32)
+                                } else {
+                                    (b.to_owned(), format!("Profile: {p}  ·  Bookmarks"), "B", palette.accent)
+                                }
+                            } else {
+                                (
+                                    raw_label.clone(),
+                                    "Browser bookmarks".to_owned(),
+                                    if lower.contains("firefox") { "F" } else { "B" },
+                                    palette.accent,
+                                )
+                            };
+
+                        // Left monogram badge
+                        let badge_size = 34.0 * scale;
+                        let badge_x = card.0 + 14.0 * scale;
+                        let badge_y = card.1 + (card.3 - badge_size) * 0.5;
+                        chrome::rounded_fill(
+                            dc,
+                            (badge_x, badge_y, badge_size, badge_size),
+                            Some(14.0 * scale),
+                            theme::mix(palette.panel, badge_color, 26),
+                            255,
+                        );
+                        chrome::rounded_stroke(
+                            dc,
+                            (badge_x, badge_y, badge_size, badge_size),
+                            14.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            theme::mix(palette.panel, badge_color, 55),
+                            255,
+                        );
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        let badge_font = CreateFontW(
+                            -(15.0 * scale).round() as i32,
+                            0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, badge_font);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut br = RECT {
+                            left: badge_x.round() as i32,
+                            top: badge_y.round() as i32,
+                            right: (badge_x + badge_size).round() as i32,
+                            bottom: (badge_y + badge_size).round() as i32,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(badge_text).as_ptr(),
+                            -1,
+                            &mut br,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(badge_font);
+
+                        // Right radio indicator
+                        let radio_size = 18.0 * scale;
+                        let radio_x = card.0 + card.2 - radio_size - 16.0 * scale;
+                        let radio_y = card.1 + (card.3 - radio_size) * 0.5;
+                        chrome::rounded_stroke(
+                            dc,
+                            (radio_x, radio_y, radio_size, radio_size),
+                            radio_size,
+                            (1.6 * scale).max(1.3),
+                            if selected {
+                                palette.accent
+                            } else {
+                                theme::mix(palette.panel, palette.panel_ink, 42)
+                            },
+                            255,
+                        );
+                        if selected {
+                            let dot = 8.0 * scale;
+                            chrome::rounded_fill(
+                                dc,
+                                (
+                                    radio_x + (radio_size - dot) * 0.5,
+                                    radio_y + (radio_size - dot) * 0.5,
+                                    dot,
+                                    dot,
+                                ),
+                                Some(dot),
+                                palette.accent,
+                                255,
+                            );
+                        }
+
+                        // Text
+                        let text_left = (badge_x + badge_size + 14.0 * scale).round() as i32;
+                        let text_right = (radio_x - 12.0 * scale).round() as i32;
+                        let title_font = CreateFontW(
+                            -(14.0 * scale).round() as i32,
+                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, title_font);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut tr = RECT {
+                            left: text_left,
+                            top: card.1.round() as i32 + (10.0 * scale).round() as i32,
+                            right: text_right,
+                            bottom: card.1.round() as i32 + (32.0 * scale).round() as i32,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&browser_title).as_ptr(),
+                            -1,
+                            &mut tr,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(title_font);
+
+                        let sub_font = CreateFontW(
+                            -(12.0 * scale).round() as i32,
+                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, sub_font);
+                        SetTextColor(dc, muted);
+                        let mut sr = RECT {
+                            left: text_left,
+                            top: card.1.round() as i32 + (32.0 * scale).round() as i32,
+                            right: text_right,
+                            bottom: (card.1 + card.3).round() as i32 - (8.0 * scale).round() as i32,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&profile_sub).as_ptr(),
+                            -1,
+                            &mut sr,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(sub_font);
+                    }
+                });
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+    let d = done.clone();
+    let r = result.clone();
+    let import_hwnd = primary;
+    let handler = nwg::full_bind_event_handler(&w.handle, move |ev, _, c| match ev {
+        nwg::Event::OnListBoxSelect if c == list => {
+            import_btn.set_enabled(list.selection().is_some());
+            unsafe {
+                InvalidateRect(import_hwnd, std::ptr::null(), 0);
+            }
+        }
+        nwg::Event::OnWindowClose => d.set(true),
+        nwg::Event::OnButtonClick if c == cancel => d.set(true),
+        nwg::Event::OnButtonClick if c == choose_file => {
+            *r.borrow_mut() = Some(ImportChoice::ChooseFile);
+            d.set(true);
+        }
+        nwg::Event::OnButtonClick | nwg::Event::OnListBoxDoubleClick
+            if c == import_btn || c == list =>
+        {
+            if let Some(i) = list.selection() {
+                if let Some((_, path)) = items.get(i) {
+                    *r.borrow_mut() = Some(ImportChoice::Profile(path.clone()));
+                    d.set(true);
+                }
+            }
+        }
+        _ => {}
+    });
+    modal(owner, &w, &done, primary);
+    nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
+    let value = result.borrow_mut().take();
+    Ok(value)
 }
 pub fn choose(
     owner: &nwg::Window,
@@ -1337,9 +3032,28 @@ pub fn choose(
     items: Vec<(String, String)>,
     action: &str,
 ) -> Result<Option<String>, nwg::NwgError> {
-    let w = window(owner, title, (700, 460))?;
-    w.set_size(700, 460);
-    let clip = crate::chrome::SearchClip::new(&w, true)?;
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_LISTBOX},
+    };
+
+    const WIDTH: u32 = 540;
+    const HEIGHT: u32 = 460;
+    const MARGIN: i32 = 20;
+    const ROW_HEIGHT: i32 = 42;
+
+    let w = window(owner, title, (WIDTH as i32, HEIGHT as i32))?;
+    w.set_size(WIDTH, HEIGHT);
+    round_window(&w);
+    let (client_w, client_h) = w.size();
+    let content_w = (client_w as i32 - MARGIN * 2).max(240);
+    let footer_y = (client_h as i32 - 46).max(340);
+    let list_card_top = 60;
+    let list_card_bottom = footer_y - 18;
+    let list_h = (list_card_bottom - list_card_top - 12).max(160);
+
+    let clip = chrome::SearchClip::new(&w, true)?;
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(clip.handle())
@@ -1349,36 +3063,200 @@ pub fn choose(
             "Search"
         }))
         .build(&mut search)?;
-    crate::chrome::style_edit(&search, 9);
+    chrome::style_edit(&search, 9);
     clip.place(
         &search,
         RECT {
-            left: 16,
+            left: MARGIN,
             top: 16,
-            right: 682,
-            bottom: 46,
+            right: client_w as i32 - MARGIN,
+            bottom: 48,
         },
     );
+
+    let rows = Rc::new(items);
+    let indices = Rc::new(RefCell::new((0..rows.len()).collect::<Vec<_>>()));
     let mut list = nwg::ListBox::<String>::default();
     nwg::ListBox::builder()
         .parent(&w)
-        .position((16, 55))
-        .size((666, 344))
-        .collection(items.iter().map(|(label, _)| label.clone()).collect())
+        .position((MARGIN + 6, list_card_top + 6))
+        .size((content_w - 12, list_h))
+        .flags(owner_draw_listbox_flags())
+        .collection(rows.iter().map(|(label, _)| label.clone()).collect())
         .build(&mut list)?;
-    unsafe { crate::scrollbar::install(list.handle.hwnd().unwrap() as isize, crate::theme::current().panel); }
-    let open = button(&w, action, 590, 411)?;
+    let list_hwnd = list.handle.hwnd().unwrap() as isize;
+    let initial_palette = theme::current();
+    let list_bg = theme::mix(initial_palette.panel, initial_palette.panel_ink, 4);
+    unsafe {
+        install_modern_list(list_hwnd, ROW_HEIGHT, list_bg);
+    }
+
+    let open = button(&w, action, client_w as i32 - MARGIN - 98, footer_y)?;
+    open.set_size(98, 32);
     let primary = open.handle.hwnd().unwrap() as isize;
-    let cancel = button(&w, "Close", 490, 411)?;
-    let indices = RefCell::new((0..items.len()).collect::<Vec<_>>());
+    let cancel = button(&w, "Close", client_w as i32 - MARGIN - 196, footer_y)?;
+    cancel.set_size(88, 32);
+    if !rows.is_empty() {
+        list.set_selection(Some(0));
+    } else {
+        open.set_enabled(false);
+    }
+
+    let paint_rows = rows.clone();
+    let paint_indices = indices.clone();
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x1001F, move |raw, message, _, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        let card_bg = theme::mix(palette.panel, palette.panel_ink, 4);
+        let card_border = theme::mix(palette.panel, palette.panel_ink, 14);
+        match message {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if dc != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+                    let px = |v: i32| (v as f32 * scale).round() as i32;
+                    chrome::buffered(dc, ps.rcPaint, |buffer| {
+                        chrome::fill(buffer, &client, palette.panel);
+                        let card = (
+                            px(MARGIN) as f32,
+                            px(list_card_top) as f32,
+                            (client.right - px(MARGIN * 2)) as f32,
+                            px(list_card_bottom - list_card_top) as f32,
+                        );
+                        chrome::rounded_fill(buffer, card, Some(20.0 * scale), card_bg, 255);
+                        chrome::rounded_stroke(
+                            buffer,
+                            card,
+                            20.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            card_border,
+                            255,
+                        );
+                        let divider_y = px(footer_y - 10);
+                        chrome::fill(
+                            buffer,
+                            &RECT {
+                                left: px(MARGIN),
+                                top: divider_y,
+                                right: client.right - px(MARGIN),
+                                bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                            },
+                            theme::mix(palette.panel, palette.panel_ink, 12),
+                        );
+                    });
+                    EndPaint(hwnd, &ps);
+                }
+                Some(0)
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_LISTBOX || item.hwndItem != list_hwnd {
+                    return None;
+                }
+                if item.itemID == u32::MAX {
+                    return Some(1);
+                }
+                let rect = item.rcItem;
+                let row_pos = item.itemID as usize;
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let hovered = list_hovered_index(list_hwnd) == Some(row_pos);
+                let scale = ((rect.bottom - rect.top) as f32 / ROW_HEIGHT as f32).max(0.75);
+                let label = paint_indices
+                    .borrow()
+                    .get(row_pos)
+                    .and_then(|&idx| paint_rows.get(idx))
+                    .map(|(text, _)| text.clone());
+                chrome::buffered(item.hDC, rect, |dc| {
+                    chrome::fill(dc, &rect, card_bg);
+                    let pad_x = (4.0 * scale).round();
+                    let pad_y = (3.0 * scale).round();
+                    let pill = (
+                        rect.left as f32 + pad_x,
+                        rect.top as f32 + pad_y,
+                        ((rect.right - rect.left) as f32 - pad_x * 2.).max(1.),
+                        ((rect.bottom - rect.top) as f32 - pad_y * 2.).max(1.),
+                    );
+                    if selected {
+                        chrome::rounded_fill(
+                            dc,
+                            pill,
+                            Some(14.0 * scale),
+                            theme::mix(card_bg, palette.accent, 18),
+                            255,
+                        );
+                        chrome::rounded_stroke(
+                            dc,
+                            pill,
+                            14.0 * scale,
+                            (1.0 * scale).max(1.0),
+                            theme::mix(card_bg, palette.accent, 52),
+                            255,
+                        );
+                        chrome::rounded_fill(
+                            dc,
+                            (
+                                pill.0 + 3.0 * scale,
+                                pill.1 + 8.0 * scale,
+                                (3.0 * scale).max(2.0),
+                                (pill.3 - 16.0 * scale).max(8.0),
+                            ),
+                            Some(3.0 * scale),
+                            palette.accent,
+                            255,
+                        );
+                    } else if hovered {
+                        chrome::rounded_fill(
+                            dc,
+                            pill,
+                            Some(14.0 * scale),
+                            theme::mix(card_bg, palette.panel_ink, 8),
+                            255,
+                        );
+                    }
+                    if let Some(text) = label {
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        let font = CreateFontW(
+                            -(13.5 * scale).round() as i32,
+                            0, 0, 0, if selected { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old = SelectObject(dc, font);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut text_r = RECT {
+                            left: rect.left + (16.0 * scale).round() as i32,
+                            top: rect.top,
+                            right: rect.right - (14.0 * scale).round() as i32,
+                            bottom: rect.bottom,
+                        };
+                        DrawTextW(
+                            dc,
+                            chrome::wide(&text).as_ptr(),
+                            -1,
+                            &mut text_r,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(dc, old);
+                        DeleteObject(font);
+                    }
+                });
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let d = done.clone();
     let r = result.clone();
+    let open_hwnd = primary;
     let h = nwg::full_bind_event_handler(&w.handle, move |ev, _, c| match ev {
         nwg::Event::OnTextInput if c == search => {
             let term = search.text().to_lowercase();
-            let ix: Vec<_> = items
+            let ix: Vec<_> = rows
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| {
@@ -1386,21 +3264,616 @@ pub fn choose(
                 })
                 .map(|(i, _)| i)
                 .collect();
-            list.set_collection(ix.iter().map(|i| items[*i].0.clone()).collect());
+            list.set_collection(ix.iter().map(|i| rows[*i].0.clone()).collect());
+            let has_any = !ix.is_empty();
             indices.replace(ix);
+            if has_any {
+                list.set_selection(Some(0));
+            }
+            open.set_enabled(has_any);
+            unsafe {
+                InvalidateRect(open_hwnd, std::ptr::null(), 0);
+            }
+        }
+        nwg::Event::OnListBoxSelect if c == list => {
+            open.set_enabled(list.selection().is_some());
+            unsafe {
+                InvalidateRect(open_hwnd, std::ptr::null(), 0);
+            }
         }
         nwg::Event::OnWindowClose => d.set(true),
         nwg::Event::OnButtonClick if c == cancel => d.set(true),
         nwg::Event::OnButtonClick | nwg::Event::OnListBoxDoubleClick if c == open || c == list => {
             if let Some(i) = list.selection() {
-                *r.borrow_mut() = Some(items[indices.borrow()[i]].1.clone());
-                d.set(true)
+                if let Some(&real) = indices.borrow().get(i) {
+                    *r.borrow_mut() = Some(rows[real].1.clone());
+                    d.set(true);
+                }
             }
         }
         _ => {}
     });
     modal(owner, &w, &done, primary);
     nwg::unbind_event_handler(&h);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
     let value = result.borrow_mut().take();
     Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearDataSelection {
+    pub history: bool,
+    pub cookies: bool,
+    pub cache: bool,
+}
+
+pub fn clear_browsing_data(
+    owner: &nwg::Window,
+) -> Result<Option<ClearDataSelection>, nwg::NwgError> {
+    use crate::{chrome, theme};
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::*,
+        UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
+    };
+
+    const OPTIONS: [(&str, &str); 3] = [
+        (
+            "Browsing history",
+            "Visited pages, recent sites, and address bar suggestions",
+        ),
+        (
+            "Cookies and site data",
+            "Site logins and preferences. Signs you out of websites.",
+        ),
+        (
+            "Cached files",
+            "Temporary images, scripts, and saved page files",
+        ),
+    ];
+    const WIDTH: u32 = 472;
+    const HEIGHT: u32 = 386;
+    const MARGIN: i32 = 20;
+    const CARD_TOP: i32 = 42;
+    const CARD_HEIGHT: i32 = 64;
+    const CARD_GAP: i32 = 10;
+
+    let w = window(owner, "Clear browsing data", (WIDTH as i32, HEIGHT as i32))?;
+    w.set_size(WIDTH, HEIGHT);
+    round_window(&w);
+    outline_window(&w);
+    let (client_w, client_h) = w.size();
+    let card_w = (client_w as i32 - MARGIN * 2).max(200) as u32;
+    let footer_y = (client_h as i32 - 46).max(CARD_TOP + CARD_HEIGHT * 3 + CARD_GAP * 2 + 42);
+
+    let mut cards = Vec::with_capacity(OPTIONS.len());
+    let mut card_hwnds = [0isize; 3];
+    for (index, (title, _)) in OPTIONS.iter().enumerate() {
+        let card = chrome::shortcut_button(&w, title)?;
+        let y = CARD_TOP + index as i32 * (CARD_HEIGHT + CARD_GAP);
+        card.set_position(MARGIN, y);
+        card.set_size(card_w, CARD_HEIGHT as u32);
+        let hwnd = card.handle.hwnd().unwrap() as isize;
+        unsafe {
+            SetPropW(hwnd, CUSTOM_BUTTON, 1);
+        }
+        card_hwnds[index] = hwnd;
+        cards.push(card);
+    }
+
+    let toggle_all = button(&w, "Select all", MARGIN, footer_y)?;
+    toggle_all.set_size(104, 32);
+    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 210, footer_y)?;
+    cancel.set_size(92, 32);
+    let clear = button(&w, "Clear data", client_w as i32 - MARGIN - 108, footer_y)?;
+    clear.set_size(108, 32);
+
+    let primary = clear.handle.hwnd().unwrap() as isize;
+    let win_hwnd = w.handle.hwnd().unwrap() as isize;
+    let state = Rc::new(Cell::new([true, false, true]));
+    let done = Rc::new(Cell::new(false));
+    let result = Rc::new(RefCell::new(None));
+
+    let paint_state = state.clone();
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x10018, move |raw, message, _, l| unsafe {
+        let hwnd = raw as isize;
+        let palette = theme::current();
+        match message {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if dc != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let scale = (client.right as f32 / client_w.max(1) as f32).max(0.75);
+                    let px = |v: i32| (v as f32 * scale).round() as i32;
+                    let bits = paint_state.get();
+                    chrome::buffered(dc, ps.rcPaint, |buffer| {
+                        chrome::fill(buffer, &client, palette.panel);
+                        SetBkMode(buffer, TRANSPARENT as i32);
+                        let sub_font = CreateFontW(
+                            -(13.5 * scale).round() as i32,
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            5,
+                            0,
+                            chrome::wide("Segoe UI").as_ptr(),
+                        );
+                        let old_font = SelectObject(buffer, sub_font);
+                        let muted = theme::mix(palette.panel, palette.panel_ink, 62);
+                        SetTextColor(buffer, muted);
+                        let mut subtitle_rect = RECT {
+                            left: px(MARGIN),
+                            top: px(10),
+                            right: client.right - px(MARGIN),
+                            bottom: px(32),
+                        };
+                        DrawTextW(
+                            buffer,
+                            chrome::wide("Choose what to remove from SilentFox.").as_ptr(),
+                            -1,
+                            &mut subtitle_rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+
+                        let selected_count = bits.iter().filter(|&&v| v).count();
+                        let (note, note_color) = if bits[1] {
+                            (
+                                "Clearing cookies will sign you out of websites.".to_owned(),
+                                theme::mix(palette.panel_ink, palette.accent, 48),
+                            )
+                        } else if selected_count == 0 {
+                            ("Select at least one item to clear.".to_owned(), muted)
+                        } else if selected_count == 1 {
+                            ("1 of 3 items selected".to_owned(), muted)
+                        } else {
+                            (format!("{selected_count} of 3 items selected"), muted)
+                        };
+                        SetTextColor(buffer, note_color);
+                        let note_top = CARD_TOP + 3 * CARD_HEIGHT + 2 * CARD_GAP + 10;
+                        let mut note_rect = RECT {
+                            left: px(MARGIN),
+                            top: px(note_top),
+                            right: client.right - px(MARGIN),
+                            bottom: px(note_top + 22),
+                        };
+                        DrawTextW(
+                            buffer,
+                            chrome::wide(&note).as_ptr(),
+                            -1,
+                            &mut note_rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(buffer, old_font);
+                        DeleteObject(sub_font);
+
+                        let divider_y = px(footer_y - 12);
+                        let divider = RECT {
+                            left: px(MARGIN),
+                            top: divider_y,
+                            right: client.right - px(MARGIN),
+                            bottom: divider_y + (1.0 * scale).round().max(1.0) as i32,
+                        };
+                        chrome::fill(
+                            buffer,
+                            &divider,
+                            theme::mix(palette.panel, palette.panel_ink, 12),
+                        );
+                    });
+                    EndPaint(hwnd, &ps);
+                }
+                Some(0)
+            }
+            WM_DRAWITEM if l != 0 => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                if item.CtlType != ODT_BUTTON {
+                    return None;
+                }
+                let Some(index) = card_hwnds.iter().position(|&h| h == item.hwndItem) else {
+                    return None;
+                };
+                let rect = item.rcItem;
+                let checked = paint_state.get()[index];
+                let mut point: POINT = std::mem::zeroed();
+                GetCursorPos(&mut point);
+                ScreenToClient(item.hwndItem, &mut point);
+                let hover = PtInRect(&rect, point) != 0 || item.itemState & ODS_FOCUS != 0;
+                let pressed = item.itemState & ODS_SELECTED != 0;
+                let scale = ((rect.bottom - rect.top) as f32 / CARD_HEIGHT as f32).max(0.75);
+                let width = (rect.right - rect.left) as f32;
+                let height = (rect.bottom - rect.top) as f32;
+
+                chrome::buffered(item.hDC, rect, |dc| {
+                    chrome::fill(dc, &rect, palette.panel);
+                    let base = if pressed {
+                        theme::mix(palette.panel, palette.panel_ink, 14)
+                    } else if hover {
+                        theme::mix(palette.panel, palette.panel_ink, 10)
+                    } else {
+                        theme::mix(palette.panel, palette.panel_ink, 5)
+                    };
+                    let fill = if checked {
+                        theme::mix(base, palette.accent, if pressed { 18 } else if hover { 14 } else { 10 })
+                    } else {
+                        base
+                    };
+                    let border = if checked {
+                        theme::mix(palette.panel, palette.accent, if hover { 72 } else { 52 })
+                    } else if hover {
+                        theme::mix(palette.panel, palette.panel_ink, 28)
+                    } else {
+                        theme::mix(palette.panel, palette.panel_ink, 14)
+                    };
+                    let diameter = 20.0 * scale;
+                    chrome::rounded_fill(
+                        dc,
+                        (rect.left as f32, rect.top as f32, width, height),
+                        Some(diameter),
+                        fill,
+                        255,
+                    );
+                    chrome::rounded_stroke(
+                        dc,
+                        (rect.left as f32, rect.top as f32, width, height),
+                        diameter,
+                        (1.0 * scale).max(1.0),
+                        border,
+                        255,
+                    );
+
+                    let box_size = 20.0 * scale;
+                    let box_x = rect.left as f32 + 16.0 * scale;
+                    let box_y = rect.top as f32 + (height - box_size) * 0.5;
+                    let box_diameter = 10.0 * scale;
+                    if checked {
+                        chrome::rounded_fill(
+                            dc,
+                            (box_x, box_y, box_size, box_size),
+                            Some(box_diameter),
+                            palette.accent,
+                            255,
+                        );
+                        let lum = (palette.accent & 255) * 3
+                            + ((palette.accent >> 8) & 255) * 6
+                            + (palette.accent >> 16);
+                        let check_ink = if lum >= 1450 { 0x00141414 } else { 0x00ffffff };
+                        chrome::draw_checkmark(dc, (box_x, box_y, box_size), check_ink);
+                    } else {
+                        chrome::rounded_fill(
+                            dc,
+                            (box_x, box_y, box_size, box_size),
+                            Some(box_diameter),
+                            theme::mix(palette.panel, palette.panel_ink, 3),
+                            255,
+                        );
+                        chrome::rounded_stroke(
+                            dc,
+                            (box_x, box_y, box_size, box_size),
+                            box_diameter,
+                            (1.5 * scale).max(1.2),
+                            theme::mix(palette.panel, palette.panel_ink, if hover { 62 } else { 42 }),
+                            255,
+                        );
+                    }
+
+                    let text_left = rect.left + (50.0 * scale).round() as i32;
+                    let text_right = rect.right - (16.0 * scale).round() as i32;
+                    let (title, desc) = OPTIONS[index];
+                    SetBkMode(dc, TRANSPARENT as i32);
+
+                    let title_font = CreateFontW(
+                        -(14.5 * scale).round() as i32,
+                        0,
+                        0,
+                        0,
+                        600,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        chrome::wide("Segoe UI").as_ptr(),
+                    );
+                    let old_font = SelectObject(dc, title_font);
+                    SetTextColor(dc, palette.panel_ink);
+                    let mut title_rect = RECT {
+                        left: text_left,
+                        top: rect.top + (11.0 * scale).round() as i32,
+                        right: text_right,
+                        bottom: rect.top + (33.0 * scale).round() as i32,
+                    };
+                    DrawTextW(
+                        dc,
+                        chrome::wide(title).as_ptr(),
+                        -1,
+                        &mut title_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(dc, old_font);
+                    DeleteObject(title_font);
+
+                    let desc_font = CreateFontW(
+                        -(12.5 * scale).round() as i32,
+                        0,
+                        0,
+                        0,
+                        400,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        chrome::wide("Segoe UI").as_ptr(),
+                    );
+                    let old_font = SelectObject(dc, desc_font);
+                    SetTextColor(dc, theme::mix(palette.panel, palette.panel_ink, 62));
+                    let mut desc_rect = RECT {
+                        left: text_left,
+                        top: rect.top + (34.0 * scale).round() as i32,
+                        right: text_right,
+                        bottom: rect.bottom - (10.0 * scale).round() as i32,
+                    };
+                    DrawTextW(
+                        dc,
+                        chrome::wide(desc).as_ptr(),
+                        -1,
+                        &mut desc_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    SelectObject(dc, old_font);
+                    DeleteObject(desc_font);
+                });
+                Some(1)
+            }
+            _ => None,
+        }
+    })?;
+
+    let d = done.clone();
+    let r = result.clone();
+    let click_state = state.clone();
+    let clear_hwnd = primary;
+    let toggle_hwnd = toggle_all.handle.hwnd().unwrap() as isize;
+    let handler = nwg::full_bind_event_handler(&w.handle, move |ev, _, control| {
+        let repaint = |hwnd: isize| unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+        };
+        let sync_controls = |bits: [bool; 3]| {
+            let any = bits.iter().any(|&v| v);
+            let all = bits.iter().all(|&v| v);
+            clear.set_enabled(any);
+            toggle_all.set_text(if all { "Deselect all" } else { "Select all" });
+            repaint(clear_hwnd);
+            repaint(toggle_hwnd);
+            repaint(win_hwnd);
+        };
+        match ev {
+            nwg::Event::OnWindowClose => d.set(true),
+            nwg::Event::OnButtonClick if control == cancel => d.set(true),
+            nwg::Event::OnButtonClick if control == toggle_all => {
+                let bits = click_state.get();
+                let next = if bits.iter().all(|&v| v) {
+                    [false, false, false]
+                } else {
+                    [true, true, true]
+                };
+                click_state.set(next);
+                for hwnd in card_hwnds {
+                    repaint(hwnd);
+                }
+                sync_controls(next);
+            }
+            nwg::Event::OnButtonClick if control == clear => {
+                let bits = click_state.get();
+                if bits.iter().any(|&v| v) {
+                    *r.borrow_mut() = Some(ClearDataSelection {
+                        history: bits[0],
+                        cookies: bits[1],
+                        cache: bits[2],
+                    });
+                    d.set(true);
+                }
+            }
+            nwg::Event::OnButtonClick => {
+                if let Some(index) = cards.iter().position(|card| control == *card) {
+                    let mut bits = click_state.get();
+                    bits[index] = !bits[index];
+                    click_state.set(bits);
+                    repaint(card_hwnds[index]);
+                    sync_controls(bits);
+                }
+            }
+            _ => {}
+        }
+    });
+    modal(owner, &w, &done, primary);
+    nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
+    let value = result.borrow_mut().take();
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn clear_browsing_data_dialog_uses_rounded_modern_cards_without_search_or_listbox() {
+    let _guard = DIALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    thread_local! {
+        static PROBE: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn inspect(_: isize, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let dialog = GetActiveWindow();
+        let mut child = GetWindow(dialog, GW_CHILD);
+        let mut cards = 0usize;
+        let mut has_edit_or_list = false;
+        let mut cookies_card = 0isize;
+        let mut clear_button = 0isize;
+        while child != 0 {
+            let mut class = [0u16; 32];
+            let class_len = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
+            let class_name = String::from_utf16_lossy(&class[..class_len]).to_ascii_lowercase();
+            if class_name == "edit" || class_name == "listbox" {
+                has_edit_or_list = true;
+            }
+            let mut text = [0u16; 64];
+            let text_len = GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32) as usize;
+            let caption = String::from_utf16_lossy(&text[..text_len]);
+            if GetPropW(child, CUSTOM_BUTTON) != 0 {
+                cards += 1;
+                if caption == "Cookies and site data" {
+                    cookies_card = child;
+                }
+            } else if caption == "Clear data" {
+                clear_button = child;
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        let mut bounds: RECT = std::mem::zeroed();
+        GetWindowRect(dialog, &mut bounds);
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let rounded = region != 0
+            && GetWindowRgn(dialog, region) != 0
+            && PtInRegion(region, width / 2, height - 1) != 0
+            && PtInRegion(region, 0, height - 1) == 0;
+        DeleteObject(region);
+        PROBE.set(
+            cards == 3
+                && !has_edit_or_list
+                && rounded
+                && GetPropW(dialog, WINDOW_OUTLINE) != 0
+                && cookies_card != 0
+                && clear_button != 0,
+        );
+        if cookies_card != 0 && clear_button != 0 {
+            SendMessageW(cookies_card, BM_CLICK, 0, 0);
+            SendMessageW(clear_button, BM_CLICK, 0, 0);
+        } else {
+            PostMessageW(dialog, WM_CLOSE, 0, 0);
+        }
+    }
+    nwg::init().unwrap();
+    nwg::Font::set_global_family("Segoe UI").unwrap();
+    let mut owner = nwg::Window::default();
+    nwg::Window::builder()
+        .title("SilentFox clear data test")
+        .size((540, 320))
+        .build(&mut owner)
+        .unwrap();
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
+    let chosen = clear_browsing_data(&owner).unwrap();
+    assert!(PROBE.get());
+    assert_eq!(
+        chosen,
+        Some(ClearDataSelection {
+            history: true,
+            cookies: true,
+            cache: true,
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn modern_dialogs_have_rounded_corners_and_dark_grey_outline() {
+    let _guard = DIALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetCapture};
+    thread_local! {
+        static PROBE: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn inspect_outlined(_: isize, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let dialog = GetActiveWindow();
+        let mut bounds: RECT = std::mem::zeroed();
+        GetWindowRect(dialog, &mut bounds);
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let rounded = region != 0
+            && GetWindowRgn(dialog, region) != 0
+            && PtInRegion(region, width / 2, height - 1) != 0
+            && PtInRegion(region, 0, height - 1) == 0;
+        DeleteObject(region);
+        let drag_lparam =
+            (((bounds.top + 12) as u16 as usize) << 16) | ((bounds.left + 60) as u16 as usize);
+        let hit = SendMessageW(dialog, WM_NCHITTEST, 0, drag_lparam as isize);
+        SendMessageW(dialog, WM_NCLBUTTONDOWN, HTCAPTION as usize, drag_lparam as isize);
+        let captured = GetCapture() == dialog;
+        SendMessageW(dialog, WM_KEYDOWN, 0x1b, 0);
+        let released = GetCapture() != dialog;
+        PROBE.set(
+            rounded
+                && GetPropW(dialog, WINDOW_OUTLINE) != 0
+                && hit == HTCAPTION as isize
+                && captured
+                && released,
+        );
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+    }
+    nwg::init().unwrap();
+    nwg::Font::set_global_family("Segoe UI").unwrap();
+    let mut owner = nwg::Window::default();
+    nwg::Window::builder()
+        .title("SilentFox modern dialogs test")
+        .size((540, 320))
+        .build(&mut owner)
+        .unwrap();
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(saved_logins(&owner, &[]).unwrap().is_none());
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(keyboard_shortcuts(
+        &owner,
+        vec![("New tab".into(), "Ctrl+T".into())],
+    )
+    .unwrap()
+    .is_none());
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(import_browser_data(
+        &owner,
+        vec![("Firefox profile   ·   default".into(), "C:\\places.sqlite".into())],
+    )
+    .unwrap()
+    .is_none());
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    about(&owner);
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(choose(&owner, "Open tabs", vec![("Example".into(), "0".into())], "Open")
+        .unwrap()
+        .is_none());
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(homepage(&owner, "https://example.com").unwrap().is_none());
+    assert!(PROBE.replace(false));
+
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect_outlined)) }, 0);
+    assert!(shortcut(&owner, "New Bookmark", None, true).unwrap().is_none());
+    assert!(PROBE.get());
 }

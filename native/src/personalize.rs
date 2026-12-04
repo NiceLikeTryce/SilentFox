@@ -78,7 +78,7 @@ impl Default for Prefs {
             keyboard: Default::default(),
             https_only: false,
             isolate_sites: false,
-            secure_dns: 0,
+            secure_dns: silentfox::secure_dns::DEFAULT_PROVIDER,
             recent_tiles: true,
             home_background: Default::default(),
             show_weather: true,
@@ -285,7 +285,7 @@ pub const LABELS: [&str; 33] = [
     "Clear browsing data",
     "HTTPS-only mode",
     "Block third-party cookies",
-    "DNS over HTTPS (native requests)",
+    "Secure DNS",
     "Install 1-Click VPN",
     "VPN toolbar button",
     "Allow RivaTuner compatibility",
@@ -330,7 +330,7 @@ pub fn choices(i: usize) -> Vec<String> {
             .map(String::from)
             .to_vec(),
         7 => ["Basic", "Balanced", "Strict"].map(String::from).to_vec(),
-        DNS => ["Use system DNS", "Cloudflare", "Google"].map(String::from).to_vec(),
+        DNS => ["Off", "On (Cloudflare)", "On (Google)"].map(String::from).to_vec(),
         SHOW_VPN => ["Hide", "Show"].map(String::from).to_vec(),
         RIVATUNER => ["Disabled", "Enabled"].map(String::from).to_vec(),
         _ => ["Off", "On"].map(String::from).to_vec(),
@@ -400,5 +400,24 @@ fn rivatuner_defaults_to_disabled_and_saves_both_choices() {
         Prefs::update(dir.path(), |prefs| set(prefs, RIVATUNER, value)).unwrap();
         let prefs = Prefs::load(dir.path()).unwrap();
         assert_eq!(index(&prefs, RIVATUNER), value);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn secure_dns_defaults_to_on_and_saves_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = Prefs::load(dir.path()).unwrap();
+    assert_eq!(index(&prefs, DNS), 1);
+    assert_eq!(field_caption(&prefs, DNS), "Secure DNS   ·   On (Cloudflare)");
+    for (value, expected) in [
+        (0, "Secure DNS   ·   Off"),
+        (2, "Secure DNS   ·   On (Google)"),
+        (1, "Secure DNS   ·   On (Cloudflare)"),
+    ] {
+        Prefs::update(dir.path(), |prefs| set(prefs, DNS, value)).unwrap();
+        let prefs = Prefs::load(dir.path()).unwrap();
+        assert_eq!(index(&prefs, DNS), value);
+        assert_eq!(field_caption(&prefs, DNS), expected);
     }
 }

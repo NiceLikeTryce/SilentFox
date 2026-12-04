@@ -2298,6 +2298,14 @@ impl Browser {
         if choice > 0 {
             match i {
                 personalize::THEME => self.edit_pref(|p| p.toolbar_theme = choice - 1),
+                personalize::DNS if choice - 1 != current => {
+                    self.edit_pref(|prefs| prefs.secure_dns = choice - 1);
+                    dialogs::info(
+                        &self.window,
+                        "Secure DNS",
+                        "Restart all SilentFox windows to apply this setting to web tabs.",
+                    );
+                }
                 personalize::ISOLATE_SITES if choice - 1 != current => {
                     self.edit_pref(|prefs| prefs.isolate_sites = choice == 2);
                     dialogs::info(
@@ -2337,21 +2345,10 @@ impl Browser {
         }
     }
     fn clear_data(&self) {
-        let items = [
-            ("Browsing history", "history"),
-            ("Cookies and site data", "cookies"),
-            ("Cached files", "cache"),
-            ("History, cookies and cache", "all"),
-        ].into_iter().map(|(label, id)| (label.into(), id.into())).collect();
-        let Ok(Some(choice)) = dialogs::choose(&self.window, "Clear browsing data", items, "Continue") else { return; };
-        let history = matches!(choice.as_str(), "history" | "all");
-        let site_data = matches!(choice.as_str(), "cookies" | "all");
-        let cache = matches!(choice.as_str(), "cache" | "all");
-        let warning = if site_data { "Clear the selected browsing data? Clearing cookies signs you out of websites." }
-            else { "Clear the selected browsing data?" };
-        if !dialogs::confirm(&self.window, "Clear browsing data", warning) {
-            return;
-        }
+        let Ok(Some(selection)) = dialogs::clear_browsing_data(&self.window) else { return; };
+        let history = selection.history;
+        let site_data = selection.cookies;
+        let cache = selection.cache;
         let web = self.current_web().or_else(|| self.tabs.borrow().iter().find_map(|tab| tab.web.clone()))
             .or_else(|| self.warm_web.borrow().clone());
         if let Some(web) = web {
@@ -2536,12 +2533,11 @@ impl Browser {
         let mut sources = bookmarks::firefox_profiles();
         sources.extend(bookmarks::chrome_profiles());
         if !sources.is_empty() {
-            sources.push(("Choose a bookmarks file…".into(), String::new()));
-            match dialogs::choose(owner, "Import Browser Data — Bookmarks", sources, "Import") {
-                Ok(Some(path)) if !path.is_empty() => {
+            match dialogs::import_browser_data(owner, sources) {
+                Ok(Some(dialogs::ImportChoice::Profile(path))) if !path.is_empty() => {
                     return Some(path.into());
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(dialogs::ImportChoice::ChooseFile)) | Ok(Some(dialogs::ImportChoice::Profile(_))) => {}
                 Ok(None) => return None,
                 Err(err) => {
                     dialogs::info(owner, "Import bookmarks", &err.to_string());
@@ -3232,9 +3228,7 @@ impl Browser {
             8 => self.library(true),
             9 => self.library(false),
             10 => self.import_bookmarks(),
-            23 => {
-                dialogs::info(&self.window, "About SilentFox",concat!("SilentFox ",env!("CARGO_PKG_VERSION"),"\nRust interface · Microsoft Edge WebView2\nFirefox-compatible packages run in the lightweight reader."));
-            }
+            23 => dialogs::about(&self.window),
             24 => {
                 self.exit_requested.set(true);
                 unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
@@ -4667,6 +4661,10 @@ fn run() -> Result<(), nwg::NwgError> {
     let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
     nwg::Font::set_global_family("Segoe UI")?;
+    silentfox::secure_dns::select(startup_prefs.secure_dns);
+    if let Ok(profile) = proxy_switch::web_profile() {
+        let _ = silentfox::secure_dns::sync_webview_local_state(&profile, startup_prefs.secure_dns);
+    }
     engine::configure_cookie_policy(startup_prefs.isolate_sites)
         .map_err(nwg::NwgError::control_create)?;
     let first = create_window(None)?;

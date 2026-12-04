@@ -54,7 +54,9 @@ struct Manager {
     tree: nwg::TreeView,
     list: nwg::ListView,
     bar: [nwg::Button; 5],
+    search_clip: chrome::SearchClip,
     search: nwg::TextInput,
+    field_clips: [chrome::SearchClip; 3],
     fields: [nwg::TextInput; 3],
     labels: [nwg::Label; 3],
     save: nwg::Button,
@@ -74,6 +76,41 @@ struct Manager {
 
 fn hwnd(handle: nwg::ControlHandle) -> isize {
     handle.hwnd().unwrap() as isize
+}
+
+fn round_child_panel(control: nwg::ControlHandle) {
+    unsafe {
+        let window = hwnd(control);
+        let style = GetWindowLongW(window, GWL_STYLE) & !(WS_BORDER as i32);
+        let ex_style = GetWindowLongW(window, GWL_EXSTYLE)
+            & !((WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE) as i32);
+        SetWindowLongW(window, GWL_STYLE, style);
+        SetWindowLongW(window, GWL_EXSTYLE, ex_style);
+        SetWindowPos(
+            window,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let mut bounds: RECT = zeroed();
+        if GetWindowRect(window, &mut bounds) != 0 {
+            let radius = (14. * nwg::scale_factor()).round() as i32;
+            let region = CreateRoundRectRgn(
+                0,
+                0,
+                bounds.right - bounds.left + 1,
+                bounds.bottom - bounds.top + 1,
+                radius,
+                radius,
+            );
+            if region != 0 && SetWindowRgn(window, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+    }
 }
 
 const WAKE: u32 = WM_APP + 0x59;
@@ -300,11 +337,13 @@ impl Manager {
             .map(|label| chrome::button(&window, label));
         let [back, forward, organize, view, transfer] = bar;
         let bar = [back?, forward?, organize?, view?, transfer?];
+        let search_clip = chrome::SearchClip::new(&window, true)?;
         let mut search = nwg::TextInput::default();
         nwg::TextInput::builder()
-            .parent(&window)
+            .parent(search_clip.handle())
             .placeholder_text(Some("Search bookmarks"))
             .build(&mut search)?;
+        chrome::style_edit(&search, 9);
         let mut tree = nwg::TreeView::default();
         nwg::TreeView::builder()
             .parent(&window)
@@ -314,6 +353,8 @@ impl Manager {
                     | nwg::TreeViewFlags::ALWAYS_SHOW_SELECTION,
             )
             .build(&mut tree)?;
+        let palette = theme::current();
+        let panel_bg = theme::mix(palette.panel, palette.panel_ink, 4);
         unsafe {
             let h = hwnd(tree.handle);
             SetWindowLongW(
@@ -322,10 +363,15 @@ impl Manager {
                 GetWindowLongW(h, GWL_STYLE)
                     | (TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT) as i32,
             );
-            SendMessageW(h, TVM_SETBKCOLOR, 0, theme::current().panel as isize);
+            SendMessageW(h, TVM_SETBKCOLOR, 0, panel_bg as isize);
+            SendMessageW(
+                h,
+                TVM_SETLINECOLOR,
+                0,
+                theme::mix(panel_bg, palette.panel_ink, 28) as isize,
+            );
         }
         let rgb = |color: u32| [color as u8, (color >> 8) as u8, (color >> 16) as u8];
-        let palette = theme::current();
         let [r, g, b] = rgb(palette.panel_ink);
         tree.set_text_color(r, g, b);
         let mut list = nwg::ListView::default();
@@ -342,13 +388,13 @@ impl Manager {
                 nwg::ListViewExFlags::FULL_ROW_SELECT | nwg::ListViewExFlags::HEADER_DRAG_DROP,
             )
             .text_color(rgb(palette.panel_ink))
-            .background_color(rgb(palette.panel))
+            .background_color(rgb(panel_bg))
             .build(&mut list)?;
         list.set_headers_enabled(true);
         unsafe {
             let list = hwnd(list.handle);
-            crate::scrollbar::install(hwnd(tree.handle), palette.panel);
-            crate::scrollbar::install(list, palette.panel);
+            crate::scrollbar::install(hwnd(tree.handle), panel_bg);
+            crate::scrollbar::install(list, panel_bg);
             let header = SendMessageW(list, LVM_GETHEADER, 0, 0);
             if header != 0 {
                 SetWindowLongW(
@@ -361,7 +407,7 @@ impl Manager {
             if font != 0 {
                 SendMessageW(list, WM_SETFONT, font as usize, 0);
             }
-            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, palette.panel as isize);
+            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, panel_bg as isize);
             SendMessageW(
                 list,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -380,6 +426,11 @@ impl Manager {
                 text: Some(label.into()),
             });
         }
+        let field_clips = [
+            chrome::SearchClip::new(&window, true)?,
+            chrome::SearchClip::new(&window, true)?,
+            chrome::SearchClip::new(&window, true)?,
+        ];
         let mut labels = std::array::from_fn(|_| nwg::Label::default());
         let mut fields = std::array::from_fn(|_| nwg::TextInput::default());
         for (i, label) in ["Name", "Address", "Tags"].into_iter().enumerate() {
@@ -388,8 +439,9 @@ impl Manager {
                 .text(label)
                 .build(&mut labels[i])?;
             nwg::TextInput::builder()
-                .parent(&window)
+                .parent(field_clips[i].handle())
                 .build(&mut fields[i])?;
+            chrome::style_edit(&fields[i], 9);
         }
         let save = chrome::button(&window, "Save")?;
         let mut folder_name = nwg::Label::default();
@@ -402,7 +454,9 @@ impl Manager {
             tree,
             list,
             bar,
+            search_clip,
             search,
+            field_clips,
             fields,
             labels,
             save,
@@ -437,29 +491,46 @@ impl Manager {
             button.set_size(size, 29);
             x += size as i32 + 6;
         }
-        self.search.set_position((w - 265).max(x), 11);
-        self.search
-            .set_size((w - (w - 265).max(x) - 10).max(100) as u32, 26);
-        self.tree.set_position(9, 47);
-        self.tree.set_size((sidebar - 9) as u32, (h - 57) as u32);
+        let search_x = (w - 265).max(x);
+        let search_w = (w - search_x - 10).max(100);
+        self.search_clip.place(
+            &self.search,
+            RECT {
+                left: search_x,
+                top: 9,
+                right: search_x + search_w,
+                bottom: 39,
+            },
+        );
+        self.tree.set_position(10, 48);
+        self.tree.set_size((sidebar - 10) as u32, (h - 58) as u32);
+        round_child_panel(self.tree.handle);
         self.folder_name.set_position(left, 48);
         self.folder_name.set_size(width as u32, 21);
         self.list.set_position(left, 72);
-        self.list.set_size(width as u32, (h - 194) as u32);
+        self.list.set_size(width as u32, (h - 196) as u32);
+        round_child_panel(self.list.handle);
         let usable = width - 20;
         for (i, ratio) in [29, 40, 13, 18].into_iter().enumerate() {
             self.list
                 .set_column_width(i, (usable * ratio / 100) as isize);
         }
         for i in 0..3 {
-            let y = h - 111 + i as i32 * 33;
-            self.labels[i].set_position(left, y + 4);
+            let y = h - 114 + i as i32 * 35;
+            self.labels[i].set_position(left, y + 6);
             self.labels[i].set_size(66, 20);
-            self.fields[i].set_position(left + 69, y);
-            self.fields[i].set_size((width - 157) as u32, 26);
+            self.field_clips[i].place(
+                &self.fields[i],
+                RECT {
+                    left: left + 69,
+                    top: y,
+                    right: left + 69 + (width - 157).max(80),
+                    bottom: y + 29,
+                },
+            );
         }
-        self.save.set_position(w - 89, h - 45);
-        self.save.set_size(77, 27);
+        self.save.set_position(w - 89, h - 46);
+        self.save.set_size(77, 30);
     }
 
     fn rebuild_tree(&mut self) {

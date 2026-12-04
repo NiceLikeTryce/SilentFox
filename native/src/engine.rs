@@ -646,18 +646,53 @@ impl Opening {
         Ok(())
     }
 }
+const PRIVACY_BROWSER_ARGUMENTS: &str = concat!(
+    "--disable-background-networking",
+    " --disable-component-update",
+    " --disable-domain-reliability",
+    " --disable-client-side-phishing-detection",
+    " --disable-sync",
+    " --metrics-recording-only",
+    " --no-pings",
+    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback",
+);
+
+fn build_browser_arguments(
+    proxy_args: Option<String>,
+    smooth_scrolling: bool,
+    block_third_party_cookies: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(proxy) = proxy_args {
+        let trimmed = proxy.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    parts.push(PRIVACY_BROWSER_ARGUMENTS.to_owned());
+    if smooth_scrolling {
+        parts.push("--enable-smooth-scrolling".to_owned());
+    }
+    if block_third_party_cookies {
+        parts.push(
+            "--enable-features=ForceThirdPartyCookieBlocking,ThirdPartyStoragePartitioning --test-third-party-cookie-phaseout"
+                .to_owned(),
+        );
+    }
+    parts.join(" ")
+}
+
 fn environment_options() -> ICoreWebView2EnvironmentOptions {
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
         options.set_is_custom_crash_reporting_enabled(true);
+        options.set_allow_single_sign_on_using_os_primary_account(false);
         options.set_are_browser_extensions_enabled(true);
-        let mut arguments = silentfox::proxy::webview_arguments().unwrap_or_default();
-        if crate::motion::enabled() {
-            arguments.push_str(" --enable-smooth-scrolling");
-        }
-        if BLOCK_THIRD_PARTY_COOKIES.get() == Some(&true) {
-            arguments.push_str(" --enable-features=ForceThirdPartyCookieBlocking,ThirdPartyStoragePartitioning --test-third-party-cookie-phaseout");
-        }
+        let arguments = build_browser_arguments(
+            silentfox::proxy::webview_arguments(),
+            crate::motion::enabled(),
+            BLOCK_THIRD_PARTY_COOKIES.get() == Some(&true),
+        );
         if !arguments.is_empty() {
             options.set_additional_browser_arguments(arguments);
         }
@@ -738,6 +773,9 @@ impl Tab {
         if let Ok(s) = settings.cast::<ICoreWebView2Settings4>() {
             s.SetIsPasswordAutosaveEnabled(false)?;
             s.SetIsGeneralAutofillEnabled(false)?;
+        }
+        if let Ok(s) = settings.cast::<ICoreWebView2Settings8>() {
+            let _ = s.SetIsReputationCheckingRequired(false);
         }
         let mut token = 0;
         let middle_click: MiddleClickState = Rc::new(Cell::new((false, None)));
@@ -1861,5 +1899,18 @@ mod tests {
         // Plain left click does not trigger middle-click background mode
         assert!(!is_middle_click_popup((false, None), 0, i16::MIN, 0));
         assert!(!is_middle_click_popup((false, None), 0, 1, 0));
+    }
+
+    #[test]
+    fn browser_arguments_disable_smartscreen_and_background_telemetry() {
+        let args = build_browser_arguments(Some("--proxy-server=http://127.0.0.1:8080".into()), true, true);
+        assert!(args.starts_with("--proxy-server=http://127.0.0.1:8080 "));
+        assert!(args.contains("--disable-background-networking"));
+        assert!(args.contains("--disable-component-update"));
+        assert!(args.contains("--disable-domain-reliability"));
+        assert!(args.contains("msSmartScreenProtection"));
+        assert!(args.contains("--no-pings"));
+        assert!(args.contains("--enable-smooth-scrolling"));
+        assert!(args.contains("ForceThirdPartyCookieBlocking"));
     }
 }
