@@ -10,6 +10,8 @@ pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(std::time::Duration::from_millis(100))?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
          PRAGMA secure_delete=ON;
          CREATE TABLE IF NOT EXISTS visits (
              url TEXT PRIMARY KEY, title TEXT NOT NULL, visited INTEGER NOT NULL

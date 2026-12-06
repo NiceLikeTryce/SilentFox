@@ -2,7 +2,6 @@ use image::{ImageFormat, ImageReader, RgbaImage};
 use native_windows_gui as nwg;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use silentfox::extensions::Addons;
 use std::result::Result::Ok;
 use std::{
@@ -198,7 +197,7 @@ pub fn save_wallpaper(path: &Path) -> Option<String> {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    let key = format!("{:x}", Sha256::digest(&bytes));
+    let key = silentfox::sha256_hex(&bytes);
     let folder = profile_dir("silentfox-new-tab-images").ok()?;
     let image = decode(&bytes, 8000, 96 << 20)?
         .thumbnail(1920, 1920)
@@ -527,7 +526,7 @@ fn favicon(
 ) -> Option<Bitmap> {
     let site = origin(page.as_str())?;
     let folder = profile_dir("silentfox-favicons").ok()?;
-    let key = format!("{:x}", Sha256::digest(site.as_str().as_bytes()));
+    let key = silentfox::sha256_hex(site.as_str().as_bytes());
     let high_key = format!("{key}-{ICON_SIDE}");
     let cached = |name: &str| {
         let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;

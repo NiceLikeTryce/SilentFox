@@ -13,6 +13,35 @@ mod scripting;
 pub mod sites;
 pub mod styling;
 
+/// Lowercase hex SHA-256 digest using `ring`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    digest_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+/// Streaming lowercase hex SHA-256 digest using `ring`.
+pub fn sha256_reader_hex(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(digest_hex(ctx.finish().as_ref()))
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Resolve an address-bar entry or a link from the displayed document.
 pub fn destination(input: &str, document: Option<&Url>) -> Result<Url, &'static str> {
     web_destination(input, document).and_then(|url| {

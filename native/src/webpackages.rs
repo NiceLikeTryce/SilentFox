@@ -577,15 +577,12 @@ pub fn convert_package(
             return Err("The Chromium companion must come from the same publisher and match the extension name and version.".into());
         }
         if guid == UBO && version == "1.77.0" {
-            use sha2::{Digest, Sha256};
             let mut file = File::open(companion).map_err(|error| error.to_string())?;
             if file.metadata().map_err(|error| error.to_string())?.len() != 6225338 {
                 return Err("The uBlock Origin archive size does not match the official Chromium 1.77.0 release.".into());
             }
-            let mut hash = Sha256::new();
-            io::copy(&mut file, &mut hash).map_err(|error| error.to_string())?;
-            if format!("{:x}", hash.finalize())
-                != "914f33995161f6c931a07390cd8d5985bf23f10299369c642a8bfb8e298ec8ab"
+            let hash = silentfox::sha256_reader_hex(&mut file).map_err(|error| error.to_string())?;
+            if hash != "914f33995161f6c931a07390cd8d5985bf23f10299369c642a8bfb8e298ec8ab"
             {
                 return Err("The uBlock Origin archive checksum does not match the official Chromium 1.77.0 release.".into());
             }

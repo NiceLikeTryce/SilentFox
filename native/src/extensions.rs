@@ -9,6 +9,96 @@ use url::Url;
 use zip::ZipArchive;
 
 const COMMUNITY_LISTS: [&str; 4] = ["privacy.txt", "badware.txt", "unbreak.txt", "cookies.txt"];
+const FILTER_CACHE_MAGIC: &[u8; 8] = b"SFXC0001";
+
+fn filter_pack_fingerprint(directory: &Path) -> Option<String> {
+    use std::time::UNIX_EPOCH;
+    let mut out = String::new();
+    for name in std::iter::once("ublock-origin.xpi").chain(COMMUNITY_LISTS) {
+        let meta = std::fs::metadata(directory.join(name)).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        out.push_str(name);
+        out.push(':');
+        out.push_str(&meta.len().to_string());
+        out.push(':');
+        out.push_str(&modified.to_string());
+        out.push(';');
+    }
+    Some(out)
+}
+
+fn load_cached_filters(
+    directory: &Path,
+    fingerprint: &str,
+) -> Option<(adblock::Engine, std::collections::HashSet<String>)> {
+    let data = std::fs::read(directory.join(".engine-cache.bin")).ok()?;
+    if data.len() < 16 || &data[..8] != FILTER_CACHE_MAGIC {
+        return None;
+    }
+    let mut cursor = 8usize;
+    let read_u32 = |c: &mut usize| -> Option<usize> {
+        let slice = data.get(*c..*c + 4)?;
+        *c += 4;
+        Some(u32::from_le_bytes(slice.try_into().ok()?) as usize)
+    };
+    let fp_len = read_u32(&mut cursor)?;
+    let fp_bytes = data.get(cursor..cursor + fp_len)?;
+    cursor += fp_len;
+    if fp_bytes != fingerprint.as_bytes() {
+        return None;
+    }
+    let hosts_len = read_u32(&mut cursor)?;
+    let hosts_bytes = data.get(cursor..cursor + hosts_len)?;
+    cursor += hosts_len;
+    let engine_len = read_u32(&mut cursor)?;
+    let engine_bytes = data.get(cursor..cursor + engine_len)?;
+    if cursor + engine_len != data.len() {
+        return None;
+    }
+    let hosts_text = std::str::from_utf8(hosts_bytes).ok()?;
+    let hosts: std::collections::HashSet<String> = hosts_text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut engine = adblock::Engine::default();
+    engine.deserialize(engine_bytes).ok()?;
+    Some((engine, hosts))
+}
+
+fn save_cached_filters(
+    directory: &Path,
+    fingerprint: &str,
+    engine: &adblock::Engine,
+    hosts: &std::collections::HashSet<String>,
+) {
+    let engine_bytes = engine.serialize();
+    let mut hosts_text = String::with_capacity(hosts.len() * 20);
+    for host in hosts {
+        hosts_text.push_str(host);
+        hosts_text.push('\n');
+    }
+    let mut out =
+        Vec::with_capacity(20 + fingerprint.len() + hosts_text.len() + engine_bytes.len());
+    out.extend_from_slice(FILTER_CACHE_MAGIC);
+    out.extend_from_slice(&(fingerprint.len() as u32).to_le_bytes());
+    out.extend_from_slice(fingerprint.as_bytes());
+    out.extend_from_slice(&(hosts_text.len() as u32).to_le_bytes());
+    out.extend_from_slice(hosts_text.as_bytes());
+    out.extend_from_slice(&(engine_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&engine_bytes);
+    let tmp = directory.join(format!(".engine-cache-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() {
+        let target = directory.join(".engine-cache.bin");
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct Addons {
@@ -30,9 +120,21 @@ impl Addons {
             .filter(move |c| c.matches(url))
     }
     pub fn load_filter_pack(&mut self, directory: &Path) -> Result<(), String> {
+        let fingerprint = filter_pack_fingerprint(directory);
+        if let Some(fp) = &fingerprint {
+            if let Some((engine, hosts)) = load_cached_filters(directory, fp) {
+                self.filter_pack = Some(directory.to_path_buf());
+                self.filters = Some(std::sync::Arc::new(engine));
+                self.hosts = std::sync::Arc::new(hosts);
+                return Ok(());
+            }
+        }
         let mut staged = self.clone();
         staged.filter_pack = Some(directory.to_path_buf());
         staged.install_package(&directory.join("ublock-origin.xpi"), true)?;
+        if let (Some(fp), Some(engine)) = (fingerprint.as_deref(), staged.filters.as_deref()) {
+            save_cached_filters(directory, fp, engine, &staged.hosts);
+        }
         *self = staged;
         Ok(())
     }
@@ -55,12 +157,13 @@ impl Addons {
         let resources = engine.url_cosmetic_resources(url.as_str());
         let mut selectors = resources.hide_selectors.into_iter().collect::<Vec<_>>();
         if !resources.generichide {
+            static CLASS_ID_SEL: std::sync::OnceLock<scraper::Selector> =
+                std::sync::OnceLock::new();
+            let sel =
+                CLASS_ID_SEL.get_or_init(|| scraper::Selector::parse("[class], [id]").unwrap());
             let mut ids = std::collections::BTreeSet::new();
             let mut classes = std::collections::BTreeSet::new();
-            for el in dom
-                .select(&scraper::Selector::parse("[class], [id]").unwrap())
-                .take(4096)
-            {
+            for el in dom.select(sel).take(4096) {
                 ids.extend(el.value().id());
                 classes.extend(el.value().classes().take(32));
             }

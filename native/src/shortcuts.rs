@@ -27,9 +27,11 @@ pub enum Action {
     Reload,
     Fullscreen,
     Logins,
+    Find,
+    Downloads,
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 16] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 18] = [
     (Action::Address, "Focus the address bar", &["Ctrl+L"]),
     (Action::NewTab, "New tab", &["Ctrl+T"]),
     (Action::CloseTab, "Close tab", &["Ctrl+W"]),
@@ -58,6 +60,8 @@ pub const ACTIONS: [(Action, &str, &[&str]); 16] = [
     (Action::Reload, "Reload the page", &["Ctrl+R", "F5"]),
     (Action::Fullscreen, "Toggle full screen", &["F11"]),
     (Action::Logins, "Saved passwords", &[]),
+    (Action::Find, "Find in page", &["Ctrl+F"]),
+    (Action::Downloads, "Downloads", &["Ctrl+J"]),
 ];
 
 const CTRL: u8 = 1;
@@ -103,7 +107,7 @@ impl Key {
                     .ok_or("Enter a letter, digit, function key, Tab, arrow or Page Up/Down key.")?
             }
         };
-        if (0x70..=0x87).contains(&code) == false && modifiers & (CTRL | ALT) == 0 {
+        if !(0x70..=0x87).contains(&code) && modifiers & (CTRL | ALT) == 0 {
             return Err("Use Ctrl or Alt with a key that normally types or navigates.");
         }
         if modifiers == CTRL && matches!(code, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5a)

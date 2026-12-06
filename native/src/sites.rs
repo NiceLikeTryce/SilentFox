@@ -150,17 +150,12 @@ fn videos(v: &Value, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<Blo
     }
     let entry = if let Some(r) = v.get("videoRenderer") {
         Some((&r["videoId"], caption(&r["title"])))
-    } else if let Some(r) = v
+    } else { v
         .get("lockupViewModel")
-        .filter(|r| r["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO")
-    {
-        Some((
+        .filter(|r| r["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO").map(|r| (
             &r["contentId"],
             caption(&r["metadata"]["lockupMetadataViewModel"]["title"]),
-        ))
-    } else {
-        None
-    };
+        )) };
     if let Some((id, title)) = entry {
         if let Some(id) = id.as_str().filter(|s| video_id(s)) {
             if !title.trim().is_empty() && seen.insert(id.to_owned()) {

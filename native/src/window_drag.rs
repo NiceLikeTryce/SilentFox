@@ -1,27 +1,31 @@
 use std::{
     cell::Cell,
+    ffi::c_void,
     mem::{size_of, zeroed},
+    sync::Once,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::DwmFlush,
+        Dwm::{DwmFlush, DwmSetWindowAttribute},
         Gdi::{
-            EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
-            UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFO, MONITORINFOEXW,
-            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+            CreateSolidBrush, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
+            MonitorFromWindow, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR,
+            MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
         },
     },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON},
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, GetWindowPlacement, GetWindowRect, IsZoomed,
-            KillTimer, PeekMessageW, SetForegroundWindow, SetTimer, SetWindowPlacement,
-            SetWindowPos, ShowWindow, MSG, PM_REMOVE, SM_CXDRAG, SM_CYDRAG, SWP_FRAMECHANGED,
-            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-            WINDOWPLACEMENT, WINDOWPOS, WM_MOUSEMOVE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+            GetWindowPlacement, GetWindowRect, IsZoomed, KillTimer, PeekMessageW,
+            RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+            SetWindowPlacement, SetWindowPos, ShowWindow, LWA_ALPHA, MSG, PM_REMOVE, SM_CXDRAG,
+            SM_CYDRAG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+            SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_RESTORE,
+            SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPOS, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -43,10 +47,296 @@ extern "system" {
     fn timeEndPeriod(uperiod: u32) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+}
+
+unsafe fn set_window_composition_attribute(
+    hwnd: HWND,
+    data: *mut WindowCompositionAttribData,
+) -> i32 {
+    static USER32_W: [u16; 11] = [
+        b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
+        b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    let module = GetModuleHandleW(USER32_W.as_ptr());
+    if module == 0 {
+        return 0;
+    }
+    let proc = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast());
+    if proc.is_null() {
+        return 0;
+    }
+    let func: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
+        std::mem::transmute(proc);
+    func(hwnd, data)
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnapZone {
+    Top,
+    Left,
+    Right,
+}
+
+const SNAP_EDGE_PX: i32 = 4;
+const SNAP_PREVIEW_INSET_PX: i32 = 6;
+
+fn rect_tuple(r: RECT) -> (i32, i32, i32, i32) {
+    (r.left, r.top, r.right, r.bottom)
+}
+
+fn snap_eq(a: Option<(SnapZone, RECT)>, b: Option<(SnapZone, RECT)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((za, ra)), Some((zb, rb))) => za == zb && rect_tuple(ra) == rect_tuple(rb),
+        _ => false,
+    }
+}
+
+pub fn is_half_snapped_rect(orig: RECT, work: RECT) -> bool {
+    let half_w = (work.right - work.left) / 2;
+    let left_half = RECT {
+        left: work.left,
+        top: work.top,
+        right: work.left + half_w,
+        bottom: work.bottom,
+    };
+    let right_half = RECT {
+        left: work.left + half_w,
+        top: work.top,
+        right: work.right,
+        bottom: work.bottom,
+    };
+    let near = |a: RECT, b: RECT| {
+        (a.left - b.left).abs() <= 12
+            && (a.top - b.top).abs() <= 12
+            && (a.right - b.right).abs() <= 12
+            && (a.bottom - b.bottom).abs() <= 12
+    };
+    near(orig, left_half) || near(orig, right_half)
+}
+
+pub fn snap_zone_for_cursor(
+    cursor: POINT,
+    monitor_rect: RECT,
+    work_rect: RECT,
+) -> Option<(SnapZone, RECT)> {
+    if cursor.y <= monitor_rect.top + SNAP_EDGE_PX || cursor.y <= work_rect.top + SNAP_EDGE_PX {
+        return Some((SnapZone::Top, work_rect));
+    }
+    let half_w = (work_rect.right - work_rect.left) / 2;
+    if cursor.x <= monitor_rect.left + SNAP_EDGE_PX || cursor.x <= work_rect.left + SNAP_EDGE_PX {
+        return Some((
+            SnapZone::Left,
+            RECT {
+                left: work_rect.left,
+                top: work_rect.top,
+                right: work_rect.left + half_w,
+                bottom: work_rect.bottom,
+            },
+        ));
+    }
+    if cursor.x >= monitor_rect.right - 1 - SNAP_EDGE_PX
+        || cursor.x >= work_rect.right - 1 - SNAP_EDGE_PX
+    {
+        return Some((
+            SnapZone::Right,
+            RECT {
+                left: work_rect.left + half_w,
+                top: work_rect.top,
+                right: work_rect.right,
+                bottom: work_rect.bottom,
+            },
+        ));
+    }
+    None
+}
+
+pub fn snap_preview_rect(target: RECT) -> RECT {
+    let inset_x = SNAP_PREVIEW_INSET_PX.min(((target.right - target.left) / 4).max(0));
+    let inset_y = SNAP_PREVIEW_INSET_PX.min(((target.bottom - target.top) / 4).max(0));
+    RECT {
+        left: target.left + inset_x,
+        top: target.top + inset_y,
+        right: target.right - inset_x,
+        bottom: target.bottom - inset_y,
+    }
+}
+
+unsafe extern "system" fn snap_preview_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn snap_preview_class() -> *const u16 {
+    static CLASS_NAME: [u16; 21] = [
+        b'S' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'n' as u16, b't' as u16,
+        b'F' as u16, b'o' as u16, b'x' as u16, b'S' as u16, b'n' as u16, b'a' as u16,
+        b'p' as u16, b'P' as u16, b'r' as u16, b'e' as u16, b'v' as u16, b'i' as u16,
+        b'e' as u16, b'w' as u16, 0,
+    ];
+    static INIT: Once = Once::new();
+    INIT.call_once(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(snap_preview_wndproc),
+            hbrBackground: CreateSolidBrush(0x0048423C),
+            lpszClassName: CLASS_NAME.as_ptr(),
+            ..zeroed()
+        };
+        RegisterClassExW(&wc);
+    });
+    CLASS_NAME.as_ptr()
+}
+
+struct SnapPreview {
+    hwnd: Cell<HWND>,
+    zone: Cell<Option<(SnapZone, RECT)>>,
+}
+
+impl SnapPreview {
+    fn new() -> Self {
+        Self {
+            hwnd: Cell::new(0),
+            zone: Cell::new(None),
+        }
+    }
+
+    unsafe fn ensure_window(&self) -> HWND {
+        let existing = self.hwnd.get();
+        if existing != 0 {
+            return existing;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            snap_preview_class(),
+            [0u16].as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if hwnd != 0 {
+            let round = 2u32; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast(), 4);
+            let border = 0x00CCCCCCu32;
+            let _ = DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
+            let mut accent = AccentPolicy {
+                accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                accent_flags: 2,
+                gradient_color: 0x553C3834,
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: 19, // WCA_ACCENT_POLICY
+                pv_data: (&mut accent as *mut AccentPolicy).cast(),
+                cb_data: size_of::<AccentPolicy>(),
+            };
+            if set_window_composition_attribute(hwnd, &mut data) == 0 {
+                SetLayeredWindowAttributes(hwnd, 0, 120, LWA_ALPHA);
+            }
+            self.hwnd.set(hwnd);
+        }
+        hwnd
+    }
+
+    unsafe fn update(&self, owner: HWND, cursor: POINT) {
+        let mut monitor: MONITORINFO = zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        let next = if GetMonitorInfoW(
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) != 0
+        {
+            snap_zone_for_cursor(cursor, monitor.rcMonitor, monitor.rcWork)
+        } else {
+            None
+        };
+        if snap_eq(next, self.zone.get()) {
+            return;
+        }
+        self.zone.set(next);
+        let Some((_, target)) = next else {
+            self.hide();
+            return;
+        };
+        let preview = self.ensure_window();
+        if preview == 0 {
+            return;
+        }
+        let inset = snap_preview_rect(target);
+        SetWindowPos(
+            preview,
+            owner,
+            inset.left,
+            inset.top,
+            (inset.right - inset.left).max(1),
+            (inset.bottom - inset.top).max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
+        );
+    }
+
+    unsafe fn hide(&self) {
+        self.zone.set(None);
+        let hwnd = self.hwnd.get();
+        if hwnd != 0 {
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
+    }
+}
+
+impl Drop for SnapPreview {
+    fn drop(&mut self) {
+        let hwnd = self.hwnd.replace(0);
+        if hwnd != 0 {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn interval_for_hz(hz: u32) -> Duration {
     interval_for_hz_capped(hz, MAX_SC_MOVE_HZ)
 }
 
+#[cfg(test)]
 pub fn custom_drag_interval_for_hz(hz: u32) -> Duration {
     interval_for_hz_capped(hz, MAX_CUSTOM_DRAG_HZ)
 }
@@ -394,6 +684,8 @@ pub struct TitlebarDrag {
     high_res_timer: Cell<bool>,
     next_allowed: Cell<Option<Instant>>,
     monitor_cache: Cell<Option<((HMONITOR, HMONITOR), Duration)>>,
+    snap_preview: SnapPreview,
+    snapped_restore: Cell<Option<(RECT, RECT)>>,
 }
 
 impl TitlebarDrag {
@@ -405,6 +697,8 @@ impl TitlebarDrag {
             high_res_timer: Cell::new(false),
             next_allowed: Cell::new(None),
             monitor_cache: Cell::new(None),
+            snap_preview: SnapPreview::new(),
+            snapped_restore: Cell::new(None),
         }
     }
 
@@ -512,6 +806,96 @@ impl TitlebarDrag {
                     (restored.bottom - restored.top).max(230),
                 );
                 session.last_pos = (restored.left, restored.top);
+            } else if let Some((snapped_rect, pre_snap_rect)) = self.snapped_restore.take() {
+                let same_rect = (session.orig_rect.left - snapped_rect.left).abs() <= 2
+                    && (session.orig_rect.top - snapped_rect.top).abs() <= 2
+                    && (session.orig_rect.right - snapped_rect.right).abs() <= 2
+                    && (session.orig_rect.bottom - snapped_rect.bottom).abs() <= 2;
+                if same_rect {
+                    let mut work = snapped_rect;
+                    let mut monitor: MONITORINFO = zeroed();
+                    monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(
+                        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+                        &mut monitor,
+                    ) != 0
+                    {
+                        work = monitor.rcWork;
+                    }
+                    let restored = restored_drag_rect(
+                        cursor,
+                        session.start_cursor,
+                        session.orig_rect,
+                        pre_snap_rect,
+                        work,
+                        titlebar_height,
+                        right_controls_width,
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        restored.left,
+                        restored.top,
+                        (restored.right - restored.left).max(400),
+                        (restored.bottom - restored.top).max(230),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    session.grip = POINT {
+                        x: cursor.x - restored.left,
+                        y: cursor.y - restored.top,
+                    };
+                    session.size = (
+                        (restored.right - restored.left).max(400),
+                        (restored.bottom - restored.top).max(230),
+                    );
+                    session.last_pos = (restored.left, restored.top);
+                }
+            } else {
+                let mut monitor: MONITORINFO = zeroed();
+                monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(
+                    MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                ) != 0
+                    && is_half_snapped_rect(session.orig_rect, monitor.rcWork)
+                {
+                    let work = monitor.rcWork;
+                    let w = ((work.right - work.left) * 3 / 4).clamp(640, 1280);
+                    let h = ((work.bottom - work.top) * 4 / 5).clamp(480, 900);
+                    let fallback = RECT {
+                        left: work.left + 80,
+                        top: work.top + 60,
+                        right: work.left + 80 + w,
+                        bottom: work.top + 60 + h,
+                    };
+                    let restored = restored_drag_rect(
+                        cursor,
+                        session.start_cursor,
+                        session.orig_rect,
+                        fallback,
+                        work,
+                        titlebar_height,
+                        right_controls_width,
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        restored.left,
+                        restored.top,
+                        (restored.right - restored.left).max(400),
+                        (restored.bottom - restored.top).max(230),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    session.grip = POINT {
+                        x: cursor.x - restored.left,
+                        y: cursor.y - restored.top,
+                    };
+                    session.size = (
+                        (restored.right - restored.left).max(400),
+                        (restored.bottom - restored.top).max(230),
+                    );
+                    session.last_pos = (restored.left, restored.top);
+                }
             }
             session.dragging = true;
             self.session.set(Some(session));
@@ -585,6 +969,7 @@ impl TitlebarDrag {
         // Wait for DWM to finish compositing this move so frames never pile up in the compositor.
         let _ = DwmFlush();
         self.moving_now.set(false);
+        self.snap_preview.update(hwnd, cursor);
         session.last_pos = (target_x, target_y);
         self.session.set(Some(session));
         let finished = Instant::now();
@@ -592,7 +977,8 @@ impl TitlebarDrag {
     }
 
     /// Ends the drag cleanly. Returns true if the window actually moved/restored during the drag.
-    pub unsafe fn finish(&self, hwnd: HWND, allow_top_snap: bool) -> bool {
+    pub unsafe fn finish(&self, hwnd: HWND, allow_snap: bool) -> bool {
+        self.snap_preview.hide();
         let Some(session) = self.session.take() else {
             return false;
         };
@@ -612,26 +998,66 @@ impl TitlebarDrag {
         if GetCursorPos(&mut cursor) != 0 {
             let target_x = cursor.x - session.grip.x;
             let target_y = cursor.y - session.grip.y;
-            SetWindowPos(
-                hwnd,
-                0,
-                target_x,
-                target_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            if allow_top_snap {
+            let mut snapped = false;
+            if allow_snap {
                 let mut monitor: MONITORINFO = zeroed();
                 monitor.cbSize = size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(
                     MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
                     &mut monitor,
                 ) != 0
-                    && cursor.y <= monitor.rcMonitor.top + 1
                 {
-                    ShowWindow(hwnd, SW_MAXIMIZE);
+                    if let Some((zone, rect)) =
+                        snap_zone_for_cursor(cursor, monitor.rcMonitor, monitor.rcWork)
+                    {
+                        snapped = true;
+                        match zone {
+                            SnapZone::Top => {
+                                self.snapped_restore.set(None);
+                                SetWindowPos(
+                                    hwnd,
+                                    0,
+                                    target_x,
+                                    target_y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                                ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
+                            SnapZone::Left | SnapZone::Right => {
+                                let pre_snap = RECT {
+                                    left: target_x,
+                                    top: target_y,
+                                    right: target_x + session.size.0,
+                                    bottom: target_y + session.size.1,
+                                };
+                                self.snapped_restore.set(Some((rect, pre_snap)));
+                                SetWindowPos(
+                                    hwnd,
+                                    0,
+                                    rect.left,
+                                    rect.top,
+                                    (rect.right - rect.left).max(400),
+                                    (rect.bottom - rect.top).max(230),
+                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                                );
+                            }
+                        }
+                    }
                 }
+            }
+            if !snapped {
+                self.snapped_restore.set(None);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    target_x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
         true
@@ -639,6 +1065,7 @@ impl TitlebarDrag {
 
     /// Cancels an active drag (e.g. Escape key) and restores the window's original position.
     pub unsafe fn cancel_and_revert(&self, hwnd: HWND) -> bool {
+        self.snap_preview.hide();
         let Some(session) = self.session.take() else {
             return false;
         };
@@ -908,5 +1335,77 @@ mod tests {
         assert!(restored.bottom - restored.top < 1080);
         assert!(cursor.x > restored.left && cursor.x < restored.right);
         assert!(cursor.y > restored.top && cursor.y < restored.top + 40);
+    }
+
+    #[test]
+    fn snap_zones_match_top_left_right_and_center() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let top = snap_zone_for_cursor(POINT { x: 960, y: 1 }, monitor, work);
+        assert!(snap_eq(top, Some((SnapZone::Top, work))));
+
+        let left = snap_zone_for_cursor(POINT { x: 2, y: 500 }, monitor, work);
+        assert!(snap_eq(
+            left,
+            Some((
+                SnapZone::Left,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 960,
+                    bottom: 1040,
+                }
+            ))
+        ));
+
+        let right = snap_zone_for_cursor(POINT { x: 1919, y: 500 }, monitor, work);
+        assert!(snap_eq(
+            right,
+            Some((
+                SnapZone::Right,
+                RECT {
+                    left: 960,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                }
+            ))
+        ));
+
+        assert!(snap_zone_for_cursor(POINT { x: 960, y: 500 }, monitor, work).is_none());
+
+        let preview = snap_preview_rect(work);
+        assert_eq!(preview.left, 6);
+        assert_eq!(preview.top, 6);
+        assert_eq!(preview.right, 1914);
+        assert_eq!(preview.bottom, 1034);
+        assert!(is_half_snapped_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 960,
+                bottom: 1040,
+            },
+            work
+        ));
+        assert!(!is_half_snapped_rect(
+            RECT {
+                left: 100,
+                top: 100,
+                right: 1100,
+                bottom: 800,
+            },
+            work
+        ));
     }
 }

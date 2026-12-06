@@ -263,13 +263,12 @@ fn theme_directory() -> std::io::Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("silentfox-themes"))
 }
 pub fn install(path: &Path) -> Result<Imported, String> {
-    use sha2::{Digest, Sha256};
     let mut imported = import(path)?;
     let save = || -> std::io::Result<String> {
         let dir = theme_directory()?;
         fs::create_dir_all(&dir)?;
         let bytes = fs::read(path)?;
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = silentfox::sha256_hex(&bytes);
         let target = dir.join(format!("{hash}.xpi"));
         if !target.is_file() {
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;

@@ -1,7 +1,7 @@
 //! A fresh, fuel-limited WebAssembly instance per document. The only useful
 //! WASI calls are argv and bounded stdout; the guest has no host handles.
 use scraper::{Html, Selector};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{collections::BTreeMap, io::Read, sync::OnceLock};
 use wasmi::{
     Caller, Config, Engine, Extern, ExternType, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, Val,
@@ -19,11 +19,11 @@ fn run(source: String) -> Option<Vec<u8>> {
             let mut cfg = Config::default();
             cfg.consume_fuel(true);
             let engine = Engine::new(&cfg);
-            let m = Module::new(
-                &engine,
-                include_bytes!("../vendor/quickjs/qjs-wasi.wasm").as_slice(),
-            )
-            .ok()?;
+            let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/qjs-wasi.wasm.deflate"));
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed.as_slice());
+            let mut wasm = Vec::with_capacity(1_600_000);
+            decoder.read_to_end(&mut wasm).ok()?;
+            let m = Module::new(&engine, wasm.as_slice()).ok()?;
             Some((engine, m))
         })
         .as_ref()?;
@@ -170,11 +170,12 @@ fn run(source: String) -> Option<Vec<u8>> {
 }
 
 pub fn changes(dom: &Html, assets: &crate::assets::Assets) -> BTreeMap<String, String> {
+    static SCRIPT_SEL: OnceLock<Selector> = OnceLock::new();
     let empty = BTreeMap::new();
-    let css = |s| Selector::parse(s).unwrap();
+    let script_sel = SCRIPT_SEL.get_or_init(|| Selector::parse("script").unwrap());
     let mut scripts = Vec::new();
     let mut bytes = 0;
-    for el in dom.select(&css("script")) {
+    for el in dom.select(script_sel) {
         if !matches!(
             el.attr("type").unwrap_or("").trim(),
             "" | "application/javascript" | "text/javascript"
@@ -206,10 +207,11 @@ pub fn evaluate(
     if scripts.is_empty() {
         return Default::default();
     }
-    let css = |s| Selector::parse(s).unwrap();
+    static ID_SEL: OnceLock<Selector> = OnceLock::new();
+    let id_sel = ID_SEL.get_or_init(|| Selector::parse("[id]").unwrap());
     let mut ids = BTreeMap::new();
     let mut size = 0;
-    for e in dom.select(&css("[id]")).take(256) {
+    for e in dom.select(id_sel).take(256) {
         let id = e.attr("id").unwrap();
         if id.len() > 256 {
             continue;

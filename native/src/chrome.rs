@@ -1260,6 +1260,7 @@ pub enum Face<'a> {
     Category(&'a str, bool),
     SettingsAction(&'a str),
     AddonCategory(&'a str, bool),
+    PillToggle(&'a str, bool),
     Tile(&'a str, Option<&'a crate::home_page::Bitmap>),
     Action(&'a str),
     Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>, Option<bool>),
@@ -1714,7 +1715,6 @@ unsafe fn draw_tab_label(
             DT_LEFT | DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE,
         );
         RestoreDC(dc, saved);
-        DeleteObject(font);
     }
     if let Some((muted, bounds)) = audio_slot {
         let mut icon_ink = ink;
@@ -1740,27 +1740,45 @@ unsafe fn draw_tab_label(
     }
 }
 
+thread_local! {
+    static FONT_CACHE: RefCell<HashMap<(i32, i32), HFONT>> = RefCell::new(HashMap::new());
+}
+
+pub(super) unsafe fn cached_font(height: i32, weight: i32) -> HFONT {
+    FONT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&font) = cache.get(&(height, weight)) {
+            return font;
+        }
+        let font = CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            windows_sys::w!("Segoe UI"),
+        );
+        if font != 0 {
+            cache.insert((height, weight), font);
+        }
+        font
+    })
+}
+
 unsafe fn chrome_font(height: i32) -> HFONT {
-    chrome_font_weight(height, 400)
+    cached_font(height, 400)
 }
 
 unsafe fn chrome_font_weight(height: i32, weight: i32) -> HFONT {
-    CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    )
+    cached_font(height, weight)
 }
 
 unsafe fn tab_title(dc: HDC, title: &str, width: i32) -> Vec<u16> {
@@ -2186,7 +2204,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Weather(s) => (s, true, true),
         Face::Customize => ("", false, true),
         Face::Preference(s) => (s, true, false),
-        Face::Category(s, active) | Face::AddonCategory(s, active) => (s, true, active),
+        Face::Category(s, active) | Face::AddonCategory(s, active) | Face::PillToggle(s, active) => {
+            (s, true, active)
+        }
         Face::Tile(s, _) => (s, true, false),
         Face::Glyph(s) | Face::Navigation(s) | Face::FieldGlyph(s) => (s, false, false),
         Face::NewTab => ("+", false, false),
@@ -2391,13 +2411,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS | DT_VCENTER | DT_SINGLELINE,
         );
         RestoreDC(dc, saved);
-        DeleteObject(font);
         return;
     }
-    let brush = CreateSolidBrush(shade);
-    SelectObject(dc, brush);
-    let outline = CreatePen(PS_SOLID, 1, if selected && !settings { 0x004e3e31 } else { shade });
-    SelectObject(dc, outline);
+    SetDCBrushColor(dc, shade);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCPenColor(dc, if selected && !settings { 0x004e3e31 } else { shade });
+    SelectObject(dc, GetStockObject(DC_PEN));
     let interacted = hover_fade != 0 || pressed || focused;
     if over_home {
         if !matches!(face, Face::Tile(..)) {
@@ -2531,8 +2550,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 let city = location.split(',').next().unwrap_or(location);
                 draw_weather_text(dc, r, city, temperature, conditions, palette.panel_ink);
                 RestoreDC(dc, saved);
-                DeleteObject(brush);
-                DeleteObject(outline);
                 return;
             }
         }
@@ -2571,8 +2588,6 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         };
         draw_tab_label(dc, item.rcItem, title, favicon, audio, audio_hot, ink);
         RestoreDC(dc, saved);
-        DeleteObject(brush);
-        DeleteObject(outline);
         return;
     }
     let font_height = match face {
@@ -2623,6 +2638,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         Face::Glyph("↻") | Face::Navigation("↻") => Some(Icon::Reload),
         Face::Navigation("×") => Some(Icon::StopLoading),
         Face::Glyph("⌂") => Some(Icon::Home),
+        Face::Glyph("↓") | Face::Glyph("⭳") => Some(Icon::Downloads),
         Face::Glyph("⊞") => Some(Icon::Extensions),
         Face::FieldGlyph("★") => Some(Icon::Saved),
         Face::FieldGlyph("☆") => Some(Icon::Star),
@@ -2715,7 +2731,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let left_aligned = label
         && !matches!(
             face,
-            Face::Tile(..) | Face::CenteredAction(_) | Face::Vpn(_) | Face::Weather(_)
+            Face::Tile(..)
+        | Face::CenteredAction(_)
+        | Face::Vpn(_)
+        | Face::Weather(_)
+        | Face::PillToggle(..)
         );
     if left_aligned {
         content.left += if drawn { 29 } else { 11 };
@@ -2733,31 +2753,13 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         DrawFocusRect(dc, &cue);
     }
     RestoreDC(dc, saved);
-    DeleteObject(font);
-    DeleteObject(brush);
-    DeleteObject(outline);
 }
 unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, details: &str, ink: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
     let height = (r.bottom - r.top) / 3;
     let top = (r.top + r.bottom) / 2 - height;
-    let font = CreateFontW(
-        -17,
-        0,
-        0,
-        0,
-        600,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
+    let font = cached_font(-17, 600);
     let previous = SelectObject(dc, font);
     let city = wide(city);
     let temperature = wide(&format!("  ·  {temperature}"));
@@ -2779,7 +2781,6 @@ unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, det
         left: r.left + 14, top: top + height, right: r.right - 14, bottom: top + 2 * height,
     }, format | DT_CENTER);
     SelectObject(dc, previous);
-    DeleteObject(font);
 }
 const MENU_TAG: usize = 0x436f7665;
 const SETTINGS_MENU_TAG: usize = MENU_TAG + 8;

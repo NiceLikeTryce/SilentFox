@@ -1,7 +1,6 @@
 //! Choose a current, verified package for SilentFox's WebView2 profile before prompting.
 use crate::webpackages;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use silentfox::{
     catalog::{self, Offer},
     extensions::Addons,
@@ -110,7 +109,7 @@ fn download_zip(url: &str, sha: &str, size: u64, addons: &Addons) -> Result<Name
         return Err("Invalid Chromium release metadata.".into());
     }
     let bytes = fetch(url, size, addons)?;
-    if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != sha {
+    if bytes.len() as u64 != size || silentfox::sha256_hex(&bytes) != sha {
         return Err("Chromium archive failed its checksum.".into());
     }
     let mut file = NamedTempFile::new().map_err(|e| e.to_string())?;

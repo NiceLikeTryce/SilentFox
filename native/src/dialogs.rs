@@ -219,22 +219,7 @@ pub(super) fn themed_popup(
                         },
                         palette.panel,
                     );
-                    let font = CreateFontW(
-                        -15,
-                        0,
-                        0,
-                        0,
-                        600,
-                        0,
-                        0,
-                        0,
-                        1,
-                        0,
-                        0,
-                        5,
-                        0,
-                        chrome::wide("Segoe UI").as_ptr(),
-                    );
+                    let font = chrome::cached_font(-15, 600);
                     let old = SelectObject(dc, font);
                     SetBkMode(dc, TRANSPARENT as i32);
                     SetTextColor(dc, palette.panel_ink);
@@ -265,7 +250,6 @@ pub(super) fn themed_popup(
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                     SelectObject(dc, old);
-                    DeleteObject(font);
                     let outline = GetPropW(hwnd, WINDOW_OUTLINE) as u32;
                     if outline != 0 {
                         let scale = nwg::scale_factor() as f32;
@@ -1266,11 +1250,7 @@ pub fn about(owner: &nwg::Window) {
                 chrome::fill(buffer, &client, palette.panel);
                 SetBkMode(buffer, TRANSPARENT as i32);
 
-                let brand_font = CreateFontW(
-                    -(20.0 * scale).round() as i32,
-                    0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0,
-                    chrome::wide("Segoe UI").as_ptr(),
-                );
+                let brand_font = chrome::cached_font(-(20.0 * scale).round() as i32, 700);
                 let old = SelectObject(buffer, brand_font);
                 SetTextColor(buffer, palette.panel_ink);
                 let mut brand_r = RECT {
@@ -1287,14 +1267,9 @@ pub fn about(owner: &nwg::Window) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 SelectObject(buffer, old);
-                DeleteObject(brand_font);
 
                 let version = concat!("v", env!("CARGO_PKG_VERSION"));
-                let badge_font = CreateFontW(
-                    -(12.0 * scale).round() as i32,
-                    0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                    chrome::wide("Segoe UI").as_ptr(),
-                );
+                let badge_font = chrome::cached_font(-(12.0 * scale).round() as i32, 600);
                 let old = SelectObject(buffer, badge_font);
                 let mut bm = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 DrawTextW(
@@ -1338,7 +1313,6 @@ pub fn about(owner: &nwg::Window) {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 SelectObject(buffer, old);
-                DeleteObject(badge_font);
 
                 let card = (
                     px(MARGIN) as f32,
@@ -1362,11 +1336,7 @@ pub fn about(owner: &nwg::Window) {
                     255,
                 );
 
-                let body_font = CreateFontW(
-                    -(13.0 * scale).round() as i32,
-                    0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                    chrome::wide("Segoe UI").as_ptr(),
-                );
+                let body_font = chrome::cached_font(-(13.0 * scale).round() as i32, 400);
                 let old = SelectObject(buffer, body_font);
                 SetTextColor(buffer, palette.panel_ink);
                 let mut line1 = RECT {
@@ -1397,7 +1367,6 @@ pub fn about(owner: &nwg::Window) {
                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                 );
                 SelectObject(buffer, old);
-                DeleteObject(body_font);
 
                 let divider_y = px(footer_y - 10);
                 chrome::fill(
@@ -1512,11 +1481,7 @@ pub fn shortcut(
             chrome::buffered(dc, ps.rcPaint, |buffer| {
                 chrome::fill(buffer, &client, palette.panel);
                 SetBkMode(buffer, TRANSPARENT as i32);
-                let label_font = CreateFontW(
-                    -(12.5 * scale).round() as i32,
-                    0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                    chrome::wide("Segoe UI").as_ptr(),
-                );
+                let label_font = chrome::cached_font(-(12.5 * scale).round() as i32, 600);
                 let old = SelectObject(buffer, label_font);
                 SetTextColor(buffer, muted);
                 for (i, caption) in ["Title", "Address"].into_iter().enumerate() {
@@ -1536,7 +1501,6 @@ pub fn shortcut(
                     );
                 }
                 SelectObject(buffer, old);
-                DeleteObject(label_font);
 
                 let divider_y = px(footer_y - 10);
                 chrome::fill(
@@ -1942,26 +1906,10 @@ pub fn saved_logins(
                         let inner_left = px(RIGHT_X + 22);
                         let inner_right = client.right - px(MARGIN + 22);
 
-                        let title_font = CreateFontW(
-                            -(17.0 * scale).round() as i32,
-                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
-                        let label_font = CreateFontW(
-                            -(11.5 * scale).round() as i32,
-                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
-                        let value_font = CreateFontW(
-                            -(14.0 * scale).round() as i32,
-                            0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
-                        let sub_font = CreateFontW(
-                            -(12.5 * scale).round() as i32,
-                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let title_font = chrome::cached_font(-(17.0 * scale).round() as i32, 600);
+                        let label_font = chrome::cached_font(-(11.5 * scale).round() as i32, 600);
+                        let value_font = chrome::cached_font(-(14.0 * scale).round() as i32, 500);
+                        let sub_font = chrome::cached_font(-(12.5 * scale).round() as i32, 400);
 
                         if let Some(index) = paint_selected.get() {
                             if let Some((site, user)) = paint_rows.get(index) {
@@ -2094,10 +2042,6 @@ pub fn saved_logins(
                             SelectObject(buffer, old);
                         }
 
-                        DeleteObject(title_font);
-                        DeleteObject(label_font);
-                        DeleteObject(value_font);
-                        DeleteObject(sub_font);
 
                         let divider_y = px(footer_y - 10);
                         chrome::fill(
@@ -2179,11 +2123,7 @@ pub fn saved_logins(
                         SetBkMode(dc, TRANSPARENT as i32);
                         let left = rect.left + (16.0 * scale).round() as i32;
                         let right = rect.right - (12.0 * scale).round() as i32;
-                        let top_font = CreateFontW(
-                            -(13.5 * scale).round() as i32,
-                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let top_font = chrome::cached_font(-(13.5 * scale).round() as i32, 600);
                         let old = SelectObject(dc, top_font);
                         SetTextColor(dc, palette.panel_ink);
                         let mut r1 = RECT {
@@ -2200,13 +2140,8 @@ pub fn saved_logins(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(top_font);
 
-                        let bot_font = CreateFontW(
-                            -(12.0 * scale).round() as i32,
-                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let bot_font = chrome::cached_font(-(12.0 * scale).round() as i32, 400);
                         let old = SelectObject(dc, bot_font);
                         SetTextColor(dc, muted);
                         let mut r2 = RECT {
@@ -2223,7 +2158,6 @@ pub fn saved_logins(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(bot_font);
                     }
                 });
                 Some(1)
@@ -2416,11 +2350,7 @@ pub fn keyboard_shortcuts(
                     chrome::buffered(dc, ps.rcPaint, |buffer| {
                         chrome::fill(buffer, &client, palette.panel);
                         SetBkMode(buffer, TRANSPARENT as i32);
-                        let sub_font = CreateFontW(
-                            -(13.0 * scale).round() as i32,
-                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let sub_font = chrome::cached_font(-(13.0 * scale).round() as i32, 400);
                         let old = SelectObject(buffer, sub_font);
                         SetTextColor(buffer, muted);
                         let mut sub = RECT {
@@ -2437,7 +2367,6 @@ pub fn keyboard_shortcuts(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(buffer, old);
-                        DeleteObject(sub_font);
 
                         let card = (
                             px(MARGIN) as f32,
@@ -2526,11 +2455,7 @@ pub fn keyboard_shortcuts(
                     }
                     if let Some((label, shortcut)) = entry {
                         SetBkMode(dc, TRANSPARENT as i32);
-                        let key_font = CreateFontW(
-                            -(12.0 * scale).round() as i32,
-                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let key_font = chrome::cached_font(-(12.0 * scale).round() as i32, 600);
                         let old = SelectObject(dc, key_font);
                         let display_key = if shortcut.is_empty() { "Unassigned" } else { shortcut.as_str() };
                         let mut key_measure = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -2589,13 +2514,8 @@ pub fn keyboard_shortcuts(
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(key_font);
 
-                        let name_font = CreateFontW(
-                            -(13.5 * scale).round() as i32,
-                            0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let name_font = chrome::cached_font(-(13.5 * scale).round() as i32, 500);
                         let old = SelectObject(dc, name_font);
                         SetTextColor(dc, palette.panel_ink);
                         let mut label_r = RECT {
@@ -2612,7 +2532,6 @@ pub fn keyboard_shortcuts(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(name_font);
                     }
                 });
                 Some(1)
@@ -2754,11 +2673,7 @@ pub fn import_browser_data(
                     chrome::buffered(dc, ps.rcPaint, |buffer| {
                         chrome::fill(buffer, &client, palette.panel);
                         SetBkMode(buffer, TRANSPARENT as i32);
-                        let sub_font = CreateFontW(
-                            -(13.5 * scale).round() as i32,
-                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let sub_font = chrome::cached_font(-(13.5 * scale).round() as i32, 400);
                         let old = SelectObject(buffer, sub_font);
                         SetTextColor(buffer, muted);
                         let mut sub = RECT {
@@ -2775,7 +2690,6 @@ pub fn import_browser_data(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(buffer, old);
-                        DeleteObject(sub_font);
 
                         let divider_y = px(footer_y - 10);
                         chrome::fill(
@@ -2879,11 +2793,7 @@ pub fn import_browser_data(
                             255,
                         );
                         SetBkMode(dc, TRANSPARENT as i32);
-                        let badge_font = CreateFontW(
-                            -(15.0 * scale).round() as i32,
-                            0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let badge_font = chrome::cached_font(-(15.0 * scale).round() as i32, 700);
                         let old = SelectObject(dc, badge_font);
                         SetTextColor(dc, palette.panel_ink);
                         let mut br = RECT {
@@ -2900,7 +2810,6 @@ pub fn import_browser_data(
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(badge_font);
 
                         // Right radio indicator
                         let radio_size = 18.0 * scale;
@@ -2937,11 +2846,7 @@ pub fn import_browser_data(
                         // Text
                         let text_left = (badge_x + badge_size + 14.0 * scale).round() as i32;
                         let text_right = (radio_x - 12.0 * scale).round() as i32;
-                        let title_font = CreateFontW(
-                            -(14.0 * scale).round() as i32,
-                            0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let title_font = chrome::cached_font(-(14.0 * scale).round() as i32, 600);
                         let old = SelectObject(dc, title_font);
                         SetTextColor(dc, palette.panel_ink);
                         let mut tr = RECT {
@@ -2958,13 +2863,8 @@ pub fn import_browser_data(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(title_font);
 
-                        let sub_font = CreateFontW(
-                            -(12.0 * scale).round() as i32,
-                            0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let sub_font = chrome::cached_font(-(12.0 * scale).round() as i32, 400);
                         let old = SelectObject(dc, sub_font);
                         SetTextColor(dc, muted);
                         let mut sr = RECT {
@@ -2981,7 +2881,6 @@ pub fn import_browser_data(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(sub_font);
                     }
                 });
                 Some(1)
@@ -3218,11 +3117,7 @@ pub fn choose(
                     }
                     if let Some(text) = label {
                         SetBkMode(dc, TRANSPARENT as i32);
-                        let font = CreateFontW(
-                            -(13.5 * scale).round() as i32,
-                            0, 0, 0, if selected { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let font = chrome::cached_font(-(13.5 * scale).round() as i32, if selected { 600 } else { 400 });
                         let old = SelectObject(dc, font);
                         SetTextColor(dc, palette.panel_ink);
                         let mut text_r = RECT {
@@ -3239,7 +3134,6 @@ pub fn choose(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(dc, old);
-                        DeleteObject(font);
                     }
                 });
                 Some(1)
@@ -3391,22 +3285,7 @@ pub fn clear_browsing_data(
                     chrome::buffered(dc, ps.rcPaint, |buffer| {
                         chrome::fill(buffer, &client, palette.panel);
                         SetBkMode(buffer, TRANSPARENT as i32);
-                        let sub_font = CreateFontW(
-                            -(13.5 * scale).round() as i32,
-                            0,
-                            0,
-                            0,
-                            400,
-                            0,
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            5,
-                            0,
-                            chrome::wide("Segoe UI").as_ptr(),
-                        );
+                        let sub_font = chrome::cached_font(-(13.5 * scale).round() as i32, 400);
                         let old_font = SelectObject(buffer, sub_font);
                         let muted = theme::mix(palette.panel, palette.panel_ink, 62);
                         SetTextColor(buffer, muted);
@@ -3453,7 +3332,6 @@ pub fn clear_browsing_data(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
                         SelectObject(buffer, old_font);
-                        DeleteObject(sub_font);
 
                         let divider_y = px(footer_y - 12);
                         let divider = RECT {
@@ -3569,22 +3447,7 @@ pub fn clear_browsing_data(
                     let (title, desc) = OPTIONS[index];
                     SetBkMode(dc, TRANSPARENT as i32);
 
-                    let title_font = CreateFontW(
-                        -(14.5 * scale).round() as i32,
-                        0,
-                        0,
-                        0,
-                        600,
-                        0,
-                        0,
-                        0,
-                        1,
-                        0,
-                        0,
-                        5,
-                        0,
-                        chrome::wide("Segoe UI").as_ptr(),
-                    );
+                    let title_font = chrome::cached_font(-(14.5 * scale).round() as i32, 600);
                     let old_font = SelectObject(dc, title_font);
                     SetTextColor(dc, palette.panel_ink);
                     let mut title_rect = RECT {
@@ -3601,24 +3464,8 @@ pub fn clear_browsing_data(
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                     );
                     SelectObject(dc, old_font);
-                    DeleteObject(title_font);
 
-                    let desc_font = CreateFontW(
-                        -(12.5 * scale).round() as i32,
-                        0,
-                        0,
-                        0,
-                        400,
-                        0,
-                        0,
-                        0,
-                        1,
-                        0,
-                        0,
-                        5,
-                        0,
-                        chrome::wide("Segoe UI").as_ptr(),
-                    );
+                    let desc_font = chrome::cached_font(-(12.5 * scale).round() as i32, 400);
                     let old_font = SelectObject(dc, desc_font);
                     SetTextColor(dc, theme::mix(palette.panel, palette.panel_ink, 62));
                     let mut desc_rect = RECT {
@@ -3635,7 +3482,6 @@ pub fn clear_browsing_data(
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                     );
                     SelectObject(dc, old_font);
-                    DeleteObject(desc_font);
                 });
                 Some(1)
             }

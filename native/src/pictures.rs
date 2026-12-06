@@ -37,7 +37,7 @@ fn decode(bytes: &[u8], format: ImageFormat, bg: u32, hint: u32) -> Option<Pictu
     let rgba = raster.to_rgba8();
     let (width, height) = rgba.dimensions();
     let mut pixels = rgba.into_raw();
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let opacity = pixel[3] as u32;
         for (i, c) in pixel[..3].iter_mut().enumerate() {
             *c = ((*c as u32 * opacity + ((bg >> (8 * i)) & 255) * (255 - opacity)) / 255) as u8;

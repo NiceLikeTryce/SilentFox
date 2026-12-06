@@ -412,6 +412,9 @@ impl AddressDrag {
                     || (point.y - press.start.y).abs() >= GetSystemMetrics(SM_CYDRAG))
             {
                 press.dragging = true;
+                if let Some(completion) = &app.completion {
+                    completion.hide();
+                }
                 press.preview = text_preview(edit, &press.text);
             }
             if let Some(preview) = &press.preview {

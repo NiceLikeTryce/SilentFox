@@ -3,7 +3,6 @@ use crate::{
     extensions::Addons,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{io::Write, sync::Arc};
 use tempfile::NamedTempFile;
 use url::Url;
@@ -253,7 +252,7 @@ pub fn download(o: &Offer, addons: &Addons) -> Result<NamedTempFile, String> {
         .limit(o.size)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 != o.size || format!("{:x}", Sha256::digest(&bytes)) != o.hash {
+    if bytes.len() as u64 != o.size || crate::sha256_hex(&bytes) != o.hash {
         return Err("The package did not match Mozilla’s published SHA-256 digest or size.".into());
     }
     let mut temp = NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -280,7 +279,7 @@ fn query(
     if q.is_empty() {
         api.query_pairs_mut().append_pair("sort", "users");
     } else {
-        api.query_pairs_mut().append_pair("q", &q);
+        api.query_pairs_mut().append_pair("q", q);
     }
     json(agent, api, addons)
 }

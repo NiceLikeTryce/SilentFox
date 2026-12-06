@@ -8,6 +8,8 @@ build = "native/build.rs"
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

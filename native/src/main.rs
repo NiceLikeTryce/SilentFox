@@ -11,7 +11,9 @@ mod bookmark_library;
 mod bookmark_toolbar;
 mod bookmarks;
 mod dialogs;
+mod downloads;
 mod drag_preview;
+mod find_bar;
 mod personalize;
 mod profile_migration;
 mod proxy_switch;
@@ -173,6 +175,9 @@ struct Browser {
     proxy_button: nwg::Button,
     http_prompt_open: Cell<bool>,
     pending_http_prompts: RefCell<std::collections::VecDeque<(u64, u64, Url)>>,
+    downloads_button: nwg::Button,
+    downloads: Rc<downloads::Downloads>,
+    find_bar: find_bar::FindBar,
     extensions: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
     bookmark_folders: RefCell<Vec<(String, nwg::Button)>>,
@@ -249,7 +254,7 @@ impl Browser {
                 ] {
                     let icon = LoadImageW(
                         module,
-                        1 as *const u16,
+                        std::ptr::dangling::<u16>(),
                         IMAGE_ICON,
                         GetSystemMetrics(x),
                         GetSystemMetrics(y),
@@ -304,6 +309,10 @@ impl Browser {
         let star = button("Toggle bookmark")?;
         let proxy_button = button("VPN")?;
         proxy_button.set_enabled(!private_window());
+        let downloads_button = button("Downloads")?;
+        downloads_button.set_visible(false);
+        let downloads = Rc::new(downloads::Downloads::new());
+        let find_bar = find_bar::FindBar::new(&window)?;
         let extensions = button("Manage extensions")?;
         let first = Tab {
             pending: None,
@@ -399,6 +408,9 @@ impl Browser {
             proxy_button,
             http_prompt_open: Cell::new(false),
             pending_http_prompts: Default::default(),
+            downloads_button,
+            downloads,
+            find_bar,
             extensions,
             bookmarks: Default::default(),
             bookmark_folders: Default::default(),
@@ -578,10 +590,12 @@ impl Browser {
             left + 77 + gutter / 2
         };
         let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
-        let vpn_offset = 143;
+        let has_downloads = self.downloads.has_session_download();
+        let vpn_offset = if has_downloads { 179 } else { 143 };
         let star_offset = 63;
         let star_width = 28;
-        let right_inset = (gutter + 170).max(vpn_offset + star_offset + star_width + 5);
+        let right_inset =
+            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 5);
         let width = w.saturating_sub((address_x + right_inset) as u32).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
@@ -600,6 +614,9 @@ impl Browser {
             .set_position(w as i32 - vpn_offset, toolbar_top + 3);
         self.proxy_button.set_size(61, 28);
         self.proxy_button.set_visible(proxy_visible);
+        self.downloads_button.set_visible(has_downloads);
+        self.downloads_button.set_position(w as i32 - 113, toolbar_top);
+        self.downloads_button.set_size(34, 34);
         self.extensions.set_position(w as i32 - 77, toolbar_top);
         self.extensions.set_size(36, 36);
         self.menu.set_position(w as i32 - 41, toolbar_top);
@@ -671,10 +688,11 @@ impl Browser {
         if self.canvas.position() != (0, top) {
             self.canvas.set_position(0, top);
         }
-        let canvas_size = (w, h.saturating_sub(top as u32));
+        let canvas_size = (w, h.saturating_sub(top as u32 + self.find_bar.height()));
         if self.canvas.size() != canvas_size {
             self.canvas.set_size(canvas_size.0, canvas_size.1);
         }
+        self.find_bar.layout(w, h);
         let tiles = if tabs[self.active.get()].screen == Screen::Home {
             self.tiles()
         } else {
@@ -732,6 +750,7 @@ impl Browser {
         use windows_sys::Win32::Graphics::Gdi::*;
         let mut rect: RECT = zeroed();
         GetClientRect(hwnd, &mut rect);
+        self.find_bar.paint(dc, rect.right, rect.bottom);
         let mut page: RECT = zeroed();
         GetWindowRect(self.canvas.handle.hwnd().unwrap() as isize, &mut page);
         MapWindowPoints(0, hwnd, (&mut page as *mut RECT).cast(), 2);
@@ -1090,8 +1109,28 @@ impl Browser {
             self.web_ready(token, result);
             return;
         }
+        if let Event::Download(info) = event {
+            let first_session_download = !self.downloads.has_session_download();
+            let started = info.state == engine::DownloadState::InProgress
+                && !self.downloads.is_open()
+                && self.downloads.active_count() == 0;
+            self.downloads.upsert(info);
+            if first_session_download {
+                self.resize();
+                self.redraw();
+            }
+            unsafe {
+                if let Some(h) = self.downloads_button.handle.hwnd() {
+                    InvalidateRect(h as _, ptr::null(), 0);
+                }
+            }
+            if started {
+                self.toggle_downloads_popup();
+            }
+            return;
+        }
         let id = match &event {
-            Event::Ready(..) | Event::ExtensionResult(..) => unreachable!(),
+            Event::Ready(..) | Event::ExtensionResult(..) | Event::Download(..) => unreachable!(),
             Event::DocumentReady(i)
             | Event::PageFocus(i)
             | Event::VideoFocus(i, _)
@@ -1103,6 +1142,7 @@ impl Browser {
             | Event::Audio(i)
             | Event::Popup(i, ..)
             | Event::OpenImage(i, _)
+            | Event::FindMatches(i, ..)
             | Event::Key(i, _) => *i,
         };
         let index = self
@@ -1220,6 +1260,15 @@ impl Browser {
                 }
             }
             Event::OpenImage(_, url) if index.is_some() => self.open_link_tab(url, true),
+            Event::FindMatches(_, active_idx, total) if active => {
+                let has_query = !self.find_bar.input.text().is_empty();
+                self.find_bar.set_matches(
+                    self.window.handle.hwnd().unwrap() as isize,
+                    active_idx,
+                    total,
+                    has_query,
+                );
+            }
             Event::Key(_, action) if active => unsafe {
                 PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_SHORTCUT_ACTION, action as usize, 0);
             },
@@ -1301,7 +1350,59 @@ impl Browser {
             Reload => self.history_step(0),
             Fullscreen => self.toggle_fullscreen(),
             Logins => logins::show(self),
+            Find => self.open_find_bar(),
+            Downloads => self.toggle_downloads_popup(),
         }
+    }
+    fn open_find_bar(&self) {
+        if self.current_web().is_none() {
+            return;
+        }
+        self.find_bar.open();
+        self.resize();
+        self.redraw();
+        self.run_find();
+    }
+    fn close_find_bar(&self) {
+        if !self.find_bar.is_open() {
+            return;
+        }
+        self.find_bar.close();
+        if let Some(web) = self.current_web() {
+            let _ = web.find_stop();
+        }
+        self.resize();
+        self.redraw();
+    }
+    fn run_find(&self) {
+        let query = self.find_bar.input.text();
+        let Some(web) = self.current_web() else {
+            return;
+        };
+        if query.is_empty() {
+            let _ = web.find_stop();
+            self.find_bar.set_matches(
+                self.window.handle.hwnd().unwrap() as isize,
+                0,
+                0,
+                false,
+            );
+            return;
+        }
+        let _ = web.find_start(
+            &query,
+            self.find_bar.case_sensitive.get(),
+            self.find_bar.highlight_all.get(),
+        );
+    }
+    fn toggle_downloads_popup(&self) {
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let btn = self.downloads_button.handle.hwnd().unwrap() as isize;
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe {
+            GetWindowRect(btn, &mut rect);
+        }
+        self.downloads.toggle(owner, rect);
     }
     fn native_navigate(&self, url: Url, target: Option<usize>, assets: bool) {
         self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
@@ -3061,7 +3162,7 @@ impl Browser {
             .web
             .as_ref()
             .and_then(|web| url_drop::parse(&web.state().0))
-            .or_else(|| match tab.pending {
+            .or(match tab.pending {
                 Some((_, Destination::Address(url))) => Some(url),
                 _ => None,
             });
@@ -3135,14 +3236,14 @@ impl Browser {
             (8, "History".into(), ready),
             (9, "Bookmarks".into(), ready),
             (10, "Import browser data".into(), true),
-            (11, "Downloads".into(), self.current_web().is_some()),
+            (11, caption("Downloads", shortcuts::Action::Downloads), true),
             (0, String::new(), false),
             (12, "Zoom in".into(), self.current_web().is_some()),
             (13, "Zoom out".into(), self.current_web().is_some()),
             (14, "Actual size".into(), self.current_web().is_some()),
             (18, "Save page as…".into(), self.current_web().is_some()),
             (15, "Print…".into(), self.current_web().is_some()),
-            (19, "Find in page…".into(), self.current_web().is_some()),
+            (19, caption("Find in page…", shortcuts::Action::Find), self.current_web().is_some()),
             (16, caption("Full screen", shortcuts::Action::Fullscreen), true),
             (0, String::new(), false),
             (17, "Settings".into(), ready),
@@ -3234,7 +3335,9 @@ impl Browser {
                 unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
             }
             31 => logins::show(self),
-            11..=15 | 18..=21 => {
+            11 => self.toggle_downloads_popup(),
+            19 => self.open_find_bar(),
+            12..=15 | 18 | 20..=21 => {
                 if let Some(w) = self.current_web() {
                     if let Err(e) = w.menu_action(id) {
                         dialogs::info(&self.window, "Browser", &e.to_string());
@@ -4038,11 +4141,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 return Some(1);
                             }
                         }
-                        for b in [&a.surface.import] {
-                            if b.handle.hwnd().unwrap() as isize == item.hwndItem {
-                                chrome::draw(item, chrome::Face::SettingsAction(&b.text()));
-                                return Some(1);
-                            }
+                        let b = &a.surface.import;
+                        if b.handle.hwnd().unwrap() as isize == item.hwndItem {
+                            chrome::draw(item, chrome::Face::SettingsAction(&b.text()));
+                            return Some(1);
                         }
                         let add_label = a.panel.add.text();
                         for (b, face) in [
@@ -4066,6 +4168,23 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             ),
                             (&a.panel.previous, chrome::Face::Glyph("←")),
                             (&a.panel.next, chrome::Face::Glyph("→")),
+                            (&a.find_bar.prev, chrome::Face::Glyph("▲")),
+                            (&a.find_bar.next, chrome::Face::Glyph("▼")),
+                            (
+                                &a.find_bar.match_case,
+                                chrome::Face::PillToggle(
+                                    "Match case",
+                                    a.find_bar.case_sensitive.get(),
+                                ),
+                            ),
+                            (
+                                &a.find_bar.highlight,
+                                chrome::Face::PillToggle(
+                                    "Highlight all",
+                                    a.find_bar.highlight_all.get(),
+                                ),
+                            ),
+                            (&a.find_bar.close, chrome::Face::Glyph("✕")),
                         ] {
                             if b.handle.hwnd().unwrap() as isize == item.hwndItem {
                                 chrome::draw(item, face);
@@ -4097,6 +4216,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             (&a.forward, "→"),
                             (&a.reload, if a.reload_is_stop.get() { "×" } else { "↻" }),
                             (&a.home, "⌂"),
+                            (
+                                &a.downloads_button,
+                                if a.downloads.active_count() > 0 {
+                                    "⭳"
+                                } else {
+                                    "↓"
+                                },
+                            ),
                             (&a.extensions, "⊞"),
                             (&a.menu, "☰"),
                         ] {
@@ -4427,7 +4554,48 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.menu => a.open_menu(),
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.translate => a.translate_page(),
+                OnButtonClick if handle == a.downloads_button => a.toggle_downloads_popup(),
                 OnButtonClick if handle == a.extensions => a.open_extensions(),
+                OnButtonClick if handle == a.find_bar.close => a.close_find_bar(),
+                OnButtonClick if handle == a.find_bar.next => {
+                    if let Some(web) = a.current_web() {
+                        let _ = web.find_next();
+                    }
+                    a.find_bar.input.set_focus();
+                }
+                OnButtonClick if handle == a.find_bar.prev => {
+                    if let Some(web) = a.current_web() {
+                        let _ = web.find_previous();
+                    }
+                    a.find_bar.input.set_focus();
+                }
+                OnButtonClick if handle == a.find_bar.match_case => {
+                    a.find_bar
+                        .case_sensitive
+                        .set(!a.find_bar.case_sensitive.get());
+                    a.run_find();
+                    a.find_bar.input.set_focus();
+                    unsafe {
+                        if let Some(h) = a.find_bar.match_case.handle.hwnd() {
+                            InvalidateRect(h as _, ptr::null(), 0);
+                        }
+                    }
+                    a.redraw();
+                }
+                OnButtonClick if handle == a.find_bar.highlight => {
+                    a.find_bar
+                        .highlight_all
+                        .set(!a.find_bar.highlight_all.get());
+                    a.run_find();
+                    a.find_bar.input.set_focus();
+                    unsafe {
+                        if let Some(h) = a.find_bar.highlight.handle.hwnd() {
+                            InvalidateRect(h as _, ptr::null(), 0);
+                        }
+                    }
+                    a.redraw();
+                }
+                OnTextInput if handle == a.find_bar.input => a.run_find(),
                 OnButtonClick if handle == a.proxy_button => a.proxy_action(false),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
                 OnButtonClick if handle == a.panel.add => {
@@ -4971,6 +5139,22 @@ fn run() -> Result<(), nwg::NwgError> {
                 if key == 13 && msg.hwnd == app.panel.search.handle.hwnd().unwrap() as isize {
                     app.search_catalog();
                     continue;
+                }
+                if app.find_bar.owns_hwnd(msg.hwnd) {
+                    if key == 0x1b {
+                        app.close_find_bar();
+                        continue;
+                    }
+                    if key == 13 && msg.hwnd == app.find_bar.input.handle.hwnd().unwrap() as isize {
+                        if let Some(web) = app.current_web() {
+                            if GetKeyState(0x10) < 0 {
+                                let _ = web.find_previous();
+                            } else {
+                                let _ = web.find_next();
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if key == 13 && address_edit {
                     app.enter(false);

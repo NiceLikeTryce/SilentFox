@@ -30,6 +30,26 @@ pub(super) fn configure_cookie_policy(block: bool) -> Result<(), &'static str> {
     BLOCK_THIRD_PARTY_COOKIES.set(block).map_err(|_| "Cookie protection is already initialized.")
 }
 pub type SharedRuntime = (ICoreWebView2Environment, Option<String>);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadState {
+    InProgress,
+    Interrupted,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadInfo {
+    pub id: u64,
+    pub filename: String,
+    pub path: String,
+    pub received: i64,
+    pub total: i64,
+    pub state: DownloadState,
+    pub operation: Option<ICoreWebView2DownloadOperation>,
+}
+
+static NEXT_DOWNLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub enum Event {
     ExtensionResult(Result<String, String>),
     Ready(u64, Result<Rc<Tab>, String>),
@@ -50,6 +70,8 @@ pub enum Event {
     ),
     OpenImage(u64, Url),
     Key(u64, crate::shortcuts::Action),
+    FindMatches(u64, i32, i32),
+    Download(DownloadInfo),
 }
 #[derive(Clone)]
 pub struct Events(
@@ -1036,8 +1058,8 @@ impl Tab {
                             }
                             let allowed = retry_url.as_ref() == Some(&address);
                             let retry = if allowed { None } else { step };
-                            if retry.is_some() {
-                                // A history entry can be restored without a network request.
+                            if !allowed {
+                                // Block unconfirmed HTTP navigations before any fetch or cache read.
                                 a.SetCancel(true)?;
                             }
                             let mut request_url = address.clone();
@@ -1104,6 +1126,119 @@ impl Tab {
             })),
             &mut token,
         )?;
+        let dl_events = events.clone();
+        if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
+            let _ = core4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, a| {
+                    let Some(a) = a else { return Ok(()) };
+                    let _ = a.SetHandled(true);
+                    let op = a.DownloadOperation()?;
+                    let path = text(|p| a.ResultFilePath(p));
+                    let filename = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("Download")
+                        .to_string();
+                    let mut total = 0i64;
+                    let _ = op.TotalBytesToReceive(&mut total);
+                    let mut received = 0i64;
+                    let _ = op.BytesReceived(&mut received);
+                    let dl_id = NEXT_DOWNLOAD_ID
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let info = DownloadInfo {
+                        id: dl_id,
+                        filename: filename.clone(),
+                        path: path.clone(),
+                        received,
+                        total,
+                        state: DownloadState::InProgress,
+                        operation: Some(op.clone()),
+                    };
+                    dl_events.borrow().post(Event::Download(info.clone()));
+                    let ev_bytes = dl_events.clone();
+                    let info_bytes = info.clone();
+                    let _ = op.add_BytesReceivedChanged(
+                        &BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                            if let Some(op) = sender {
+                                let mut rec = 0i64;
+                                let mut tot = 0i64;
+                                let _ = op.BytesReceived(&mut rec);
+                                let _ = op.TotalBytesToReceive(&mut tot);
+                                let mut updated = info_bytes.clone();
+                                updated.received = rec;
+                                updated.total = tot;
+                                ev_bytes.borrow().post(Event::Download(updated));
+                            }
+                            Ok(())
+                        })),
+                        &mut 0,
+                    );
+                    let ev_state = dl_events.clone();
+                    let info_state = info;
+                    let _ = op.add_StateChanged(
+                        &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                            if let Some(op) = sender {
+                                let mut st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                                let _ = op.State(&mut st);
+                                let mut rec = 0i64;
+                                let mut tot = 0i64;
+                                let _ = op.BytesReceived(&mut rec);
+                                let _ = op.TotalBytesToReceive(&mut tot);
+                                let mut updated = info_state.clone();
+                                updated.received = rec;
+                                updated.total = tot;
+                                updated.state = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                    DownloadState::Completed
+                                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                                    DownloadState::Interrupted
+                                } else {
+                                    DownloadState::InProgress
+                                };
+                                ev_state.borrow().post(Event::Download(updated));
+                            }
+                            Ok(())
+                        })),
+                        &mut 0,
+                    );
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        let find_events = events.clone();
+        if let Ok(core28) = core.cast::<ICoreWebView2_28>() {
+            if let Ok(find) = core28.Find() {
+                let ev1 = find_events.clone();
+                let _ = find.add_ActiveMatchIndexChanged(
+                    &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |f, _| {
+                        if let Some(f) = f {
+                            let mut active = 0i32;
+                            let mut count = 0i32;
+                            let _ = f.ActiveMatchIndex(&mut active);
+                            let _ = f.MatchCount(&mut count);
+                            ev1.borrow().post(Event::FindMatches(id, active, count));
+                        }
+                        Ok(())
+                    })),
+                    &mut 0,
+                );
+                let ev2 = find_events;
+                let _ = find.add_MatchCountChanged(
+                    &FindMatchCountChangedEventHandler::create(Box::new(move |f, _| {
+                        if let Some(f) = f {
+                            let mut active = 0i32;
+                            let mut count = 0i32;
+                            let _ = f.ActiveMatchIndex(&mut active);
+                            let _ = f.MatchCount(&mut count);
+                            ev2.borrow().post(Event::FindMatches(id, active, count));
+                        }
+                        Ok(())
+                    })),
+                    &mut 0,
+                );
+            }
+        }
         let shortcut_keys = self.shortcut_keys.clone();
         self.controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
@@ -1682,6 +1817,36 @@ impl Tab {
             Box::new(|status| status),
         ).map_err(|error| error.to_string())
     }
+    pub fn find_start(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        highlight_all: bool,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            let options = self
+                .env
+                .cast::<ICoreWebView2Environment15>()?
+                .CreateFindOptions()?;
+            options.SetSuppressDefaultFindDialog(true)?;
+            options.SetFindTerm(&HSTRING::from(query))?;
+            options.SetIsCaseSensitive(case_sensitive)?;
+            options.SetShouldHighlightAllMatches(highlight_all)?;
+            self.core.cast::<ICoreWebView2_28>()?.Find()?.Start(
+                &options,
+                &FindStartCompletedHandler::create(Box::new(|hr| hr)),
+            )
+        }
+    }
+    pub fn find_next(&self) -> windows::core::Result<()> {
+        unsafe { self.core.cast::<ICoreWebView2_28>()?.Find()?.FindNext() }
+    }
+    pub fn find_previous(&self) -> windows::core::Result<()> {
+        unsafe { self.core.cast::<ICoreWebView2_28>()?.Find()?.FindPrevious() }
+    }
+    pub fn find_stop(&self) -> windows::core::Result<()> {
+        unsafe { self.core.cast::<ICoreWebView2_28>()?.Find()?.Stop() }
+    }
     pub fn menu_action(&self, action: usize) -> windows::core::Result<()> {
         unsafe {
             match action {
@@ -1837,9 +2002,7 @@ impl Tab {
             requests = std::mem::take(&mut visit.requests);
             retry = visit.retry.take();
             http.allowed_origin = Some(address.origin());
-            if retry.is_some() {
-                http.retry_url = Some(address.clone());
-            }
+            http.retry_url = Some(address.clone());
         }
         for request in requests {
             request.allow();
@@ -1848,6 +2011,8 @@ impl Tab {
             if self.perform_step(step).is_err() {
                 self.http.borrow_mut().retry_url.take();
             }
+        } else if self.navigate(address).is_err() {
+            self.http.borrow_mut().retry_url.take();
         }
         true
     }

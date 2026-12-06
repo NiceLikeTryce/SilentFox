@@ -548,22 +548,7 @@ impl Surface {
         }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {
-            let f = CreateFontW(
-                -px(22),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                chrome::wide("Segoe UI").as_ptr(),
-            );
+            let f = chrome::cached_font(-px(22), 600);
             let old = SelectObject(dc, f);
             SetTextColor(dc, palette.panel_ink);
             SetBkMode(dc, TRANSPARENT as i32);
@@ -580,7 +565,6 @@ impl Surface {
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             SelectObject(dc, old);
-            DeleteObject(f);
         };
         if settings {
             let nav = settings_sidebar(w as i32);
@@ -600,22 +584,7 @@ impl Surface {
 
     unsafe fn paint_brand(&self, dc: HDC, width: i32, y: i32, side: i32, gap: i32, font_size: i32) {
         let text = chrome::wide("SilentFox");
-        let font = CreateFontW(
-            -font_size,
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            chrome::wide("Segoe UI").as_ptr(),
-        );
+        let font = chrome::cached_font(-font_size, 700);
         let saved = SaveDC(dc);
         SelectObject(dc, font);
         let mut size: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
@@ -670,6 +639,5 @@ impl Surface {
             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         RestoreDC(dc, saved);
-        DeleteObject(font);
     }
 }
