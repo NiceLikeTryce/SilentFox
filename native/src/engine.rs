@@ -1824,6 +1824,7 @@ impl Tab {
         &self,
         query: &str,
         case_sensitive: bool,
+        whole_words: bool,
         highlight_all: bool,
     ) -> windows::core::Result<()> {
         unsafe {
@@ -1834,6 +1835,7 @@ impl Tab {
             options.SetSuppressDefaultFindDialog(true)?;
             options.SetFindTerm(&HSTRING::from(query))?;
             options.SetIsCaseSensitive(case_sensitive)?;
+            options.SetShouldMatchWord(whole_words)?;
             options.SetShouldHighlightAllMatches(highlight_all)?;
             self.core.cast::<ICoreWebView2_28>()?.Find()?.Start(
                 &options,

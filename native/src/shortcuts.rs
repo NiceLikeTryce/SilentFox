@@ -28,11 +28,17 @@ pub enum Action {
     Fullscreen,
     Logins,
     Find,
+    FindNext,
+    FindPrevious,
     Downloads,
+    NewWindow,
+    NewPrivateWindow,
+    Print,
+    ZoomReset,
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 18] = [
-    (Action::Address, "Focus the address bar", &["Ctrl+L"]),
+pub const ACTIONS: [(Action, &str, &[&str]); 24] = [
+    (Action::Address, "Focus the address bar", &["Ctrl+L", "Alt+D", "F6"]),
     (Action::NewTab, "New tab", &["Ctrl+T"]),
     (Action::CloseTab, "Close tab", &["Ctrl+W"]),
     (Action::ReopenTab, "Reopen closed tab", &["Ctrl+Shift+T"]),
@@ -61,7 +67,13 @@ pub const ACTIONS: [(Action, &str, &[&str]); 18] = [
     (Action::Fullscreen, "Toggle full screen", &["F11"]),
     (Action::Logins, "Saved passwords", &[]),
     (Action::Find, "Find in page", &["Ctrl+F"]),
+    (Action::FindNext, "Find next match", &["F3", "Ctrl+G"]),
+    (Action::FindPrevious, "Find previous match", &["Shift+F3", "Ctrl+Shift+G"]),
     (Action::Downloads, "Downloads", &["Ctrl+J"]),
+    (Action::NewWindow, "New window", &["Ctrl+N"]),
+    (Action::NewPrivateWindow, "New private window", &["Ctrl+Shift+P"]),
+    (Action::Print, "Print page", &["Ctrl+P"]),
+    (Action::ZoomReset, "Actual size (reset zoom)", &["Ctrl+0"]),
 ];
 
 const CTRL: u8 = 1;

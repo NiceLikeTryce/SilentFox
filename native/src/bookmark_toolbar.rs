@@ -76,7 +76,20 @@ impl Browser {
 
         let mut items = Vec::new();
         if mark.is_some() {
+            if let Some(ref fname) = folder {
+            let has_items = self
+                .saved
+                .borrow()
+                .iter()
+                .any(|item| item.toolbar_folder() == Some(fname.as_str()));
             items.extend([
+                (17, "Open All in Tabs".into(), !self.busy.get() && has_items),
+                (18, "Rename Folder…".into(), true),
+                (19, "Delete Folder".into(), true),
+                (0, String::new(), false),
+            ]);
+        }
+        items.extend([
                 (10, "Open".into(), !self.busy.get()),
                 (11, "Open in New Tab".into(), !self.busy.get()),
                 (12, "Open in New Window".into(), true),
@@ -84,6 +97,19 @@ impl Browser {
                 (13, "Copy Link".into(), true),
                 (14, "Edit Bookmark…".into(), true),
                 (15, "Delete Bookmark".into(), true),
+                (0, String::new(), false),
+            ]);
+        }
+        if let Some(ref fname) = folder {
+            let has_items = self
+                .saved
+                .borrow()
+                .iter()
+                .any(|item| item.toolbar_folder() == Some(fname.as_str()));
+            items.extend([
+                (17, "Open All in Tabs".into(), !self.busy.get() && has_items),
+                (18, "Rename Folder…".into(), true),
+                (19, "Delete Folder".into(), true),
                 (0, String::new(), false),
             ]);
         }
@@ -116,6 +142,21 @@ impl Browser {
             4 => self.library(false),
             5 => self.import_bookmarks(),
             6 => self.edit_pref(|prefs| prefs.bookmarks_bar = false),
+            17 => {
+                if let Some(name) = folder {
+                    self.open_toolbar_folder_tabs(&name);
+                }
+            }
+            18 => {
+                if let Some(name) = folder {
+                    self.rename_toolbar_folder(&name);
+                }
+            }
+            19 => {
+                if let Some(name) = folder {
+                    self.delete_toolbar_folder(&name);
+                }
+            }
             choice => {
                 if let Some(mark) = mark {
                     self.bookmark_action(choice, mark);
@@ -326,6 +367,9 @@ impl Browser {
         if !menu_items.is_empty() {
             menu_items.push((0, String::new(), false));
         }
+        if bookmarks.len() > 1 {
+            menu_items.push((10000, "Open All in Tabs".into(), !self.busy.get()));
+        }
         menu_items.push((1, "Add Bookmark Here…".into(), true));
         let choice = unsafe {
             chrome::menu_with_icons(
@@ -337,10 +381,97 @@ impl Browser {
         };
         if choice == 1 {
             self.edit_toolbar_bookmark(None, Some(name));
+        } else if choice == 10000 {
+            self.open_toolbar_folder_tabs(name);
         } else if let Some(item) = choice.checked_sub(2).and_then(|index| bookmarks.get(index)) {
             if let Ok(url) = Url::parse(&item.url) {
                 self.navigate(url, None, false);
             }
+        }
+    }
+
+    pub(super) fn open_toolbar_folder_tabs(&self, name: &str) {
+        if self.busy.get() {
+            return;
+        }
+        let urls: Vec<Url> = self
+            .saved
+            .borrow()
+            .iter()
+            .filter(|item| item.toolbar_folder() == Some(name))
+            .filter_map(|item| Url::parse(&item.url).ok())
+            .collect();
+        for url in urls {
+            self.open_link_tab(url, false);
+        }
+    }
+
+    fn rename_toolbar_folder(&self, old_name: &str) {
+        let result = dialogs::text_entry(
+            &self.window,
+            "Rename Bookmark Folder",
+            "Folder name",
+            old_name,
+            "Save",
+            |name| {
+                if name.is_empty() {
+                    return Err("Enter a folder name.");
+                }
+                Ok(name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(100)
+                    .collect::<String>())
+            },
+        );
+        match result {
+            Ok(Some(new_name)) if new_name != old_name => {
+                if self
+                    .bookmark_folders
+                    .borrow()
+                    .iter()
+                    .any(|(existing, _)| existing == &new_name)
+                {
+                    dialogs::info(
+                        &self.window,
+                        "Bookmarks",
+                        "A folder with that name already exists.",
+                    );
+                    return;
+                }
+                self.edit_pref(|prefs| {
+                    for slot in &mut prefs.toolbar_folders {
+                        if slot == old_name {
+                            *slot = new_name.clone();
+                        }
+                    }
+                });
+                match std::env::current_exe().and_then(|exe| {
+                    bookmarks::rename_toolbar_folder(exe.parent().unwrap(), old_name, &new_name)
+                }) {
+                    Ok(saved) => self.refresh_toolbar_bookmarks(saved),
+                    Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+                }
+            }
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
+            _ => {}
+        }
+    }
+
+    fn delete_toolbar_folder(&self, name: &str) {
+        if !dialogs::confirm(
+            &self.window,
+            "Delete Folder",
+            &format!("Delete the folder \"{name}\" and all bookmarks inside it?"),
+        ) {
+            return;
+        }
+        self.edit_pref(|prefs| prefs.toolbar_folders.retain(|existing| existing != name));
+        match std::env::current_exe()
+            .and_then(|exe| bookmarks::delete_toolbar_folder(exe.parent().unwrap(), name))
+        {
+            Ok(saved) => self.refresh_toolbar_bookmarks(saved),
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
         }
     }
 }

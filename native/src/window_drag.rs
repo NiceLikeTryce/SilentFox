@@ -1202,8 +1202,8 @@ mod tests {
         assert_eq!(interval_for_hz(0), Duration::from_micros(16_666));
         assert_eq!(interval_for_hz(30), Duration::from_micros(33_333));
         assert_eq!(interval_for_hz(60), Duration::from_micros(16_666));
-        assert_eq!(interval_for_hz(144), Duration::from_micros(16_666));
-        assert_eq!(interval_for_hz(360), Duration::from_micros(16_666));
+        assert_eq!(interval_for_hz(144), Duration::from_micros(8_333));
+        assert_eq!(interval_for_hz(360), Duration::from_micros(8_333));
 
         assert_eq!(custom_drag_interval_for_hz(60), Duration::from_micros(16_666));
         assert_eq!(custom_drag_interval_for_hz(360), Duration::from_micros(8_333));

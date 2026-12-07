@@ -1360,7 +1360,59 @@ impl Browser {
             Fullscreen => self.toggle_fullscreen(),
             Logins => logins::show(self),
             Find => self.open_find_bar(),
+            FindNext => {
+                if self.find_bar.is_open() {
+                    if let Some(web) = self.current_web() {
+                        let _ = web.find_next();
+                    }
+                } else {
+                    self.open_find_bar();
+                }
+            }
+            FindPrevious => {
+                if self.find_bar.is_open() {
+                    if let Some(web) = self.current_web() {
+                        let _ = web.find_previous();
+                    }
+                } else {
+                    self.open_find_bar();
+                }
+            }
             Downloads => self.toggle_downloads_popup(),
+            NewWindow => {
+                if !private_window() {
+                    self.new_window_requested.set(true);
+                    unsafe {
+                        PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0);
+                    }
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    if silentfox::proxy::enabled() {
+                        command.arg(proxy_switch::VPN_WINDOW);
+                    }
+                    let _ = command.spawn();
+                }
+            }
+            NewPrivateWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    command.arg("--private-window");
+                    if silentfox::proxy::enabled() {
+                        command.arg(proxy_switch::VPN_WINDOW);
+                    }
+                    let _ = command.spawn();
+                }
+            }
+            Print => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(15);
+                }
+            }
+            ZoomReset => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(14);
+                }
+            }
         }
     }
     fn open_find_bar(&self) {
@@ -1401,6 +1453,7 @@ impl Browser {
         let _ = web.find_start(
             &query,
             self.find_bar.case_sensitive.get(),
+            self.find_bar.whole_words.get(),
             self.find_bar.highlight_all.get(),
         );
     }
@@ -4212,6 +4265,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 ),
                             ),
                             (
+                                &a.find_bar.whole_word,
+                                chrome::Face::PillToggle(
+                                    "Whole words",
+                                    a.find_bar.whole_words.get(),
+                                ),
+                            ),
+                            (
                                 &a.find_bar.highlight,
                                 chrome::Face::PillToggle(
                                     "Highlight all",
@@ -4611,6 +4671,19 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     a.find_bar.input.set_focus();
                     unsafe {
                         if let Some(h) = a.find_bar.match_case.handle.hwnd() {
+                            InvalidateRect(h as _, ptr::null(), 0);
+                        }
+                    }
+                    a.redraw();
+                }
+                OnButtonClick if handle == a.find_bar.whole_word => {
+                    a.find_bar
+                        .whole_words
+                        .set(!a.find_bar.whole_words.get());
+                    a.run_find();
+                    a.find_bar.input.set_focus();
+                    unsafe {
+                        if let Some(h) = a.find_bar.whole_word.handle.hwnd() {
                             InvalidateRect(h as _, ptr::null(), 0);
                         }
                     }
@@ -5151,6 +5224,17 @@ fn run() -> Result<(), nwg::NwgError> {
                         app.open_link_tab(url, false);
                         continue;
                     }
+                    let folder = app
+                        .bookmark_folders
+                        .borrow()
+                        .iter()
+                        .find_map(|(name, button)| {
+                            (button.handle.hwnd() == Some(msg.hwnd as _)).then(|| name.clone())
+                        });
+                    if let Some(name) = folder {
+                        app.open_toolbar_folder_tabs(&name);
+                        continue;
+                    }
                     if app.surface.screen.get() == Screen::Home {
                         let shortcut = app
                             .surface
@@ -5217,6 +5301,31 @@ fn run() -> Result<(), nwg::NwgError> {
                 let modifiers = shortcuts::modifiers();
                 if address_edit && key == 0x41 && GetKeyState(VK_CONTROL as i32) < 0 {
                     SendMessageW(msg.hwnd, 0x00b1, 0, -1);
+                    continue;
+                }
+                // Firefox tab-jump shortcuts: Ctrl+1..8 jump to tab N, Ctrl+9 jumps to last tab.
+                if modifiers == 1 && (0x31..=0x39).contains(&key) {
+                    if msg.lParam & (1 << 30) == 0 {
+                        let count = app.tabs.borrow().len();
+                        if count > 0 {
+                            let target = if key == 0x39 {
+                                count - 1
+                            } else {
+                                ((key - 0x31) as usize).min(count - 1)
+                            };
+                            app.switch_tab(target);
+                        }
+                    }
+                    continue;
+                }
+                // Firefox zoom shortcuts: Ctrl+= (zoom in) and Ctrl+- (zoom out).
+                if modifiers == 1 && matches!(key, 0xbb | 0x6b | 0xbd | 0x6d) {
+                    if msg.lParam & (1 << 30) == 0 {
+                        if let Some(w) = app.current_web() {
+                            let id = if matches!(key, 0xbb | 0x6b) { 12 } else { 13 };
+                            let _ = w.menu_action(id);
+                        }
+                    }
                     continue;
                 }
                 let action = app.prefs.borrow().keyboard.action(key, modifiers);

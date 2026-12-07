@@ -474,6 +474,24 @@ pub fn change(
         }
     })
 }
+pub fn rename_toolbar_folder(
+    folder: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        for item in items.iter_mut() {
+            if item.toolbar_folder() == Some(old_name) && item.folders.len() >= 2 {
+                item.folders[1] = new_name.to_string();
+            }
+        }
+    })
+}
+pub fn delete_toolbar_folder(folder: &Path, name: &str) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        items.retain(|item| item.toolbar_folder() != Some(name));
+    })
+}
 pub fn update_default_title(
     folder: &Path,
     pending: &Bookmark,

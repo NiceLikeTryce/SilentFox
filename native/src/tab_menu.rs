@@ -22,6 +22,14 @@ impl Browser {
         } else {
             (coords as i16 as i32, (coords >> 16) as i16 as i32)
         };
+        let tab_url = web
+            .as_ref()
+            .and_then(|w| url::Url::parse(&w.state().0).ok())
+            .or_else(|| {
+                let tabs = self.tabs.borrow();
+                tabs.get(index)
+                    .and_then(|t| t.state.history.get(t.state.position).cloned())
+            });
         let mute = web.as_ref().and_then(|web| web.muted());
         let options = [
             (1, "New Tab".into(), idle),
@@ -36,11 +44,14 @@ impl Browser {
                 .into(),
                 mute.is_some(),
             ),
+            (9, "Duplicate Tab".into(), idle && tab_url.is_some()),
             (0, String::new(), false),
             (4, "Move Tab to Start".into(), idle && index > 0),
             (5, "Move Tab to End".into(), idle && index + 1 < count),
             (0, String::new(), false),
             (6, "Close Tab".into(), idle),
+            (10, "Close Tabs to Right".into(), idle && index + 1 < count),
+            (11, "Close Tabs to Left".into(), idle && index > 0),
             (7, "Close Other Tabs".into(), idle && count > 1),
             (
                 8,
@@ -68,6 +79,11 @@ impl Browser {
                     }
                 }
             }
+            9 => {
+                if let Some(url) = tab_url {
+                    self.open_link_tab(url, true);
+                }
+            }
             action @ (4 | 5) => {
                 let to = if action == 4 { 0 } else { count - 1 };
                 let active = self.active.get();
@@ -87,6 +103,27 @@ impl Browser {
                 self.refresh_tab_strip();
             }
             6 => self.close_at(index),
+            10 => {
+                if self.active.get() > index {
+                    self.select_tab(index);
+                }
+                for tab in ((index + 1)..count).rev() {
+                    self.record_closed_tab(tab);
+                }
+                self.refresh_tab_strip();
+            }
+            11 => {
+                let active = self.active.get();
+                if active < index {
+                    self.select_tab(index);
+                }
+                for tab in (0..index).rev() {
+                    self.record_closed_tab(tab);
+                }
+                let new_active = active.saturating_sub(index);
+                self.active.set(new_active);
+                self.refresh_tab_strip();
+            }
             7 => {
                 if self.active.get() != index {
                     self.select_tab(index);

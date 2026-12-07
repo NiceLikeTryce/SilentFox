@@ -31,6 +31,7 @@ pub fn format_match_status(active: i32, total: i32, has_query: bool) -> String {
 pub struct FindBar {
     open: Cell<bool>,
     pub case_sensitive: Cell<bool>,
+    pub whole_words: Cell<bool>,
     pub highlight_all: Cell<bool>,
     status_text: RefCell<String>,
     input_box: Cell<RECT>,
@@ -39,6 +40,7 @@ pub struct FindBar {
     pub prev: nwg::Button,
     pub next: nwg::Button,
     pub match_case: nwg::Button,
+    pub whole_word: nwg::Button,
     pub highlight: nwg::Button,
     pub close: nwg::Button,
 }
@@ -56,12 +58,14 @@ impl FindBar {
         let prev = chrome::button(window, "\u{25B2}")?;
         let next = chrome::button(window, "\u{25BC}")?;
         let match_case = chrome::button(window, "Match case")?;
+        let whole_word = chrome::button(window, "Whole words")?;
         let highlight = chrome::button(window, "Highlight all")?;
         let close = chrome::button(window, "\u{2715}")?;
 
         let bar = Self {
             open: Cell::new(false),
             case_sensitive: Cell::new(false),
+            whole_words: Cell::new(false),
             highlight_all: Cell::new(true),
             status_text: RefCell::new(String::new()),
             input_box: Cell::new(RECT {
@@ -80,6 +84,7 @@ impl FindBar {
             prev,
             next,
             match_case,
+            whole_word,
             highlight,
             close,
         };
@@ -116,6 +121,7 @@ impl FindBar {
         self.prev.set_visible(visible);
         self.next.set_visible(visible);
         self.match_case.set_visible(visible);
+        self.whole_word.set_visible(visible);
         self.highlight.set_visible(visible);
         self.close.set_visible(visible);
     }
@@ -158,6 +164,9 @@ impl FindBar {
         self.match_case.set_position(x, row_y + 1);
         self.match_case.set_size(94, 30);
         x += 100;
+        self.whole_word.set_position(x, row_y + 1);
+        self.whole_word.set_size(104, 30);
+        x += 110;
         self.highlight.set_position(x, row_y + 1);
         self.highlight.set_size(104, 30);
         x += 114;
@@ -259,6 +268,7 @@ impl FindBar {
                 self.prev.handle.hwnd(),
                 self.next.handle.hwnd(),
                 self.match_case.handle.hwnd(),
+                self.whole_word.handle.hwnd(),
                 self.highlight.handle.hwnd(),
                 self.close.handle.hwnd(),
             ]
