@@ -3851,6 +3851,19 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.maximize_restore();
                         Some(0)
                     }
+                    WM_SETTEXT | WM_SETICON => {
+                        // Keep WS_CAPTION for native Aero Snap, but hide it briefly during
+                        // DefWindowProcW so Windows never paints a classic title bar over tabs.
+                        let style = GetWindowLongW(raw as _, GWL_STYLE);
+                        if style & WS_CAPTION as i32 != 0 {
+                            SetWindowLongW(raw as _, GWL_STYLE, style & !(WS_CAPTION as i32));
+                            let res = DefWindowProcW(raw as _, msg, w, l);
+                            SetWindowLongW(raw as _, GWL_STYLE, style);
+                            Some(res)
+                        } else {
+                            None
+                        }
+                    }
                     WM_NCACTIVATE => Some(DefWindowProcW(raw as _, msg, w, -1)),
                     WM_NCPAINT if private_window() && a.fullscreen.get().is_none() => {
                         if !drag_pacer.is_moving() {
