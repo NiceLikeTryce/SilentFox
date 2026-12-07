@@ -2989,9 +2989,23 @@ unsafe fn popup_ex(
     let palette = crate::theme::current();
     let color = if settings { settings_palette().toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
     let background = CreateSolidBrush(color);
+    let mut fmask = MIM_BACKGROUND;
+    let mut cy_max = 0u32;
+    if anchor != 0 {
+        let mon = MonitorFromPoint(POINT { x: point.0, y: point.1 }, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if mon != 0 && GetMonitorInfoW(mon, &mut mi) != 0 {
+            let below = (mi.rcWork.bottom - point.1 - 12).max(260);
+            let work_h = (mi.rcWork.bottom - mi.rcWork.top - 16).max(260);
+            cy_max = below.min(work_h) as u32;
+            fmask |= MIM_MAXHEIGHT;
+        }
+    }
     let info = MENUINFO {
         cbSize: std::mem::size_of::<MENUINFO>() as _,
-        fMask: MIM_BACKGROUND,
+        fMask: fmask,
+        cyMax: cy_max,
         hbrBack: background,
         ..zeroed()
     };

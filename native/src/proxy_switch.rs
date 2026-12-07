@@ -69,6 +69,8 @@ pub(super) struct SavedWindow {
     placement: Option<window_state::WindowState>,
     tabs: Vec<String>,
     active: usize,
+    #[serde(default)]
+    pinned: Vec<bool>,
 }
 
 fn directory() -> io::Result<PathBuf> {
@@ -269,7 +271,8 @@ impl SavedWindow {
                 .or_else(|| url_drop::parse(&tab.state.address))
                 .map_or_else(String::new, |url| url.to_string())
         }).collect();
-        Self { placement, tabs, active: app.active.get() }
+        let pinned = app.tabs.borrow().iter().map(|tab| tab.pinned).collect();
+        Self { placement, tabs, active: app.active.get(), pinned }
     }
 
     pub fn valid(&self) -> bool {
@@ -289,12 +292,15 @@ impl SavedWindow {
         {
             app.window.set_visible(true);
         }
+        let pinned_flags = self.pinned;
+        let has_pinned = pinned_flags.iter().any(|&p| p);
         for (index, url) in self.tabs.into_iter().enumerate() {
             if index != 0 && app.append_tab(Screen::Home).is_err() {
                 break;
             }
             let mut tabs = app.tabs.borrow_mut();
             let tab = &mut tabs[index];
+            tab.pinned = pinned_flags.get(index).copied().unwrap_or(false);
             tab.state.title = browser_name().into();
             let (screen, manager, label) = match url.as_str() {
                 "about:preferences" => (Screen::Settings, false, "Settings"),
@@ -326,6 +332,9 @@ impl SavedWindow {
             if let Some(url) = first {
                 app.queue_web_at(0, Destination::Address(url));
             }
+        }
+        if has_pinned {
+            app.refresh_tab_strip();
         }
     }
 }

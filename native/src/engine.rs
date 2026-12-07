@@ -46,6 +46,7 @@ pub struct DownloadInfo {
     pub received: i64,
     pub total: i64,
     pub state: DownloadState,
+    pub paused: bool,
     pub operation: Option<ICoreWebView2DownloadOperation>,
 }
 
@@ -1160,6 +1161,7 @@ impl Tab {
                         received,
                         total,
                         state: DownloadState::InProgress,
+                        paused: false,
                         operation: Some(op.clone()),
                     };
                     dl_events.borrow().post(Event::Download(info.clone()));
@@ -1190,18 +1192,28 @@ impl Tab {
                                 let _ = op.State(&mut st);
                                 let mut rec = 0i64;
                                 let mut tot = 0i64;
+                                let mut can_resume = BOOL(0);
                                 let _ = op.BytesReceived(&mut rec);
                                 let _ = op.TotalBytesToReceive(&mut tot);
+                                let _ = op.CanResume(&mut can_resume);
                                 let mut updated = info_state.clone();
                                 updated.received = rec;
                                 updated.total = tot;
-                                updated.state = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                                    DownloadState::Completed
+                                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                    updated.state = DownloadState::Completed;
+                                    updated.paused = false;
+                                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                    && can_resume.as_bool()
+                                {
+                                    updated.state = DownloadState::InProgress;
+                                    updated.paused = true;
                                 } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                    DownloadState::Interrupted
+                                    updated.state = DownloadState::Interrupted;
+                                    updated.paused = false;
                                 } else {
-                                    DownloadState::InProgress
-                                };
+                                    updated.state = DownloadState::InProgress;
+                                    updated.paused = false;
+                                }
                                 ev_state.borrow().post(Event::Download(updated));
                             }
                             Ok(())
@@ -1808,7 +1820,13 @@ impl Tab {
         }
     }
 
-    pub(super) fn clear_data(&self, history: bool, cookies: bool, cache: bool) -> Result<(), String> {
+    pub(super) fn clear_data(
+        &self,
+        history: bool,
+        cookies: bool,
+        cache: bool,
+        since_epoch_secs: Option<f64>,
+    ) -> Result<(), String> {
         let profile = result(self.core.cast::<ICoreWebView2_13>()
             .and_then(|core| unsafe { core.Profile() })
             .and_then(|profile| profile.cast::<ICoreWebView2Profile2>()))?;
@@ -1816,10 +1834,26 @@ impl Tab {
         if history { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0; }
         if cookies { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0; }
         if cache { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0; }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
         ClearBrowsingDataCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| unsafe {
-                profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(flags), &handler)
-                    .map_err(webview2_com::Error::WindowsError)
+                if let Some(start) = since_epoch_secs {
+                    profile
+                        .ClearBrowsingDataInTimeRange(
+                            COREWEBVIEW2_BROWSING_DATA_KINDS(flags),
+                            start,
+                            now_secs,
+                            &handler,
+                        )
+                        .map_err(webview2_com::Error::WindowsError)
+                } else {
+                    profile
+                        .ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(flags), &handler)
+                        .map_err(webview2_com::Error::WindowsError)
+                }
             }),
             Box::new(|status| status),
         ).map_err(|error| error.to_string())
@@ -1969,6 +2003,21 @@ impl Tab {
     pub fn step(&self, d: isize) {
         self.http.borrow_mut().step = Some(d);
         if self.perform_step(d).is_err() {
+            self.http.borrow_mut().step = None;
+        }
+    }
+    pub fn hard_reload(&self) {
+        self.http.borrow_mut().step = Some(0);
+        let ok = unsafe {
+            self.core
+                .CallDevToolsProtocolMethod(
+                    &HSTRING::from("Page.reload"),
+                    &HSTRING::from("{\"ignoreCache\":true}"),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                )
+                .is_ok()
+        };
+        if !ok && unsafe { self.core.Reload() }.is_err() {
             self.http.borrow_mut().step = None;
         }
     }

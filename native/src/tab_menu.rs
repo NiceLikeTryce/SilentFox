@@ -14,7 +14,14 @@ impl Browser {
         let count = tabs.len();
         let web = tabs[index].web.clone();
         let pinned = tabs[index].pinned;
+        let pinned_count = tabs.iter().filter(|t| t.pinned).count();
         drop(tabs);
+        let group_start = if pinned { 0 } else { pinned_count };
+        let group_end = if pinned {
+            pinned_count.saturating_sub(1)
+        } else {
+            count.saturating_sub(1)
+        };
         let idle = !self.busy.get();
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
         let point = if coords == -1 {
@@ -52,8 +59,8 @@ impl Browser {
                 idle,
             ),
             (0, String::new(), false),
-            (4, "Move Tab to Start".into(), idle && index > 0),
-            (5, "Move Tab to End".into(), idle && index + 1 < count),
+            (4, "Move Tab to Start".into(), idle && index > group_start),
+            (5, "Move Tab to End".into(), idle && index < group_end),
             (0, String::new(), false),
             (6, "Close Tab".into(), idle),
             (10, "Close Tabs to Right".into(), idle && index + 1 < count),
@@ -109,10 +116,11 @@ impl Browser {
                     active
                 });
                 drop(tabs);
+                crate::recovery::changed();
                 self.refresh_tab_strip();
             }
             action @ (4 | 5) => {
-                let to = if action == 4 { 0 } else { count - 1 };
+                let to = if action == 4 { group_start } else { group_end };
                 let active = self.active.get();
                 let mut tabs = self.tabs.borrow_mut();
                 let tab = tabs.remove(index);

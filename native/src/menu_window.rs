@@ -38,16 +38,6 @@ thread_local! {
     static ACTIVE: RefCell<Option<MenuStyle>> = const { RefCell::new(None) };
 }
 
-pub unsafe fn track(
-    owner: HWND,
-    anchor: HWND,
-    menus: Vec<HMENU>,
-    color: u32,
-    show: impl FnOnce() -> i32,
-) -> i32 {
-    track_ex(owner, anchor, menus, color, false, show).0
-}
-
 pub unsafe fn track_ex(
     owner: HWND,
     anchor: HWND,
@@ -541,7 +531,7 @@ mod tests {
             OPAQUE.set(false);
             FRAME_CLIPPED.set(false);
             assert_ne!(SetTimer(owner, 1, 40, Some(open_cascade)), 0);
-            let selected = track(owner, 0, vec![menu, submenu], color, || {
+            let selected = track_ex(owner, 0, vec![menu, submenu], color, false, || {
                 TrackPopupMenu(
                     menu,
                     TPM_RETURNCMD | TPM_NOANIMATION,
@@ -551,7 +541,8 @@ mod tests {
                     owner,
                     ptr::null(),
                 )
-            });
+            })
+            .0;
             KillTimer(owner, 1);
             DestroyMenu(menu);
             DestroyWindow(owner);

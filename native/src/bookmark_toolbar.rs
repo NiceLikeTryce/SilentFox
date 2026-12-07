@@ -76,20 +76,7 @@ impl Browser {
 
         let mut items = Vec::new();
         if mark.is_some() {
-            if let Some(ref fname) = folder {
-            let has_items = self
-                .saved
-                .borrow()
-                .iter()
-                .any(|item| item.toolbar_folder() == Some(fname.as_str()));
             items.extend([
-                (17, "Open All in Tabs".into(), !self.busy.get() && has_items),
-                (18, "Rename Folder…".into(), true),
-                (19, "Delete Folder".into(), true),
-                (0, String::new(), false),
-            ]);
-        }
-        items.extend([
                 (10, "Open".into(), !self.busy.get()),
                 (11, "Open in New Tab".into(), !self.busy.get()),
                 (12, "Open in New Window".into(), true),

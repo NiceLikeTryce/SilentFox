@@ -36,9 +36,14 @@ pub enum Action {
     Print,
     ZoomReset,
     ClearData,
+    SavePage,
+    MuteTab,
+    HardReload,
+    Home,
+    DevTools,
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 25] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 30] = [
     (Action::Address, "Focus the address bar", &["Ctrl+L", "Alt+D", "F6"]),
     (Action::NewTab, "New tab", &["Ctrl+T"]),
     (Action::CloseTab, "Close tab", &["Ctrl+W"]),
@@ -76,6 +81,15 @@ pub const ACTIONS: [(Action, &str, &[&str]); 25] = [
     (Action::Print, "Print page", &["Ctrl+P"]),
     (Action::ZoomReset, "Actual size (reset zoom)", &["Ctrl+0"]),
     (Action::ClearData, "Clear browsing data", &["Ctrl+Shift+Delete"]),
+    (Action::SavePage, "Save page as", &["Ctrl+S"]),
+    (Action::MuteTab, "Mute or unmute tab", &["Ctrl+M"]),
+    (
+        Action::HardReload,
+        "Reload page (override cache)",
+        &["Ctrl+Shift+R", "Ctrl+F5"],
+    ),
+    (Action::Home, "Go to home page", &["Alt+Home"]),
+    (Action::DevTools, "Web developer tools", &["F12", "Ctrl+Shift+I"]),
 ];
 
 const CTRL: u8 = 1;
@@ -106,6 +120,7 @@ impl Key {
             "TAB" => 9,
             "PAGEUP" => 0x21,
             "PAGEDOWN" => 0x22,
+            "HOME" => 0x24,
             "LEFT" => 0x25,
             "UP" => 0x26,
             "RIGHT" => 0x27,
@@ -144,6 +159,7 @@ impl Key {
             9 => "Tab".into(),
             0x21 => "PageUp".into(),
             0x22 => "PageDown".into(),
+            0x24 => "Home".into(),
             0x25 => "Left".into(),
             0x26 => "Up".into(),
             0x27 => "Right".into(),

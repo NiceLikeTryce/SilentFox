@@ -62,7 +62,7 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
-pub fn format_progress(received: i64, total: i64, state: DownloadState) -> String {
+pub fn format_progress(received: i64, total: i64, state: DownloadState, paused: bool) -> String {
     match state {
         DownloadState::Completed => {
             if total > 0 {
@@ -75,8 +75,11 @@ pub fn format_progress(received: i64, total: i64, state: DownloadState) -> Strin
         }
         DownloadState::Interrupted => "Canceled".to_string(),
         DownloadState::InProgress => {
+            let prefix = if paused { "Paused  ·  " } else { "" };
             if total > 0 {
-                format!("{} of {}", format_bytes(received), format_bytes(total))
+                format!("{prefix}{} of {}", format_bytes(received), format_bytes(total))
+            } else if paused {
+                format!("Paused  ·  {}", format_bytes(received))
             } else {
                 format!("Downloading  ·  {}", format_bytes(received))
             }
@@ -345,9 +348,18 @@ unsafe extern "system" fn popup_wndproc(
                 let item = state.items.borrow().get(row).cloned();
                 if let Some(item) = item {
                     let action_hit = x >= POPUP_WIDTH - 76;
-                    if action_hit && item.state == DownloadState::InProgress {
+                    let pause_hit = (POPUP_WIDTH - 140..POPUP_WIDTH - 76).contains(&x);
+                    if item.state == DownloadState::InProgress && action_hit {
                         if let Some(op) = &item.operation {
                             let _ = op.Cancel();
+                        }
+                    } else if item.state == DownloadState::InProgress && pause_hit {
+                        if let Some(op) = &item.operation {
+                            if item.paused {
+                                let _ = op.Resume();
+                            } else {
+                                let _ = op.Pause();
+                            }
                         }
                     } else if action_hit
                         && item.state == DownloadState::Interrupted
@@ -451,12 +463,17 @@ unsafe extern "system" fn popup_wndproc(
                         SelectObject(dc, old_b);
                         DeleteObject(hover_bg as _);
                     }
+                    let text_right = if item.state == DownloadState::InProgress {
+                        rect.right - 144
+                    } else {
+                        rect.right - 82
+                    };
                     SelectObject(dc, title_font as _);
                     SetTextColor(dc, palette.panel_ink);
                     let mut name_rect = RECT {
                         left: 14,
                         top: top + 7,
-                        right: rect.right - 82,
+                        right: text_right,
                         bottom: top + 27,
                     };
                     let mut name_w = chrome::wide(&item.filename);
@@ -470,11 +487,12 @@ unsafe extern "system" fn popup_wndproc(
 
                     SelectObject(dc, body_font as _);
                     SetTextColor(dc, palette.ink);
-                    let sub_text = format_progress(item.received, item.total, item.state);
+                    let sub_text =
+                        format_progress(item.received, item.total, item.state, item.paused);
                     let mut sub_rect = RECT {
                         left: 14,
                         top: top + 28,
-                        right: rect.right - 82,
+                        right: text_right,
                         bottom: top + 46,
                     };
                     let mut sub_w = chrome::wide(&sub_text);
@@ -485,6 +503,24 @@ unsafe extern "system" fn popup_wndproc(
                         &mut sub_rect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
+
+                    if item.state == DownloadState::InProgress {
+                        let pause_label = if item.paused { "Resume" } else { "Pause" };
+                        let mut pause_rect = RECT {
+                            left: rect.right - 138,
+                            top: top + 14,
+                            right: rect.right - 78,
+                            bottom: top + 42,
+                        };
+                        let mut pause_w = chrome::wide(pause_label);
+                        DrawTextW(
+                            dc,
+                            pause_w.as_mut_ptr(),
+                            -1,
+                            &mut pause_rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
 
                     let action_label = match item.state {
                         DownloadState::InProgress => "Cancel",
@@ -569,15 +605,19 @@ mod tests {
     fn progress_formats_in_progress_completed_and_canceled() {
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(
-            format_progress(524_288, 1_048_576, DownloadState::InProgress),
+            format_progress(524_288, 1_048_576, DownloadState::InProgress, false),
             "512 KB of 1.0 MB"
         );
         assert_eq!(
-            format_progress(1_048_576, 1_048_576, DownloadState::Completed),
+            format_progress(524_288, 1_048_576, DownloadState::InProgress, true),
+            "Paused  ·  512 KB of 1.0 MB"
+        );
+        assert_eq!(
+            format_progress(1_048_576, 1_048_576, DownloadState::Completed, false),
             "Completed  ·  1.0 MB"
         );
         assert_eq!(
-            format_progress(100, 1000, DownloadState::Interrupted),
+            format_progress(100, 1000, DownloadState::Interrupted, false),
             "Canceled"
         );
     }

@@ -1371,7 +1371,16 @@ impl Browser {
                 self.refresh_address_suggestions(false, true);
             }
             NewTab => self.add_tab(),
-            CloseTab => self.close_active_tab(),
+            CloseTab => {
+                let is_pinned = self
+                    .tabs
+                    .borrow()
+                    .get(self.active.get())
+                    .is_some_and(|t| t.pinned);
+                if !is_pinned {
+                    self.close_active_tab();
+                }
+            }
             ReopenTab => self.reopen_tab(),
             NextTab | PreviousTab => {
                 let count = self.tabs.borrow().len();
@@ -1443,6 +1452,47 @@ impl Browser {
                 }
             }
             ClearData => self.clear_data(),
+            SavePage => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(18);
+                }
+            }
+            MuteTab => {
+                let index = self.active.get();
+                if let Some(w) = self.current_web() {
+                    if let Some(muted) = w.muted() {
+                        w.set_muted(!muted);
+                        if let Some(tab) = self.tabs.borrow().get(index) {
+                            chrome::invalidate_tab(&tab.button);
+                        }
+                    }
+                }
+            }
+            HardReload => {
+                if let Some(w) = self.current_web() {
+                    w.hard_reload();
+                } else {
+                    self.history_step(0);
+                }
+            }
+            Home => {
+                let home = self
+                    .prefs
+                    .borrow()
+                    .home_url
+                    .as_deref()
+                    .and_then(url_drop::parse);
+                if let Some(url) = home {
+                    self.navigate(url, None, false);
+                } else if !self.address.text().is_empty() {
+                    self.add_tab();
+                }
+            }
+            DevTools => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(20);
+                }
+            }
         }
     }
     fn open_find_bar(&self) {
@@ -2542,10 +2592,11 @@ impl Browser {
         let history = selection.history;
         let site_data = selection.cookies;
         let cache = selection.cache;
+        let since = selection.range.since_epoch_secs();
         let web = self.current_web().or_else(|| self.tabs.borrow().iter().find_map(|tab| tab.web.clone()))
             .or_else(|| self.warm_web.borrow().clone());
         if let Some(web) = web {
-            if let Err(error) = web.clear_data(history, site_data, cache) {
+            if let Err(error) = web.clear_data(history, site_data, cache, since) {
                 dialogs::info(&self.window, "Clear browsing data", &error);
                 return;
             }
@@ -2555,18 +2606,28 @@ impl Browser {
         }
         if history {
             if let Some(db) = &self.history_db {
-                if let Err(error) = db.execute("DELETE FROM visits", []) {
+                let db_result = if let Some(start_secs) = since {
+                    db.execute(
+                        "DELETE FROM visits WHERE visited >= ?1",
+                        rusqlite::params![(start_secs * 1000.0) as i64],
+                    )
+                } else {
+                    db.execute("DELETE FROM visits", [])
+                };
+                if let Err(error) = db_result {
                     dialogs::info(&self.window, "Clear browsing data", &error.to_string());
                     return;
                 }
             }
-            self.recent.borrow_mut().clear();
-            self.recent_titles.borrow_mut().clear();
-            if !private_window() {
-                self.edit_pref(|p| {
-                    p.address_choices.clear();
-                    p.address_titles.clear();
-                });
+            if since.is_none() {
+                self.recent.borrow_mut().clear();
+                self.recent_titles.borrow_mut().clear();
+                if !private_window() {
+                    self.edit_pref(|p| {
+                        p.address_choices.clear();
+                        p.address_titles.clear();
+                    });
+                }
             }
         }
         dialogs::info(&self.window, "Clear browsing data", "Selected data cleared.");
@@ -5247,7 +5308,9 @@ fn run() -> Result<(), nwg::NwgError> {
                 } else if std::mem::take(&mut middle_down) == msg.hwnd {
                     engine::drain_middle_button();
                     if let Some(i) = idx {
-                        app.close_at(i);
+                        if !app.tabs.borrow().get(i).is_some_and(|t| t.pinned) {
+                            app.close_at(i);
+                        }
                         continue;
                     }
                     let bookmark = app.bookmarks.borrow().iter().find_map(|(url, button)| {

@@ -3195,10 +3195,51 @@ pub fn choose(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearTimeRange {
+    LastHour,
+    Last24Hours,
+    Last7Days,
+    Everything,
+}
+
+impl ClearTimeRange {
+    const ALL: [Self; 4] = [
+        Self::LastHour,
+        Self::Last24Hours,
+        Self::Last7Days,
+        Self::Everything,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LastHour => "Last hour",
+            Self::Last24Hours => "Last 24 hours",
+            Self::Last7Days => "Last 7 days",
+            Self::Everything => "Everything",
+        }
+    }
+
+    pub fn since_epoch_secs(self) -> Option<f64> {
+        let span = match self {
+            Self::LastHour => 3600.0,
+            Self::Last24Hours => 86_400.0,
+            Self::Last7Days => 7.0 * 86_400.0,
+            Self::Everything => return None,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        Some((now - span).max(0.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClearDataSelection {
     pub history: bool,
     pub cookies: bool,
     pub cache: bool,
+    pub range: ClearTimeRange,
 }
 
 pub fn clear_browsing_data(
@@ -3226,9 +3267,10 @@ pub fn clear_browsing_data(
         ),
     ];
     const WIDTH: u32 = 472;
-    const HEIGHT: u32 = 386;
+    const HEIGHT: u32 = 430;
     const MARGIN: i32 = 20;
-    const CARD_TOP: i32 = 42;
+    const RANGE_TOP: i32 = 40;
+    const CARD_TOP: i32 = 84;
     const CARD_HEIGHT: i32 = 64;
     const CARD_GAP: i32 = 10;
 
@@ -3239,6 +3281,9 @@ pub fn clear_browsing_data(
     let (client_w, client_h) = w.size();
     let card_w = (client_w as i32 - MARGIN * 2).max(200) as u32;
     let footer_y = (client_h as i32 - 46).max(CARD_TOP + CARD_HEIGHT * 3 + CARD_GAP * 2 + 42);
+
+    let range_btn = button(&w, "Time range: Everything  ▾", MARGIN, RANGE_TOP)?;
+    range_btn.set_size(card_w, 32);
 
     let mut cards = Vec::with_capacity(OPTIONS.len());
     let mut card_hwnds = [0isize; 3];
@@ -3265,6 +3310,7 @@ pub fn clear_browsing_data(
     let primary = clear.handle.hwnd().unwrap() as isize;
     let win_hwnd = w.handle.hwnd().unwrap() as isize;
     let state = Rc::new(Cell::new([true, false, true]));
+    let range_state = Rc::new(Cell::new(ClearTimeRange::Everything));
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
 
@@ -3492,8 +3538,10 @@ pub fn clear_browsing_data(
     let d = done.clone();
     let r = result.clone();
     let click_state = state.clone();
+    let click_range = range_state.clone();
     let clear_hwnd = primary;
     let toggle_hwnd = toggle_all.handle.hwnd().unwrap() as isize;
+    let range_hwnd = range_btn.handle.hwnd().unwrap() as isize;
     let handler = nwg::full_bind_event_handler(&w.handle, move |ev, _, control| {
         let repaint = |hwnd: isize| unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -3510,6 +3558,28 @@ pub fn clear_browsing_data(
         match ev {
             nwg::Event::OnWindowClose => d.set(true),
             nwg::Event::OnButtonClick if control == cancel => d.set(true),
+            nwg::Event::OnButtonClick if control == range_btn => {
+                let current = click_range.get();
+                let menu_items: Vec<(usize, String, bool)> = ClearTimeRange::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &item)| {
+                        let label = if item == current {
+                            format!("✓  {}", item.label())
+                        } else {
+                            item.label().to_string()
+                        };
+                        (i + 1, label, true)
+                    })
+                    .collect();
+                let choice = unsafe { chrome::settings_menu(range_hwnd, win_hwnd, &menu_items) };
+                if let Some(&picked) = choice.checked_sub(1).and_then(|i| ClearTimeRange::ALL.get(i))
+                {
+                    click_range.set(picked);
+                    range_btn.set_text(&format!("Time range: {}  ▾", picked.label()));
+                    repaint(range_hwnd);
+                }
+            }
             nwg::Event::OnButtonClick if control == toggle_all => {
                 let bits = click_state.get();
                 let next = if bits.iter().all(|&v| v) {
@@ -3530,6 +3600,7 @@ pub fn clear_browsing_data(
                         history: bits[0],
                         cookies: bits[1],
                         cache: bits[2],
+                        range: click_range.get(),
                     });
                     d.set(true);
                 }
@@ -3632,6 +3703,7 @@ fn clear_browsing_data_dialog_uses_rounded_modern_cards_without_search_or_listbo
             history: true,
             cookies: true,
             cache: true,
+            range: ClearTimeRange::Everything,
         })
     );
 }
