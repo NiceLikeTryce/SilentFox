@@ -710,9 +710,18 @@ impl Browser {
             &self.prefs.borrow(),
             &tiles,
         );
+        let folder_urls: Vec<String> = self
+            .saved
+            .borrow()
+            .iter()
+            .filter(|item| item.toolbar_folder().is_some())
+            .map(|item| item.url.clone())
+            .collect();
         self.home_data.load_icons(
             tiles.iter().map(|tile| tile.url.as_str()),
-            visible_sites,
+            visible_sites
+                .into_iter()
+                .chain(folder_urls.iter().map(String::as_str)),
             &self.addons.borrow(),
             self.notice.sender(),
         );

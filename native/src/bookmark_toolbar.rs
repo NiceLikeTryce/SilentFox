@@ -312,17 +312,29 @@ impl Browser {
             .filter(|item| item.toolbar_folder() == Some(name))
             .cloned()
             .collect();
-        let mut items: Vec<_> = bookmarks
+        let items: Vec<_> = bookmarks
             .iter()
             .enumerate()
             .map(|(index, item)| (index + 2, item.title.replace('&', "&&"), !self.busy.get()))
             .collect();
-        if !items.is_empty() {
-            items.push((0, String::new(), false));
+        let icons: Vec<_> = bookmarks
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (index + 2, self.home_data.cached_icon(&item.url)))
+            .collect();
+        let mut menu_items = items;
+        if !menu_items.is_empty() {
+            menu_items.push((0, String::new(), false));
         }
-        items.push((1, "Add Bookmark Here…".into(), true));
-        let choice =
-            unsafe { chrome::menu(anchor, self.window.handle.hwnd().unwrap() as isize, &items) };
+        menu_items.push((1, "Add Bookmark Here…".into(), true));
+        let choice = unsafe {
+            chrome::menu_with_icons(
+                anchor,
+                self.window.handle.hwnd().unwrap() as isize,
+                &menu_items,
+                icons,
+            )
+        };
         if choice == 1 {
             self.edit_toolbar_bookmark(None, Some(name));
         } else if let Some(item) = choice.checked_sub(2).and_then(|index| bookmarks.get(index)) {

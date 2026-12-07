@@ -2792,6 +2792,10 @@ unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, det
 }
 const MENU_TAG: usize = 0x436f7665;
 const SETTINGS_MENU_TAG: usize = MENU_TAG + 8;
+type MenuIconEntry = (usize, Option<std::rc::Rc<crate::home_page::Bitmap>>);
+thread_local! {
+    static MENU_ICONS: std::cell::RefCell<Vec<MenuIconEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 const MENU_GROUPS: [(&str, &[usize]); 4] = [
     ("Bookmarks", &[9, 10]),
     ("Extensions", &[3, 5, 6]),
@@ -2862,7 +2866,34 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, palette.panel_ink);
         let mut r = item.rcItem;
-        r.left += if settings { 12 } else { 15 };
+        let has_icons = MENU_ICONS.with(|icons| !icons.borrow().is_empty());
+        if has_icons && item.itemData == MENU_TAG {
+            let side = ((r.bottom - r.top) - 14).clamp(14, 18);
+            let top = (r.top + r.bottom - side) / 2;
+            let icon_rect = RECT {
+                left: r.left + 12,
+                top,
+                right: r.left + 12 + side,
+                bottom: top + side,
+            };
+            MENU_ICONS.with(|icons| {
+                if let Some((_, entry)) = icons
+                    .borrow()
+                    .iter()
+                    .find(|(id, _)| *id == item.itemID as usize)
+                {
+                    let painted = entry
+                        .as_ref()
+                        .is_some_and(|bmp| bmp.paint_bookmark_icon(dc, icon_rect));
+                    if !painted {
+                        crate::icons::Icon::Globe.paint(dc, icon_rect, palette.panel_ink);
+                    }
+                }
+            });
+            r.left += 12 + side + 8;
+        } else {
+            r.left += if settings { 12 } else { 15 };
+        }
         r.right -= 10;
         DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         RestoreDC(dc, saved);
@@ -2871,6 +2902,19 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
 }
 pub unsafe fn menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
     anchored_menu(anchor, owner, items, false)
+}
+pub unsafe fn menu_with_icons(
+    anchor: isize,
+    owner: isize,
+    items: &[(usize, String, bool)],
+    icons: Vec<MenuIconEntry>,
+) -> usize {
+    let prev = MENU_ICONS.with(|slot| slot.replace(icons));
+    let choice = anchored_menu(anchor, owner, items, false);
+    MENU_ICONS.with(|slot| {
+        slot.replace(prev);
+    });
+    choice
 }
 pub unsafe fn settings_menu(anchor: HWND, owner: HWND, items: &[(usize, String, bool)]) -> usize {
     let mut rect: RECT = zeroed();
