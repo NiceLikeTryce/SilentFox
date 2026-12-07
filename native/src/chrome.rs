@@ -443,8 +443,10 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
         let h = window.handle.hwnd().unwrap() as isize;
         let on = 1i32;
         DwmSetWindowAttribute(h, 20, &on as *const _ as _, 4);
-        // Keep WS_CAPTION + WS_THICKFRAME + WS_MAXIMIZEBOX and DWM non-client rendering
-        // enabled (like Firefox on Windows 10) so native Aero Snap works on all edges.
+        // Disable DWM's own non-client frame painting so it never draws discolored bars
+        // behind the taskbar, while keeping WS_CAPTION + WS_THICKFRAME + WS_MAXIMIZEBOX
+        // so native Windows 10 Aero Snap works on all edges.
+        DwmSetWindowAttribute(h, 2, &on as *const _ as _, 4); // DWMNCRP_DISABLED
         SetWindowLongW(
             h,
             GWL_STYLE,
