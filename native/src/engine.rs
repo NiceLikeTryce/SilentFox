@@ -371,7 +371,10 @@ unsafe fn wait_for_ubo(
         (function check() {{
             if (window.silentfoxStopLoading) return;
             let ready = false;
-            try {{ ready = !!chrome.extension.getBackgroundPage()?.µBlock?.supportStats?.allReadyAfter; }} catch {{}}
+            try {{
+                const readyAfter = chrome.extension.getBackgroundPage()?.µBlock?.supportStats?.allReadyAfter;
+                ready = typeof readyAfter === "string" && readyAfter !== "?" && /\d/.test(readyAfter);
+            }} catch {{}}
             if (ready || performance.now() >= deadline) location.replace({target});
             else setTimeout(check, 40);
         }})();

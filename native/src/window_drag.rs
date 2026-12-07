@@ -35,7 +35,7 @@ pub const TITLEBAR_TIMER: usize = 0xC07E;
 
 const DEFAULT_REFRESH_HZ: u32 = 60;
 const MIN_DRAG_HZ: u32 = 30;
-const MAX_SC_MOVE_HZ: u32 = 60;
+const MAX_SC_MOVE_HZ: u32 = 120;
 const MAX_CUSTOM_DRAG_HZ: u32 = 120;
 const MAX_MEASURED_COST_US: u64 = 33_000;
 const MAX_POST_MOVE_BREATHER_US: u64 = 8_000;

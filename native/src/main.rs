@@ -3708,7 +3708,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     let last_artwork_frame = Cell::new(None);
     let minimized = Cell::new(false);
     let drag_pacer = window_drag::DragPacer::new();
-    let titlebar_drag = window_drag::TitlebarDrag::new();
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
@@ -3730,12 +3729,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         drag_pacer.on_flush_timer(raw as _);
                         Some(0)
                     }
-                    WM_TIMER if w == window_drag::TITLEBAR_TIMER => {
-                        if titlebar_drag.on_timer(raw as _) == Some(true) {
-                            finish_drag_ui();
-                        }
-                        Some(0)
-                    }
                     WM_TIMER if w == manager::SWITCH_TIMER => {
                         a.panel.tick(raw as _);
                         Some(0)
@@ -3745,7 +3738,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(0)
                     }
                     WM_TIMER if w == VIDEO_FOCUS_TIMER => {
-                        if !drag_pacer.is_active() && !titlebar_drag.is_dragging() {
+                        if !drag_pacer.is_active() {
                             a.probe_video_focus();
                         }
                         Some(0)
@@ -3767,7 +3760,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         Some(0)
                     }
                     WM_TIMER if w == theme::ARTWORK_TIMER => {
-                        if drag_pacer.is_active() || titlebar_drag.is_dragging() {
+                        if drag_pacer.is_active() {
                             return Some(0);
                         }
                         let hwnd = raw as isize;
@@ -3854,71 +3847,44 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         Some(HTCLIENT as isize)
                     }
-                    WM_NCLBUTTONDOWN
-                        if w == HTCAPTION as usize && a.fullscreen.get().is_none() =>
-                    {
-                        let point = windows_sys::Win32::Foundation::POINT {
-                            x: l as i16 as i32,
-                            y: (l >> 16) as i16 as i32,
-                        };
-                        titlebar_drag
-                            .on_nc_lbutton_down(raw as _, point)
-                            .then_some(0)
-                    }
-                    WM_MOUSEMOVE if titlebar_drag.is_captured() => {
-                        let was_dragging = titlebar_drag.is_dragging();
-                        let mut tab: RECT = zeroed();
-                        GetWindowRect(a.new_tab.handle.hwnd().unwrap() as isize, &mut tab);
-                        let mut outer: RECT = zeroed();
-                        GetWindowRect(raw as _, &mut outer);
-                        let titlebar_height = (tab.bottom - outer.top).max(32);
-                        let right_controls = (128.0 * nwg::scale_factor()).round() as i32;
-                        if titlebar_drag.on_mouse_move(raw as _, titlebar_height, right_controls)
-                            == Some(true)
-                        {
-                            finish_drag_ui();
-                        } else if !was_dragging && titlebar_drag.is_dragging() {
-                            KillTimer(raw as _, theme::ARTWORK_TIMER);
-                        }
-                        Some(0)
-                    }
-                    WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
-                        if titlebar_drag.is_captured() =>
-                    {
-                        if titlebar_drag.finish(raw as _, msg == WM_LBUTTONUP) {
-                            finish_drag_ui();
-                        }
-                        (msg == WM_LBUTTONUP).then_some(0)
-                    }
-                    WM_KEYDOWN if w == 0x1b && titlebar_drag.is_captured() => {
-                        if titlebar_drag.cancel_and_revert(raw as _) {
-                            finish_drag_ui();
-                        }
-                        Some(0)
-                    }
                     WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
-                        if titlebar_drag.finish(raw as _, false) {
-                            finish_drag_ui();
-                        }
                         a.maximize_restore();
                         Some(0)
                     }
                     WM_NCACTIVATE => Some(DefWindowProcW(raw as _, msg, w, -1)),
                     WM_NCPAINT if private_window() && a.fullscreen.get().is_none() => {
-                        if !drag_pacer.is_moving() && !titlebar_drag.is_moving() {
+                        if !drag_pacer.is_moving() {
                             chrome::paint_private_outline(raw as _, private_border_width());
                         }
                         Some(0)
                     }
                     WM_NCPAINT => Some(0),
-                    WM_NCCALCSIZE if private_window() && IsIconic(raw as _) == 0 && l != 0 => {
-                        // RECT is the first field of NCCALCSIZE_PARAMS when wParam is true.
+                    WM_NCCALCSIZE if IsIconic(raw as _) == 0 && w != 0 && l != 0 => {
+                        // Match Firefox on Windows 10: keep the full client area while clamping
+                        // maximized bounds to the monitor work area so native Aero Snap never
+                        // clips the custom titlebar off-screen.
                         let bounds = &mut *(l as *mut RECT);
-                        let width = private_border_width();
-                        if bounds.right - bounds.left > 2 * width
-                            && bounds.bottom - bounds.top > 2 * width
-                        {
-                            InflateRect(bounds, -width, -width);
+                        if IsZoomed(raw as _) != 0 {
+                            let mut monitor: MONITORINFO = zeroed();
+                            monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(
+                                MonitorFromRect(bounds, MONITOR_DEFAULTTONEAREST),
+                                &mut monitor,
+                            ) != 0
+                            {
+                                let work = monitor.rcWork;
+                                bounds.left = bounds.left.max(work.left);
+                                bounds.top = bounds.top.max(work.top);
+                                bounds.right = bounds.right.min(work.right);
+                                bounds.bottom = bounds.bottom.min(work.bottom);
+                            }
+                        } else if private_window() {
+                            let width = private_border_width();
+                            if bounds.right - bounds.left > 2 * width
+                                && bounds.bottom - bounds.top > 2 * width
+                            {
+                                InflateRect(bounds, -width, -width);
+                            }
                         }
                         Some(0)
                     }
@@ -3980,7 +3946,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         let pos = &mut *(l as *mut WINDOWPOS);
                         drag_pacer.on_pos_changing(raw as _, pos).then_some(0)
                     }
-                    WM_WINDOWPOSCHANGED if titlebar_drag.is_moving() => Some(0),
                     WM_WINDOWPOSCHANGED if drag_pacer.is_active() => {
                         drag_pacer.on_pos_changed(raw as _);
                         None

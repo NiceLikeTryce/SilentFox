@@ -443,12 +443,18 @@ pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
         let h = window.handle.hwnd().unwrap() as isize;
         let on = 1i32;
         DwmSetWindowAttribute(h, 20, &on as *const _ as _, 4);
-        // SilentFox draws its own frame. Keep DWM's non-client theme off this window.
-        DwmSetWindowAttribute(h, 2, &on as *const _ as _, 4); // DWMNCRP_DISABLED
+        // Keep WS_CAPTION + WS_THICKFRAME + WS_MAXIMIZEBOX and DWM non-client rendering
+        // enabled (like Firefox on Windows 10) so native Aero Snap works on all edges.
         SetWindowLongW(
             h,
             GWL_STYLE,
-            (GetWindowLongW(h, GWL_STYLE) & !(WS_CAPTION as i32)) | WS_CLIPCHILDREN as i32,
+            GetWindowLongW(h, GWL_STYLE)
+                | (WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_MAXIMIZEBOX
+                    | WS_MINIMIZEBOX
+                    | WS_SYSMENU
+                    | WS_CLIPCHILDREN) as i32,
         );
         SetWindowPos(
             h,
