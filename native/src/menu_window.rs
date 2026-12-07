@@ -25,10 +25,13 @@ const BORDER_COLOR: u32 = 34; // DWMWA_BORDER_COLOR
 const STAGED_MENU: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxStagedMenu");
 
 struct MenuStyle {
+    owner: HWND,
     menus: Vec<HMENU>,
     windows: Vec<HWND>,
     color: u32,
     anchor: HWND,
+    allow_middle: bool,
+    middle_choice: Option<usize>,
 }
 
 thread_local! {
@@ -42,15 +45,29 @@ pub unsafe fn track(
     color: u32,
     show: impl FnOnce() -> i32,
 ) -> i32 {
+    track_ex(owner, anchor, menus, color, false, show).0
+}
+
+pub unsafe fn track_ex(
+    owner: HWND,
+    anchor: HWND,
+    menus: Vec<HMENU>,
+    color: u32,
+    allow_middle: bool,
+    show: impl FnOnce() -> i32,
+) -> (i32, bool) {
     let previous = ACTIVE.replace(Some(MenuStyle {
+        owner,
         menus,
         windows: Vec::new(),
         color,
         anchor,
+        allow_middle,
+        middle_choice: None,
     }));
     let thread = GetWindowThreadProcessId(owner, ptr::null_mut());
     let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(find_menu), 0, thread);
-    let click_hook = if anchor != 0 {
+    let click_hook = if anchor != 0 || allow_middle {
         SetWindowsHookExW(WH_MSGFILTER, Some(close_on_anchor_click), 0, thread)
     } else {
         0
@@ -62,7 +79,9 @@ pub unsafe fn track(
     if click_hook != 0 {
         UnhookWindowsHookEx(click_hook);
     }
+    let mut middle_choice = None;
     if let Some(style) = ACTIVE.replace(previous) {
+        middle_choice = style.middle_choice;
         for window in style.windows {
             if RemoveWindowSubclass(window, Some(menu_proc), SUBCLASS) != 0 {
                 if IsWindowVisible(window) != 0 {
@@ -74,12 +93,46 @@ pub unsafe fn track(
             }
         }
     }
-    result
+    if let Some(id) = middle_choice {
+        (id as i32, true)
+    } else {
+        (result, false)
+    }
 }
 
 unsafe extern "system" fn close_on_anchor_click(code: i32, w: usize, l: isize) -> isize {
     if code == MSGF_MENU as i32 && l != 0 {
         let message = &*(l as *const MSG);
+        if matches!(message.message, WM_MBUTTONDOWN | WM_MBUTTONUP) {
+            let hit = ACTIVE.with(|active| {
+                let mut active = active.borrow_mut();
+                let style = active.as_mut()?;
+                if !style.allow_middle {
+                    return None;
+                }
+                let root = *style.menus.first()?;
+                if message.message == WM_MBUTTONDOWN {
+                    return Some(false);
+                }
+                let pos = MenuItemFromPoint(style.owner, root, message.pt);
+                if pos >= 0 {
+                    let id = GetMenuItemID(root, pos);
+                    if id != u32::MAX && id != 0 {
+                        style.middle_choice = Some(id as usize);
+                        return Some(true);
+                    }
+                }
+                None
+            });
+            match hit {
+                Some(true) => {
+                    let _ = EndMenu();
+                    return 1;
+                }
+                Some(false) => return 1,
+                None => {}
+            }
+        }
         if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             let anchor =
                 ACTIVE.with(|active| active.borrow().as_ref().map_or(0, |style| style.anchor));

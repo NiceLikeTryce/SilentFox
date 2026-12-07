@@ -13,6 +13,7 @@ impl Browser {
         };
         let count = tabs.len();
         let web = tabs[index].web.clone();
+        let pinned = tabs[index].pinned;
         drop(tabs);
         let idle = !self.busy.get();
         let mut bounds: RECT = unsafe { std::mem::zeroed() };
@@ -45,6 +46,11 @@ impl Browser {
                 mute.is_some(),
             ),
             (9, "Duplicate Tab".into(), idle && tab_url.is_some()),
+            (
+                12,
+                if pinned { "Unpin Tab" } else { "Pin Tab" }.into(),
+                idle,
+            ),
             (0, String::new(), false),
             (4, "Move Tab to Start".into(), idle && index > 0),
             (5, "Move Tab to End".into(), idle && index + 1 < count),
@@ -84,6 +90,27 @@ impl Browser {
                     self.open_link_tab(url, true);
                 }
             }
+            12 => {
+                let active = self.active.get();
+                let mut tabs = self.tabs.borrow_mut();
+                let target_pinned = !tabs[index].pinned;
+                tabs[index].pinned = target_pinned;
+                let tab = tabs.remove(index);
+                let pinned_count = tabs.iter().filter(|t| t.pinned).count();
+                let to = pinned_count;
+                tabs.insert(to, tab);
+                self.active.set(if active == index {
+                    to
+                } else if to <= active && active < index {
+                    active + 1
+                } else if index < active && active <= to {
+                    active - 1
+                } else {
+                    active
+                });
+                drop(tabs);
+                self.refresh_tab_strip();
+            }
             action @ (4 | 5) => {
                 let to = if action == 4 { 0 } else { count - 1 };
                 let active = self.active.get();
@@ -104,34 +131,62 @@ impl Browser {
             }
             6 => self.close_at(index),
             10 => {
-                if self.active.get() > index {
+                let to_close: Vec<usize> = {
+                    let tabs = self.tabs.borrow();
+                    ((index + 1)..count)
+                        .rev()
+                        .filter(|&i| !tabs[i].pinned)
+                        .collect()
+                };
+                if to_close.contains(&self.active.get()) {
                     self.select_tab(index);
                 }
-                for tab in ((index + 1)..count).rev() {
+                for tab in to_close {
                     self.record_closed_tab(tab);
                 }
                 self.refresh_tab_strip();
             }
             11 => {
                 let active = self.active.get();
-                if active < index {
+                let to_close: Vec<usize> = {
+                    let tabs = self.tabs.borrow();
+                    (0..index).rev().filter(|&i| !tabs[i].pinned).collect()
+                };
+                let closed_before_active = to_close.iter().filter(|&&i| i < active).count();
+                if to_close.contains(&active) {
                     self.select_tab(index);
                 }
-                for tab in (0..index).rev() {
+                for tab in to_close {
                     self.record_closed_tab(tab);
                 }
-                let new_active = active.saturating_sub(index);
-                self.active.set(new_active);
+                let new_active = if active < index {
+                    index.saturating_sub(closed_before_active)
+                } else {
+                    active.saturating_sub(closed_before_active)
+                };
+                let max_idx = self.tabs.borrow().len().saturating_sub(1);
+                self.active.set(new_active.min(max_idx));
                 self.refresh_tab_strip();
             }
             7 => {
-                if self.active.get() != index {
+                let to_close: Vec<usize> = {
+                    let tabs = self.tabs.borrow();
+                    (0..count)
+                        .rev()
+                        .filter(|&i| i != index && !tabs[i].pinned)
+                        .collect()
+                };
+                if to_close.contains(&self.active.get()) {
                     self.select_tab(index);
                 }
-                for tab in (0..count).rev().filter(|tab| *tab != index) {
+                let kept_before = (0..index)
+                    .filter(|i| !to_close.contains(i))
+                    .count();
+                for tab in to_close {
                     self.record_closed_tab(tab);
                 }
-                self.active.set(0);
+                let max_idx = self.tabs.borrow().len().saturating_sub(1);
+                self.active.set(kept_before.min(max_idx));
                 self.refresh_tab_strip();
             }
             8 => self.reopen_tab(),

@@ -42,6 +42,7 @@ pub struct DownloadInfo {
     pub id: u64,
     pub filename: String,
     pub path: String,
+    pub uri: String,
     pub received: i64,
     pub total: i64,
     pub state: DownloadState,
@@ -72,6 +73,7 @@ pub enum Event {
     Key(u64, crate::shortcuts::Action),
     FindMatches(u64, i32, i32),
     Download(DownloadInfo),
+    RetryDownload(String),
 }
 #[derive(Clone)]
 pub struct Events(
@@ -79,7 +81,7 @@ pub struct Events(
     pub native_windows_gui::NoticeSender,
 );
 impl Events {
-    fn post(&self, event: Event) {
+    pub fn post(&self, event: Event) {
         if self.0.send(event).is_ok() {
             self.1.notice()
         }
@@ -1137,6 +1139,7 @@ impl Tab {
                     let _ = a.SetHandled(true);
                     let op = a.DownloadOperation()?;
                     let path = text(|p| a.ResultFilePath(p));
+                    let uri = text(|p| op.Uri(p));
                     let filename = std::path::Path::new(&path)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1153,6 +1156,7 @@ impl Tab {
                         id: dl_id,
                         filename: filename.clone(),
                         path: path.clone(),
+                        uri,
                         received,
                         total,
                         state: DownloadState::InProgress,

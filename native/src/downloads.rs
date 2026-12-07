@@ -31,7 +31,7 @@ use windows_sys::Win32::{
 
 use crate::{
     chrome,
-    engine::{DownloadInfo, DownloadState},
+    engine::{DownloadInfo, DownloadState, Event, Events},
     theme,
 };
 
@@ -90,6 +90,7 @@ pub struct Downloads {
     hover: Cell<Option<(usize, bool)>>, // (row_index, is_folder_or_cancel_btn)
     hover_clear: Cell<bool>,
     has_session_download: Cell<bool>,
+    events: RefCell<Option<Events>>,
 }
 
 impl Downloads {
@@ -100,6 +101,17 @@ impl Downloads {
             hover: Cell::new(None),
             hover_clear: Cell::new(false),
             has_session_download: Cell::new(false),
+            events: RefCell::new(None),
+        }
+    }
+
+    pub fn set_events(&self, events: Events) {
+        self.events.replace(Some(events));
+    }
+
+    fn retry(&self, uri: &str) {
+        if let Some(events) = self.events.borrow().as_ref() {
+            events.post(Event::RetryDownload(uri.to_string()));
         }
     }
 
@@ -337,6 +349,13 @@ unsafe extern "system" fn popup_wndproc(
                         if let Some(op) = &item.operation {
                             let _ = op.Cancel();
                         }
+                    } else if action_hit
+                        && item.state == DownloadState::Interrupted
+                        && !item.uri.is_empty()
+                    {
+                        state.retry(&item.uri);
+                        state.popup.set(0);
+                        DestroyWindow(hwnd);
                     } else if action_hit {
                         open_path(&item.path, true);
                     } else if item.state == DownloadState::Completed {
@@ -467,10 +486,10 @@ unsafe extern "system" fn popup_wndproc(
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
 
-                    let action_label = if item.state == DownloadState::InProgress {
-                        "Cancel"
-                    } else {
-                        "Folder"
+                    let action_label = match item.state {
+                        DownloadState::InProgress => "Cancel",
+                        DownloadState::Interrupted if !item.uri.is_empty() => "Retry",
+                        _ => "Folder",
                     };
                     let mut act_rect = RECT {
                         left: rect.right - 74,

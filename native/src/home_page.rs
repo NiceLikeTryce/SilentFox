@@ -831,6 +831,21 @@ impl PageData {
         let origin = origin(url)?;
         self.icons.borrow().get(origin.as_str())?.bitmap.clone()
     }
+    pub fn remember_icon(&self, url: &Url, bitmap: Rc<Bitmap>) {
+        let Some(site) = origin(url.as_str()) else {
+            return;
+        };
+        let mut stored = self.icons.borrow_mut();
+        let icon = stored.entry(site.to_string()).or_default();
+        let side = bitmap.width.min(bitmap.height);
+        if icon
+            .bitmap
+            .as_ref()
+            .is_none_or(|current| side >= current.width.min(current.height))
+        {
+            icon.bitmap = Some(bitmap);
+        }
+    }
     pub fn lookup(&self, term: String, notice: nwg::NoticeSender) {
         if self.finding.replace(true) {
             return;

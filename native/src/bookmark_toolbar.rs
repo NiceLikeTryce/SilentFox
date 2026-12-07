@@ -371,7 +371,7 @@ impl Browser {
             menu_items.push((10000, "Open All in Tabs".into(), !self.busy.get()));
         }
         menu_items.push((1, "Add Bookmark Here…".into(), true));
-        let choice = unsafe {
+        let (choice, middle) = unsafe {
             chrome::menu_with_icons(
                 anchor,
                 self.window.handle.hwnd().unwrap() as isize,
@@ -385,7 +385,16 @@ impl Browser {
             self.open_toolbar_folder_tabs(name);
         } else if let Some(item) = choice.checked_sub(2).and_then(|index| bookmarks.get(index)) {
             if let Ok(url) = Url::parse(&item.url) {
-                self.navigate(url, None, false);
+                let ctrl = unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0
+                };
+                if middle {
+                    self.open_link_tab(url, false);
+                } else if ctrl {
+                    self.open_link_tab(url, true);
+                } else {
+                    self.navigate(url, None, false);
+                }
             }
         }
     }

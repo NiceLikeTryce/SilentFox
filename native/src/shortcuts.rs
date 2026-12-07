@@ -35,9 +35,10 @@ pub enum Action {
     NewPrivateWindow,
     Print,
     ZoomReset,
+    ClearData,
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 24] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 25] = [
     (Action::Address, "Focus the address bar", &["Ctrl+L", "Alt+D", "F6"]),
     (Action::NewTab, "New tab", &["Ctrl+T"]),
     (Action::CloseTab, "Close tab", &["Ctrl+W"]),
@@ -74,6 +75,7 @@ pub const ACTIONS: [(Action, &str, &[&str]); 24] = [
     (Action::NewPrivateWindow, "New private window", &["Ctrl+Shift+P"]),
     (Action::Print, "Print page", &["Ctrl+P"]),
     (Action::ZoomReset, "Actual size (reset zoom)", &["Ctrl+0"]),
+    (Action::ClearData, "Clear browsing data", &["Ctrl+Shift+Delete"]),
 ];
 
 const CTRL: u8 = 1;
@@ -108,6 +110,7 @@ impl Key {
             "UP" => 0x26,
             "RIGHT" => 0x27,
             "DOWN" => 0x28,
+            "DELETE" | "DEL" => 0x2e,
             _ if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() => {
                 u16::from(name.as_bytes()[0])
             }
@@ -145,6 +148,7 @@ impl Key {
             0x26 => "Up".into(),
             0x27 => "Right".into(),
             0x28 => "Down".into(),
+            0x2e => "Delete".into(),
             0x70..=0x87 => format!("F{}", self.code - 0x6f),
             code => char::from_u32(u32::from(code)).unwrap_or('?').to_string(),
         };

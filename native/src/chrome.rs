@@ -2908,13 +2908,24 @@ pub unsafe fn menu_with_icons(
     owner: isize,
     items: &[(usize, String, bool)],
     icons: Vec<MenuIconEntry>,
-) -> usize {
+) -> (usize, bool) {
     let prev = MENU_ICONS.with(|slot| slot.replace(icons));
-    let choice = anchored_menu(anchor, owner, items, false);
+    let mut rect: RECT = zeroed();
+    GetWindowRect(anchor, &mut rect);
+    let result = popup_ex(
+        owner,
+        anchor,
+        items,
+        false,
+        (rect.right, rect.bottom),
+        TPM_RIGHTALIGN,
+        false,
+        true,
+    );
     MENU_ICONS.with(|slot| {
         slot.replace(prev);
     });
-    choice
+    result
 }
 pub unsafe fn settings_menu(anchor: HWND, owner: HWND, items: &[(usize, String, bool)]) -> usize {
     let mut rect: RECT = zeroed();
@@ -2958,9 +2969,22 @@ unsafe fn popup(
     flags: u32,
     settings: bool,
 ) -> usize {
+    popup_ex(owner, anchor, items, grouped, point, flags, settings, false).0
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn popup_ex(
+    owner: isize,
+    anchor: HWND,
+    items: &[(usize, String, bool)],
+    grouped: bool,
+    point: (i32, i32),
+    flags: u32,
+    settings: bool,
+    allow_middle: bool,
+) -> (usize, bool) {
     let m = CreatePopupMenu();
     if m == 0 {
-        return 0;
+        return (0, false);
     }
     let palette = crate::theme::current();
     let color = if settings { settings_palette().toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
@@ -3012,10 +3036,10 @@ unsafe fn popup(
         }
     }
     let menus = std::iter::once(m).chain(groups.iter().filter(|group| group.3).map(|group| group.2)).collect();
-    let result = crate::menu_window::track(owner, anchor, menus, color, || TrackPopupMenu(
+    let (result, middle) = crate::menu_window::track_ex(owner, anchor, menus, color, allow_middle, || TrackPopupMenu(
         m, TPM_RETURNCMD | TPM_NOANIMATION | flags, point.0, point.1, 0, owner, ptr::null(),
     ));
     DestroyMenu(m);
     DeleteObject(background);
-    result as usize
+    (result as usize, middle)
 }

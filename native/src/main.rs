@@ -124,6 +124,7 @@ struct Tab {
     close: nwg::Button,
     state: TabState,
     manager: bool,
+    pinned: bool,
 }
 struct ClosedTab {
     state: TabState,
@@ -320,6 +321,7 @@ impl Browser {
             screen: Screen::Home,
             web: None,
             manager: false,
+            pinned: false,
             button: button("Start page")?,
             close: button("Close tab")?,
             state: TabState::default(),
@@ -332,6 +334,7 @@ impl Browser {
             .with_file_name("silentfox-extensions");
         let (web_tx, web_rx) = mpsc::channel();
         let web_events = engine::Events(web_tx, notice.sender());
+        downloads.set_events(web_events.clone());
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
@@ -521,17 +524,27 @@ impl Browser {
             } else {
                 SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE
             };
-            for (button, left, size) in [(&t.button, x, width - 27), (&t.close, x + width - 27, 27)]
-            {
-                positions.push((
-                    button.handle.hwnd().unwrap() as isize,
-                    px(left),
-                    px(size),
-                    flags,
-                ));
-            }
+            let tab_w = if t.pinned { 42 } else { width };
+            let close_flags = if shown && !t.pinned {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE
+            };
+            let btn_w = if t.pinned { tab_w } else { tab_w - 27 };
+            positions.push((
+                t.button.handle.hwnd().unwrap() as isize,
+                px(x),
+                px(btn_w),
+                flags,
+            ));
+            positions.push((
+                t.close.handle.hwnd().unwrap() as isize,
+                px(x + tab_w - 27),
+                px(27),
+                close_flags,
+            ));
             if shown {
-                x += width + 2;
+                x += tab_w + 2;
             }
         }
         positions.push((
@@ -1138,8 +1151,21 @@ impl Browser {
             }
             return;
         }
+        if let Event::RetryDownload(uri) = event {
+            if let Ok(url) = Url::parse(&uri) {
+                if let Some(web) = self.current_web() {
+                    let _ = web.navigate(&url);
+                } else {
+                    self.open_link_tab(url, true);
+                }
+            }
+            return;
+        }
         let id = match &event {
-            Event::Ready(..) | Event::ExtensionResult(..) | Event::Download(..) => unreachable!(),
+            Event::Ready(..)
+            | Event::ExtensionResult(..)
+            | Event::Download(..)
+            | Event::RetryDownload(..) => unreachable!(),
             Event::DocumentReady(i)
             | Event::PageFocus(i)
             | Event::VideoFocus(i, _)
@@ -1172,9 +1198,12 @@ impl Browser {
                 }
             }
             Event::Favicon(_, favicon) => {
-                if let (Some(completion), Some((url, icon))) = (&self.completion, favicon) {
-                    completion.remember_favicon(&url, icon);
-                    completion.refresh_icons(|url| self.home_data.cached_icon(url));
+                if let Some((url, icon)) = favicon {
+                    self.home_data.remember_icon(&url, icon.clone());
+                    if let Some(completion) = &self.completion {
+                        completion.remember_favicon(&url, icon);
+                        completion.refresh_icons(|url| self.home_data.cached_icon(url));
+                    }
                 }
                 if let Some(i) = index {
                     chrome::invalidate_tab(&self.tabs.borrow()[i].button);
@@ -1413,6 +1442,7 @@ impl Browser {
                     let _ = w.menu_action(14);
                 }
             }
+            ClearData => self.clear_data(),
         }
     }
     fn open_find_bar(&self) {
@@ -3186,6 +3216,7 @@ impl Browser {
             screen,
             web: None,
             manager: false,
+            pinned: false,
             button,
             close,
             state: TabState {
@@ -3296,6 +3327,7 @@ impl Browser {
             (22, "New private window".into(), true),
             (0, String::new(), false),
             (8, "History".into(), ready),
+            (32, caption("Clear browsing data…", shortcuts::Action::ClearData), ready),
             (9, "Bookmarks".into(), ready),
             (10, "Import browser data".into(), true),
             (11, caption("Downloads", shortcuts::Action::Downloads), true),
@@ -3389,6 +3421,7 @@ impl Browser {
                 }
             }
             8 => self.library(true),
+            32 => self.clear_data(),
             9 => self.library(false),
             10 => self.import_bookmarks(),
             23 => dialogs::about(&self.window),
