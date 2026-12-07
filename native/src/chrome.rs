@@ -2909,23 +2909,7 @@ pub unsafe fn menu_with_icons(
     items: &[(usize, String, bool)],
     icons: Vec<MenuIconEntry>,
 ) -> (usize, bool) {
-    let prev = MENU_ICONS.with(|slot| slot.replace(icons));
-    let mut rect: RECT = zeroed();
-    GetWindowRect(anchor, &mut rect);
-    let result = popup_ex(
-        owner,
-        anchor,
-        items,
-        false,
-        (rect.right, rect.bottom),
-        TPM_RIGHTALIGN,
-        false,
-        true,
-    );
-    MENU_ICONS.with(|slot| {
-        slot.replace(prev);
-    });
-    result
+    crate::folder_menu::show(anchor, owner, items, icons)
 }
 pub unsafe fn settings_menu(anchor: HWND, owner: HWND, items: &[(usize, String, bool)]) -> usize {
     let mut rect: RECT = zeroed();

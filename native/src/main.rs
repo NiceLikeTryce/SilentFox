@@ -14,6 +14,7 @@ mod dialogs;
 mod downloads;
 mod drag_preview;
 mod find_bar;
+mod folder_menu;
 mod personalize;
 mod profile_migration;
 mod proxy_switch;

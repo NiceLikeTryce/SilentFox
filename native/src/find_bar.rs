@@ -215,7 +215,7 @@ impl FindBar {
 
         let pill = self.input_box.get();
         if pill.right > pill.left {
-            let pill_brush = CreateSolidBrush(palette.field);
+            let pill_brush = CreateSolidBrush(chrome::edit_background());
             let pill_pen = CreatePen(PS_SOLID, 1, palette.selected);
             let old_b = SelectObject(dc, pill_brush as _);
             let old_p = SelectObject(dc, pill_pen as _);
