@@ -3708,6 +3708,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     let last_artwork_frame = Cell::new(None);
     let minimized = Cell::new(false);
     let drag_pacer = window_drag::DragPacer::new();
+    let last_max_rgn: Cell<Option<(i32, i32, i32, i32)>> = Cell::new(None);
     let toolbar =
         nwg::bind_raw_event_handler(&app.window.handle, 0x10002, move |raw, msg, w, l| {
             use windows_sys::Win32::{Graphics::Gdi::*, UI::Controls::DRAWITEMSTRUCT};
@@ -3722,6 +3723,43 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     if let Some(web) = a.current_web() {
                         web.notify_position_changed();
+                    }
+                };
+                let sync_maximized_region = || {
+                    if IsZoomed(raw as _) != 0 && a.fullscreen.get().is_none() {
+                        let mut wr: RECT = zeroed();
+                        let mut monitor: MONITORINFO = zeroed();
+                        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                        if GetWindowRect(raw as _, &mut wr) != 0
+                            && GetMonitorInfoW(
+                                MonitorFromWindow(raw as _, MONITOR_DEFAULTTONEAREST),
+                                &mut monitor,
+                            ) != 0
+                        {
+                            let w_total = wr.right - wr.left;
+                            let h_total = wr.bottom - wr.top;
+                            let work = monitor.rcWork;
+                            let rl = (work.left - wr.left).max(0);
+                            let rt = (work.top - wr.top).max(0);
+                            let rr = (work.right - wr.left).min(w_total);
+                            let rb = (work.bottom - wr.top).min(h_total);
+                            if rr > rl && rb > rt && (rl, rt, rr, rb) != (0, 0, w_total, h_total) {
+                                if last_max_rgn.get() != Some((rl, rt, rr, rb)) {
+                                    let rgn = CreateRectRgn(rl, rt, rr, rb);
+                                    if rgn != 0 {
+                                        if SetWindowRgn(raw as _, rgn, 1) == 0 {
+                                            DeleteObject(rgn);
+                                        } else {
+                                            last_max_rgn.set(Some((rl, rt, rr, rb)));
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if last_max_rgn.take().is_some() {
+                        SetWindowRgn(raw as _, 0, 1);
                     }
                 };
                 match msg {
@@ -3952,6 +3990,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     WM_EXITSIZEMOVE => {
                         drag_pacer.on_exit(raw as _);
+                        sync_maximized_region();
                         finish_drag_ui();
                         None
                     }
@@ -3994,8 +4033,16 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 }
                                 false
                             }
-                            WM_SIZE => minimized.replace(false),
-                            _ => w != 0,
+                            WM_SIZE => {
+                                sync_maximized_region();
+                                minimized.replace(false)
+                            }
+                            _ => {
+                                if w != 0 {
+                                    sync_maximized_region();
+                                }
+                                w != 0
+                            }
                         };
                         // Wait for activation and restore messages to finish before touching the controller.
                         if returned && !repaint_pending.get() {
