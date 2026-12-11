@@ -642,12 +642,19 @@ impl Opening {
         let middle_script = include_str!("middle-click.js").replace("__NONCE__", &nonce);
         let document_script = if tab.full_ubo {
             format!(
-                "{}\n{}",
+                "{}\n{}\n{}\n{}",
                 include_str!("youtube-ubo.js"),
+                include_str!("youtube-adblock.js"),
+                include_str!("twitch-adblock.js"),
                 include_str!("scrollbar.js"),
             )
         } else {
-            include_str!("scrollbar.js").to_string()
+            format!(
+                "{}\n{}\n{}",
+                include_str!("youtube-adblock.js"),
+                include_str!("twitch-adblock.js"),
+                include_str!("scrollbar.js"),
+            )
         };
         let ready = tab.clone();
         let events = self.events.clone();

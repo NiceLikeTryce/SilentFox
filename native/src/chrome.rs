@@ -438,6 +438,48 @@ unsafe extern "system" fn hover_button(
     }
     DefSubclassProc(hwnd, message, w, l)
 }
+#[allow(clippy::manual_dangling_ptr)]
+const APP_ICON_RESOURCE_ID: *const u16 = 1usize as *const u16;
+
+pub unsafe fn apply_app_icon_hwnd(hwnd: HWND) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    }
+    if hwnd == 0 {
+        return;
+    }
+    let module = GetModuleHandleW(ptr::null());
+    let fallback = LoadIconW(module, APP_ICON_RESOURCE_ID);
+    let load = |cx, cy| {
+        let icon = LoadImageW(
+            module,
+            APP_ICON_RESOURCE_ID,
+            IMAGE_ICON,
+            GetSystemMetrics(cx).max(16),
+            GetSystemMetrics(cy).max(16),
+            LR_SHARED,
+        );
+        if icon != 0 { icon } else { fallback }
+    };
+    let small = load(SM_CXSMICON, SM_CYSMICON);
+    let big = load(SM_CXICON, SM_CYICON);
+    if big != 0 {
+        SetClassLongPtrW(hwnd, GCLP_HICON, big);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big);
+    }
+    if small != 0 {
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small);
+    }
+}
+
+pub fn apply_app_icon(window: &nwg::Window) {
+    if let Some(hwnd) = window.handle.hwnd() {
+        unsafe { apply_app_icon_hwnd(hwnd as isize) };
+    }
+}
+
 pub fn style_window(window: &nwg::Window, address: &nwg::TextInput) {
     unsafe {
         let h = window.handle.hwnd().unwrap() as isize;
@@ -3040,4 +3082,9 @@ unsafe fn popup_ex(
     DestroyMenu(m);
     DeleteObject(background);
     (result as usize, middle)
+}
+
+#[test]
+fn app_icon_resource_id_matches_embedded_icon() {
+    assert_eq!(APP_ICON_RESOURCE_ID as usize, 1);
 }

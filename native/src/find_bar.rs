@@ -36,6 +36,7 @@ pub struct FindBar {
     status_text: RefCell<String>,
     input_box: Cell<RECT>,
     status_box: Cell<RECT>,
+    input_clip: chrome::SearchClip,
     pub input: nwg::TextInput,
     pub prev: nwg::Button,
     pub next: nwg::Button,
@@ -47,11 +48,12 @@ pub struct FindBar {
 
 impl FindBar {
     pub fn new(window: &nwg::Window) -> Result<Self, nwg::NwgError> {
+        let input_clip = chrome::SearchClip::new(window, false)?;
         let mut input = Default::default();
         nwg::TextInput::builder()
             .placeholder_text(Some("Find in page"))
             .flags(nwg::TextInputFlags::VISIBLE | nwg::TextInputFlags::TAB_STOP)
-            .parent(window)
+            .parent(&input_clip.handle())
             .build(&mut input)?;
         chrome::style_blended_edit(&input, 4);
 
@@ -80,6 +82,7 @@ impl FindBar {
                 right: 0,
                 bottom: 0,
             }),
+            input_clip,
             input,
             prev,
             next,
@@ -117,6 +120,7 @@ impl FindBar {
     }
 
     fn set_controls_visible(&self, visible: bool) {
+        self.input_clip.set_visible(visible);
         self.input.set_visible(visible);
         self.prev.set_visible(visible);
         self.next.set_visible(visible);
@@ -145,14 +149,14 @@ impl FindBar {
         let top = h as i32 - HEIGHT as i32;
         let row_y = top + 8;
         let input_w = (w as i32 / 3).clamp(180, 300);
-        self.input_box.set(RECT {
+        let pill = RECT {
             left: 14,
             top: row_y,
             right: 14 + input_w,
             bottom: row_y + 32,
-        });
-        self.input.set_position(22, row_y + 4);
-        self.input.set_size((input_w - 16).max(40) as u32, 24);
+        };
+        self.input_box.set(pill);
+        self.input_clip.place(&self.input, pill);
 
         let mut x = 14 + input_w + 8;
         self.prev.set_position(x, row_y + 1);

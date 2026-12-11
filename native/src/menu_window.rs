@@ -278,7 +278,7 @@ unsafe fn menu_region(window: HWND, bounds: RECT) -> HRGN {
     rounded_region(
         bounds.right - bounds.left,
         bounds.bottom - bounds.top,
-        16 * menu_dpi(window) / 96,
+        20 * menu_dpi(window) / 96,
     )
 }
 

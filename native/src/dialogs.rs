@@ -116,6 +116,7 @@ fn popup_window(
         .center(true)
         .flags(flags)
         .build(&mut w)?;
+    crate::chrome::apply_app_icon(&w);
     Ok(w)
 }
 pub(super) fn button(w: &nwg::Window, label: &str, x: i32, y: i32) -> Result<nwg::Button, nwg::NwgError> {

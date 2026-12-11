@@ -482,7 +482,7 @@ unsafe extern "system" fn edit_proc(
 }
 
 unsafe fn dropdown_region(width: i32, height: i32) -> HRGN {
-    CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18)
+    CreateRoundRectRgn(0, 0, width + 1, height + 1, 22, 22)
 }
 
 unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {

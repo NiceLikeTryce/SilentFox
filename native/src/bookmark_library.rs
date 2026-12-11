@@ -333,6 +333,7 @@ impl Manager {
             .center(true)
             .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::RESIZABLE)
             .build(&mut window)?;
+        chrome::apply_app_icon(&window);
         let bar = ["‹", "›", "Organize ▾", "Views ▾", "Import and Backup ▾"]
             .map(|label| chrome::button(&window, label));
         let [back, forward, organize, view, transfer] = bar;

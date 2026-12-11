@@ -246,28 +246,7 @@ impl Browser {
             .size((920, 650))
             .title(browser_name())
             .build(&mut window)?;
-        if let Some(hwnd) = window.handle.hwnd() {
-            unsafe {
-                let hwnd = hwnd as isize;
-                let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-                for (kind, x, y) in [
-                    (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-                    (ICON_BIG, SM_CXICON, SM_CYICON),
-                ] {
-                    let icon = LoadImageW(
-                        module,
-                        std::ptr::dangling::<u16>(),
-                        IMAGE_ICON,
-                        GetSystemMetrics(x),
-                        GetSystemMetrics(y),
-                        LR_SHARED,
-                    );
-                    if icon != 0 {
-                        SendMessageW(hwnd, WM_SETICON, kind as usize, icon);
-                    }
-                }
-            }
-        }
+        chrome::apply_app_icon(&window);
         let mut address_host = Default::default();
         nwg::ExternCanvas::builder()
             .parent(Some(&window))
@@ -3908,6 +3887,29 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                             DeleteObject(rgn);
                                         } else {
                                             last_max_rgn.set(Some((rl, rt, rr, rb)));
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if IsZoomed(raw as _) == 0
+                        && a.fullscreen.get().is_none()
+                        && IsIconic(raw as _) == 0
+                    {
+                        let mut wr: RECT = zeroed();
+                        if GetWindowRect(raw as _, &mut wr) != 0 {
+                            let w_total = wr.right - wr.left;
+                            let h_total = wr.bottom - wr.top;
+                            if w_total > 0 && h_total > 0 {
+                                if last_max_rgn.get() != Some((-1, -1, w_total, h_total)) {
+                                    let rgn = CreateRoundRectRgn(0, 0, w_total + 1, h_total + 1, 20, 20);
+                                    if rgn != 0 {
+                                        if SetWindowRgn(raw as _, rgn, 1) == 0 {
+                                            DeleteObject(rgn);
+                                        } else {
+                                            last_max_rgn.set(Some((-1, -1, w_total, h_total)));
                                         }
                                     }
                                 }

@@ -20,11 +20,12 @@ use crate::{chrome, home_page::Bitmap, icons::Icon, theme};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const SCROLL_TIMER: usize = 1;
-const ROW_HEIGHT: i32 = 30;
+const ROW_HEIGHT: i32 = 32;
 const SEP_HEIGHT: i32 = 11;
-const PAD_Y: i32 = 6;
-const ARROW_HEIGHT: i32 = 28;
-const POPUP_WIDTH: i32 = 320;
+const PAD_Y: i32 = 8;
+const ARROW_HEIGHT: i32 = 30;
+const POPUP_WIDTH: i32 = 328;
+const CORNER_DIAMETER: i32 = 22;
 
 struct Entry {
     id: usize,
@@ -230,6 +231,10 @@ pub unsafe fn show(
     let palette = theme::current();
     let border = theme::mix(palette.panel, palette.panel_ink, 24);
     let _ = DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, CORNER_DIAMETER, CORNER_DIAMETER);
+    if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
+        DeleteObject(region as _);
+    }
 
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
@@ -616,12 +621,12 @@ unsafe extern "system" fn popup_wndproc(
                         chrome::rounded_fill(
                             buffer,
                             (
-                                6.0,
-                                (row_top + 1) as f32,
-                                (state.width - 12) as f32,
-                                (entry.h - 2) as f32,
+                                8.0,
+                                (row_top + 2) as f32,
+                                (state.width - 16) as f32,
+                                (entry.h - 4) as f32,
                             ),
-                            Some(10.0),
+                            Some(12.0),
                             hover_bg,
                             255,
                         );
@@ -725,6 +730,22 @@ unsafe extern "system" fn popup_wndproc(
                         bg,
                     );
                 }
+
+                let border_pen = CreatePen(PS_SOLID, 1, theme::mix(bg, palette.panel_ink, 22));
+                let old_pen = SelectObject(buffer, border_pen as _);
+                let old_brush = SelectObject(buffer, GetStockObject(HOLLOW_BRUSH));
+                RoundRect(
+                    buffer,
+                    0,
+                    0,
+                    state.width,
+                    state.height,
+                    CORNER_DIAMETER,
+                    CORNER_DIAMETER,
+                );
+                SelectObject(buffer, old_brush);
+                SelectObject(buffer, old_pen);
+                DeleteObject(border_pen as _);
             });
 
             EndPaint(hwnd, &ps);
