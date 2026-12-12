@@ -12,6 +12,7 @@ pub mod secure_dns;
 mod scripting;
 pub mod sites;
 pub mod styling;
+pub mod tracker_block;
 
 /// Lowercase hex SHA-256 digest using `ring`.
 pub fn sha256_hex(bytes: &[u8]) -> String {

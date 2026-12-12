@@ -77,6 +77,9 @@ const READER_SCROLL_TIMER: usize = 0xC07A;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
+const TAB_SLEEP_TIMER: usize = 0xC07C;
+const TAB_SLEEP_CHECK_MS: u32 = 60_000;
+const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 const WARM_TAB_LIFETIME_MS: u32 = 30_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -126,6 +129,7 @@ struct Tab {
     state: TabState,
     manager: bool,
     pinned: bool,
+    last_active: Instant,
 }
 struct ClosedTab {
     state: TabState,
@@ -302,6 +306,7 @@ impl Browser {
             web: None,
             manager: false,
             pinned: false,
+            last_active: Instant::now(),
             button: button("Start page")?,
             close: button("Close tab")?,
             state: TabState::default(),
@@ -1667,6 +1672,7 @@ impl Browser {
                     enabled: false,
                     folder: String::new(),
                     registered_path: None,
+                    note: None,
                 };
                 let result = web.install_package(selection.folder, record, self.web_events.clone());
                 if let Err(e) = result {
@@ -3100,6 +3106,9 @@ impl Browser {
                 offset: view.offset,
             };
             let old_index = self.active.replace(index);
+            let now = Instant::now();
+            tabs[old_index].last_active = now;
+            tabs[index].last_active = now;
             chrome::invalidate_tab(&tabs[old_index].button);
             chrome::invalidate_tab(&tabs[index].button);
             std::mem::take(&mut tabs[index].state)
@@ -3129,6 +3138,22 @@ impl Browser {
             }
         }
         self.focus_active_page();
+    }
+    fn sleep_idle_tabs(&self) {
+        let active = self.active.get();
+        let tabs = self.tabs.borrow();
+        for (i, tab) in tabs.iter().enumerate() {
+            if i == active || tab.pinned || tab.manager || tab.pending.is_some() {
+                continue;
+            }
+            if tab.last_active.elapsed() >= TAB_SLEEP_IDLE {
+                if let Some(web) = &tab.web {
+                    if !web.is_suspended() && !web.is_playing_audio() {
+                        web.suspend();
+                    }
+                }
+            }
+        }
     }
     fn focus_active_page(&self) {
         self.video_focus_until.set(Some(Instant::now() + std::time::Duration::from_secs(2)));
@@ -3258,6 +3283,7 @@ impl Browser {
             web: None,
             manager: false,
             pinned: false,
+            last_active: Instant::now(),
             button,
             close,
             state: TabState {
@@ -3771,7 +3797,15 @@ impl Drop for BrowserWindow {
 }
 fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
     let app = Rc::new(Browser::new(source)?);
-    unsafe { tab_drag::register(&app); }
+    unsafe {
+        tab_drag::register(&app);
+        SetTimer(
+            app.window.handle.hwnd().unwrap() as _,
+            TAB_SLEEP_TIMER,
+            TAB_SLEEP_CHECK_MS,
+            None,
+        );
+    }
     let drop_registration = url_drop::register(&app);
     let addon_search_clip = nwg::bind_raw_event_handler(
         &app.panel.search_clip.handle,
@@ -3938,6 +3972,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         if !drag_pacer.is_active() {
                             a.probe_video_focus();
                         }
+                        Some(0)
+                    }
+                    WM_TIMER if w == TAB_SLEEP_TIMER => {
+                        a.sleep_idle_tabs();
                         Some(0)
                     }
                     WM_TIMER if w == WARM_TAB_TIMER => {

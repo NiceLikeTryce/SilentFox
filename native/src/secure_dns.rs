@@ -1,8 +1,12 @@
 use std::{
+    collections::HashMap,
     fs, io,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use ureq::{
@@ -19,8 +23,26 @@ pub const DEFAULT_PROVIDER: usize = 1;
 
 static PROVIDER: AtomicUsize = AtomicUsize::new(DEFAULT_PROVIDER);
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+fn dns_cache() -> &'static Mutex<HashMap<(usize, String), (Instant, Vec<IpAddr>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, String), (Instant, Vec<IpAddr>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn current_provider() -> usize {
+    PROVIDER.load(Ordering::Relaxed)
+}
+
 pub fn select(provider: usize) {
-    PROVIDER.store(provider, Ordering::Relaxed);
+    let prev = PROVIDER.swap(provider, Ordering::Relaxed);
+    if prev != provider {
+        if let Ok(mut cache) = dns_cache().lock() {
+            cache.clear();
+        }
+    }
 }
 
 pub fn webview_config(provider: usize) -> (&'static str, &'static str) {
@@ -119,6 +141,30 @@ fn answers(body: &str, kind: u16) -> Vec<IpAddr> {
         .collect()
 }
 
+fn doh_client(bootstrap: [u8; 4]) -> &'static Agent {
+    static CLOUDFLARE: OnceLock<Agent> = OnceLock::new();
+    static GOOGLE: OnceLock<Agent> = OnceLock::new();
+    let slot = if bootstrap == [1, 1, 1, 1] {
+        &CLOUDFLARE
+    } else {
+        &GOOGLE
+    };
+    slot.get_or_init(|| {
+        let config = Agent::config_builder()
+            .https_only(true)
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(4)))
+            .max_redirects(0)
+            .max_redirects_will_error(true)
+            .build();
+        Agent::with_parts(
+            config,
+            DefaultConnector::default(),
+            Bootstrap(bootstrap.into()),
+        )
+    })
+}
+
 impl Resolver for Doh {
     fn resolve(
         &self,
@@ -137,29 +183,33 @@ impl Resolver for Doh {
         {
             return DefaultResolver::default().resolve(uri, config, timeout);
         }
-        let (endpoint, bootstrap) = match self {
-            Self::Cloudflare => ("https://cloudflare-dns.com/dns-query", [1, 1, 1, 1]),
-            Self::Google => ("https://dns.google/resolve", [8, 8, 8, 8]),
+        let port = uri.port_u16().unwrap_or(443);
+        let (provider_id, endpoint, bootstrap) = match self {
+            Self::Cloudflare => (1usize, "https://cloudflare-dns.com/dns-query", [1, 1, 1, 1]),
+            Self::Google => (2usize, "https://dns.google/resolve", [8, 8, 8, 8]),
         };
+        let cache_key = (provider_id, host.to_ascii_lowercase());
+        if let Ok(cache) = dns_cache().lock() {
+            if let Some((expires, ips)) = cache.get(&cache_key) {
+                if Instant::now() < *expires {
+                    let mut cached = self.empty();
+                    for &ip in ips {
+                        cached.push(SocketAddr::new(ip, port));
+                    }
+                    if !cached.is_empty() {
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
         let budget = (*timeout.after).min(Duration::from_secs(4));
         let start = Instant::now();
-        let mut result = self.empty();
+        let client = doh_client(bootstrap);
+        let mut ips = Vec::new();
         for kind in [1u16, 28] {
-            let Some(time) = budget.checked_sub(start.elapsed()) else {
+            if budget.checked_sub(start.elapsed()).is_none() {
                 break;
-            };
-            let config = Agent::config_builder()
-                .https_only(true)
-                .proxy(None)
-                .timeout_global(Some(time))
-                .max_redirects(0)
-                .max_redirects_will_error(true)
-                .build();
-            let client = Agent::with_parts(
-                config,
-                DefaultConnector::default(),
-                Bootstrap(bootstrap.into()),
-            );
+            }
             if let Ok(mut response) = client
                 .get(endpoint)
                 .query("name", host)
@@ -173,14 +223,29 @@ impl Resolver for Doh {
                     .limit(64 * 1024)
                     .read_to_string()
                 {
-                    for ip in answers(&body, kind) {
-                        result.push(SocketAddr::new(ip, uri.port_u16().unwrap_or(443)));
-                    }
+                    ips.extend(answers(&body, kind));
                 }
             }
-            if !result.is_empty() {
-                return Ok(result);
+            if !ips.is_empty() {
+                break;
             }
+        }
+        if !ips.is_empty() {
+            if let Ok(mut cache) = dns_cache().lock() {
+                if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                    let now = Instant::now();
+                    cache.retain(|_, (expires, _)| *expires > now);
+                    if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                }
+                cache.insert(cache_key, (Instant::now() + DNS_CACHE_TTL, ips.clone()));
+            }
+            let mut result = self.empty();
+            for ip in ips {
+                result.push(SocketAddr::new(ip, port));
+            }
+            return Ok(result);
         }
         Err(Error::HostNotFound)
     }

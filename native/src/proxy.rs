@@ -170,17 +170,35 @@ pub fn webview_arguments() -> Option<String> {
 }
 
 pub fn https_client(seconds: u64, redirect_error: bool) -> ureq::Agent {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static POOL: OnceLock<Mutex<HashMap<(u64, bool, usize, bool), ureq::Agent>>> = OnceLock::new();
+
+    let proxy_active = ACTIVE.get().and_then(Option::as_ref).is_some();
+    let provider = crate::secure_dns::current_provider();
+    let key = (seconds, redirect_error, provider, proxy_active);
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = pool.lock() {
+        if let Some(agent) = map.get(&key) {
+            return agent.clone();
+        }
+    }
+
     let mut builder = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
         .max_redirects_will_error(redirect_error)
         .timeout_global(Some(Duration::from_secs(seconds)));
-    if let Some(active) = ACTIVE.get().and_then(Option::as_ref) {
+    let agent: ureq::Agent = if let Some(active) = ACTIVE.get().and_then(Option::as_ref) {
         builder = builder.proxy(Some(active.proxy.clone()));
         builder.build().into()
     } else {
         crate::secure_dns::agent(builder.build())
+    };
+    if let Ok(mut map) = pool.lock() {
+        map.insert(key, agent.clone());
     }
+    agent
 }
 
 #[test]

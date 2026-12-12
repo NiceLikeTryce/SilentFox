@@ -96,6 +96,7 @@ pub struct Tab {
     pub core: ICoreWebView2,
     controller: ICoreWebView2Controller,
     presentable: std::cell::Cell<bool>,
+    suspended: Rc<Cell<bool>>,
     favicon: Rc<RefCell<Option<Rc<Bitmap>>>>,
     playing_audio: Rc<Cell<bool>>,
     muted_state: Rc<Cell<bool>>,
@@ -429,6 +430,7 @@ impl Opening {
                         core,
                         controller,
                         presentable: std::cell::Cell::new(false),
+                        suspended: Rc::new(Cell::new(false)),
                         favicon: Default::default(),
                         playing_audio: Default::default(),
                         muted_state: Default::default(),
@@ -642,17 +644,14 @@ impl Opening {
         let middle_script = include_str!("middle-click.js").replace("__NONCE__", &nonce);
         let document_script = if tab.full_ubo {
             format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}",
                 include_str!("youtube-ubo.js"),
-                include_str!("youtube-adblock.js"),
-                include_str!("twitch-adblock.js"),
                 include_str!("scrollbar.js"),
             )
         } else {
             format!(
-                "{}\n{}\n{}",
+                "{}\n{}",
                 include_str!("youtube-adblock.js"),
-                include_str!("twitch-adblock.js"),
                 include_str!("scrollbar.js"),
             )
         };
@@ -1304,6 +1303,18 @@ impl Tab {
             core.AddWebResourceRequestedFilter(
                 windows::core::w!("https://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             )?;
+        } else {
+            for domain in silentfox::tracker_block::WEBVIEW_FILTER_DOMAINS {
+                for pattern in [
+                    format!("https://{domain}/*"),
+                    format!("https://*.{domain}/*"),
+                ] {
+                    let _ = core.AddWebResourceRequestedFilter(
+                        &HSTRING::from(pattern),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    );
+                }
+            }
         }
         let env = self.env.clone();
         let http = self.http.clone();
@@ -1362,6 +1373,21 @@ impl Tab {
                             }
                             return Ok(());
                         }
+                    }
+                    if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                        && address
+                            .as_ref()
+                            .and_then(|u| u.host_str())
+                            .is_some_and(silentfox::tracker_block::is_blocked)
+                    {
+                        let denied = env.CreateWebResourceResponse(
+                            None,
+                            204,
+                            windows::core::w!("No Content"),
+                            windows::core::w!("Cache-Control: no-store\r\nContent-Length: 0"),
+                        )?;
+                        a.SetResponse(&denied)?;
+                        return Ok(());
                     }
                     let blocked = native_filtering
                         && address.is_some_and(|u| {
@@ -1475,6 +1501,7 @@ impl Tab {
         self.navigate(&url)
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
+        self.wake();
         self.http.borrow_mut().step = None;
         self.ubo_start.borrow_mut().take();
         if self.youtube_startup_check
@@ -1750,7 +1777,46 @@ impl Tab {
             }
         }
     }
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.get()
+    }
+    pub fn is_playing_audio(&self) -> bool {
+        self.playing_audio.get()
+    }
+    pub fn suspend(&self) {
+        if self.suspended.get()
+            || self.playing_audio.get()
+            || self.ubo_start.borrow().is_some()
+            || self.loading.get().is_some()
+        {
+            return;
+        }
+        let Ok(core3) = self.core.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        unsafe {
+            let _ = self.controller.SetIsVisible(false);
+            let flag = self.suspended.clone();
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |status, ok| {
+                if status.is_ok() && ok {
+                    flag.set(true);
+                }
+                Ok(())
+            }));
+            let _ = core3.TrySuspend(&handler);
+        }
+    }
+    pub fn wake(&self) {
+        if self.suspended.replace(false) {
+            if let Ok(core3) = self.core.cast::<ICoreWebView2_3>() {
+                let _ = unsafe { core3.Resume() };
+            }
+        }
+    }
     pub fn visible(&self, show: bool) {
+        if show {
+            self.wake();
+        }
         unsafe {
             let _ = self.controller.SetIsVisible(show && self.presentable.get());
             if let Ok(v) = self.core.cast::<ICoreWebView2_19>() {
