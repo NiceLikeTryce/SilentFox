@@ -112,42 +112,6 @@ pub fn is_blocked(host: &str) -> bool {
     false
 }
 
-/// Targeted URL filters for WebView2's native C++ filter engine so normal
-/// traffic pays zero IPC overhead while major tracker sub-resources are
-/// intercepted immediately, even before uBlock Origin finishes waking up.
-pub const WEBVIEW_FILTER_DOMAINS: &[&str] = &[
-    "doubleclick.net",
-    "google-analytics.com",
-    "googletagmanager.com",
-    "googlesyndication.com",
-    "googleadservices.com",
-    "adservice.google.com",
-    "clarity.ms",
-    "hotjar.com",
-    "criteo.com",
-    "adnxs.com",
-    "taboola.com",
-    "outbrain.com",
-    "pubmatic.com",
-    "rubiconproject.com",
-    "openx.net",
-    "casalemedia.com",
-    "adsrvr.org",
-    "amazon-adsystem.com",
-    "scorecardresearch.com",
-    "quantserve.com",
-    "moatads.com",
-    "mixpanel.com",
-    "amplitude.com",
-    "segment.io",
-    "fullstory.com",
-    "nr-data.net",
-    "chartbeat.net",
-    "bat.bing.com",
-    "demdex.net",
-    "omtrdc.net",
-];
-
 #[cfg(test)]
 mod tests {
     use super::is_blocked;

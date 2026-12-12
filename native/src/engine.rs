@@ -1303,18 +1303,6 @@ impl Tab {
             core.AddWebResourceRequestedFilter(
                 windows::core::w!("https://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             )?;
-        } else {
-            for domain in silentfox::tracker_block::WEBVIEW_FILTER_DOMAINS {
-                for pattern in [
-                    format!("https://{domain}/*"),
-                    format!("https://*.{domain}/*"),
-                ] {
-                    let _ = core.AddWebResourceRequestedFilter(
-                        &HSTRING::from(pattern),
-                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    );
-                }
-            }
         }
         let env = self.env.clone();
         let http = self.http.clone();
@@ -1374,23 +1362,14 @@ impl Tab {
                             return Ok(());
                         }
                     }
-                    if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                        && address
-                            .as_ref()
-                            .and_then(|u| u.host_str())
-                            .is_some_and(silentfox::tracker_block::is_blocked)
-                    {
-                        let denied = env.CreateWebResourceResponse(
-                            None,
-                            204,
-                            windows::core::w!("No Content"),
-                            windows::core::w!("Cache-Control: no-store\r\nContent-Length: 0"),
-                        )?;
-                        a.SetResponse(&denied)?;
-                        return Ok(());
-                    }
                     let blocked = native_filtering
                         && address.is_some_and(|u| {
+                            if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                                && u.host_str()
+                                    .is_some_and(silentfox::tracker_block::is_blocked)
+                            {
+                                return true;
+                            }
                             let f = addons.borrow();
                             if f.host_blocked(&u) {
                                 return true;
