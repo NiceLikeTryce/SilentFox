@@ -139,7 +139,7 @@ impl Prefs {
                     || p.zoom >= ZOOMS.len()
                     || p.appearance >= 3
                     || p.tracking >= 3
-                    || p.secure_dns > 2
+                    || p.secure_dns > 5
                     || p.history_mode > 2
                     || p.history_retention > 4
                     || p.theme_library.len() > 64
@@ -411,7 +411,16 @@ pub fn choices(i: usize) -> Vec<String> {
             .map(String::from)
             .to_vec(),
         7 => ["Basic", "Balanced", "Strict"].map(String::from).to_vec(),
-        DNS => ["Off", "On (Cloudflare)", "On (Google)"].map(String::from).to_vec(),
+        DNS => [
+            "Off",
+            "On (Cloudflare)",
+            "On (Google)",
+            "On (AdGuard)",
+            "On (Quad9)",
+            "On (OpenDNS)",
+        ]
+        .map(String::from)
+        .to_vec(),
         SHOW_VPN => ["Hide", "Show"].map(String::from).to_vec(),
         RIVATUNER => ["Disabled", "Enabled"].map(String::from).to_vec(),
         HISTORY_MODE => [
@@ -514,12 +523,15 @@ fn rivatuner_defaults_to_disabled_and_saves_both_choices() {
 fn secure_dns_defaults_to_on_and_saves_choices() {
     let dir = tempfile::tempdir().unwrap();
     let prefs = Prefs::load(dir.path()).unwrap();
-    assert_eq!(index(&prefs, DNS), 1);
-    assert_eq!(field_caption(&prefs, DNS), "Secure DNS   ·   On (Cloudflare)");
+    assert_eq!(index(&prefs, DNS), 3);
+    assert_eq!(field_caption(&prefs, DNS), "Secure DNS   ·   On (AdGuard)");
     for (value, expected) in [
         (0, "Secure DNS   ·   Off"),
-        (2, "Secure DNS   ·   On (Google)"),
         (1, "Secure DNS   ·   On (Cloudflare)"),
+        (2, "Secure DNS   ·   On (Google)"),
+        (3, "Secure DNS   ·   On (AdGuard)"),
+        (4, "Secure DNS   ·   On (Quad9)"),
+        (5, "Secure DNS   ·   On (OpenDNS)"),
     ] {
         Prefs::update(dir.path(), |prefs| set(prefs, DNS, value)).unwrap();
         let prefs = Prefs::load(dir.path()).unwrap();

@@ -19,7 +19,7 @@ use ureq::{
     Agent, Error,
 };
 
-pub const DEFAULT_PROVIDER: usize = 1;
+pub const DEFAULT_PROVIDER: usize = 3;
 
 static PROVIDER: AtomicUsize = AtomicUsize::new(DEFAULT_PROVIDER);
 
@@ -49,6 +49,9 @@ pub fn webview_config(provider: usize) -> (&'static str, &'static str) {
     match provider {
         1 => ("automatic", "https://cloudflare-dns.com/dns-query{?dns}"),
         2 => ("automatic", "https://dns.google/dns-query{?dns}"),
+        3 => ("automatic", "https://dns.adguard-dns.com/dns-query{?dns}"),
+        4 => ("automatic", "https://dns.quad9.net/dns-query{?dns}"),
+        5 => ("automatic", "https://doh.opendns.com/dns-query{?dns}"),
         _ => ("off", ""),
     }
 }
@@ -91,6 +94,7 @@ pub fn agent(config: Config) -> Agent {
     match PROVIDER.load(Ordering::Relaxed) {
         1 => Agent::with_parts(config, DefaultConnector::default(), Doh::Cloudflare),
         2 => Agent::with_parts(config, DefaultConnector::default(), Doh::Google),
+        3 => Agent::with_parts(config, DefaultConnector::default(), Doh::AdGuard),
         _ => Agent::new_with_config(config),
     }
 }
@@ -103,6 +107,7 @@ pub fn resolve(
     match PROVIDER.load(Ordering::Relaxed) {
         1 => Doh::Cloudflare.resolve(uri, config, timeout),
         2 => Doh::Google.resolve(uri, config, timeout),
+        3 => Doh::AdGuard.resolve(uri, config, timeout),
         _ => DefaultResolver::default().resolve(uri, config, timeout),
     }
 }
@@ -111,6 +116,7 @@ pub fn resolve(
 enum Doh {
     Cloudflare,
     Google,
+    AdGuard,
 }
 
 #[derive(Debug)]
@@ -144,10 +150,11 @@ fn answers(body: &str, kind: u16) -> Vec<IpAddr> {
 fn doh_client(bootstrap: [u8; 4]) -> &'static Agent {
     static CLOUDFLARE: OnceLock<Agent> = OnceLock::new();
     static GOOGLE: OnceLock<Agent> = OnceLock::new();
-    let slot = if bootstrap == [1, 1, 1, 1] {
-        &CLOUDFLARE
-    } else {
-        &GOOGLE
+    static ADGUARD: OnceLock<Agent> = OnceLock::new();
+    let slot = match bootstrap {
+        [1, 1, 1, 1] => &CLOUDFLARE,
+        [8, 8, 8, 8] => &GOOGLE,
+        _ => &ADGUARD,
     };
     slot.get_or_init(|| {
         let config = Agent::config_builder()
@@ -187,6 +194,7 @@ impl Resolver for Doh {
         let (provider_id, endpoint, bootstrap) = match self {
             Self::Cloudflare => (1usize, "https://cloudflare-dns.com/dns-query", [1, 1, 1, 1]),
             Self::Google => (2usize, "https://dns.google/resolve", [8, 8, 8, 8]),
+            Self::AdGuard => (3usize, "https://dns.adguard-dns.com/resolve", [94, 140, 14, 14]),
         };
         let cache_key = (provider_id, host.to_ascii_lowercase());
         if let Ok(cache) = dns_cache().lock() {
