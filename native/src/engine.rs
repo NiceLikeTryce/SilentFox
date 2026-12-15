@@ -1877,15 +1877,32 @@ impl Tab {
         history: bool,
         cookies: bool,
         cache: bool,
+        autofill: bool,
+        downloads: bool,
         since_epoch_secs: Option<f64>,
     ) -> Result<(), String> {
         let profile = result(self.core.cast::<ICoreWebView2_13>()
             .and_then(|core| unsafe { core.Profile() })
             .and_then(|profile| profile.cast::<ICoreWebView2Profile2>()))?;
         let mut flags = 0;
-        if history { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0; }
-        if cookies { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0; }
-        if cache { flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0; }
+        if history {
+            flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0;
+        }
+        if downloads {
+            flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
+        }
+        if cookies {
+            flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0;
+        }
+        if cache {
+            flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0;
+        }
+        if autofill {
+            flags |= COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL.0;
+        }
+        if flags == 0 {
+            return Ok(());
+        }
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1908,7 +1925,184 @@ impl Tab {
                 }
             }),
             Box::new(|status| status),
-        ).map_err(|error| error.to_string())
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn list_cookies(&self) -> Result<Vec<crate::cookies::CookieRecord>, String> {
+        let manager = result(
+            self.core
+                .cast::<ICoreWebView2_2>()
+                .and_then(|core| unsafe { core.CookieManager() }),
+        )?;
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let out_cb = out.clone();
+        GetCookiesCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                manager
+                    .GetCookies(PCWSTR::null(), &handler)
+                    .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |status, list| {
+                status?;
+                let mut rows = out_cb.borrow_mut();
+                if let Some(list) = list {
+                    let mut count = 0u32;
+                    unsafe { list.Count(&mut count)? };
+                    for i in 0..count {
+                        let cookie = unsafe { list.GetValueAtIndex(i)? };
+                        let domain = text(|p| unsafe { cookie.Domain(p) });
+                        let name = text(|p| unsafe { cookie.Name(p) });
+                        let path = text(|p| unsafe { cookie.Path(p) });
+                        let mut session = BOOL::default();
+                        let mut secure = BOOL::default();
+                        let mut http_only = BOOL::default();
+                        let mut expires = 0.0f64;
+                        unsafe {
+                            let _ = cookie.IsSession(&mut session);
+                            let _ = cookie.IsSecure(&mut secure);
+                            let _ = cookie.IsHttpOnly(&mut http_only);
+                            let _ = cookie.Expires(&mut expires);
+                        }
+                        let expires_unix = if !session.as_bool() && expires > 0.0 {
+                            Some(expires as i64)
+                        } else {
+                            None
+                        };
+                        rows.push(crate::cookies::CookieRecord {
+                            domain,
+                            name,
+                            path,
+                            is_session: session.as_bool(),
+                            is_secure: secure.as_bool(),
+                            is_http_only: http_only.as_bool(),
+                            expires_unix,
+                        });
+                    }
+                }
+                Ok(())
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+        let collected = out.borrow_mut().drain(..).collect();
+        Ok(collected)
+    }
+
+    pub(super) fn delete_cookie(&self, name: &str, domain: &str, path: &str) -> Result<(), String> {
+        let manager = result(
+            self.core
+                .cast::<ICoreWebView2_2>()
+                .and_then(|core| unsafe { core.CookieManager() }),
+        )?;
+        unsafe {
+            result(manager.DeleteCookiesWithDomainAndPath(
+                &HSTRING::from(name),
+                &HSTRING::from(domain),
+                &HSTRING::from(path),
+            ))
+        }
+    }
+
+    pub(super) fn clear_site_data(
+        &self,
+        site: &str,
+        clear_cookies: bool,
+        clear_cache_and_storage: bool,
+    ) -> Result<usize, String> {
+        let target = site.trim().trim_matches('.').to_ascii_lowercase();
+        if target.is_empty() {
+            return Ok(0);
+        }
+        let mut matched_hosts = std::collections::BTreeSet::new();
+        matched_hosts.insert(target.clone());
+        matched_hosts.insert(format!("www.{target}"));
+
+        let mut deleted_cookies = 0usize;
+        if let Ok(manager) = self
+            .core
+            .cast::<ICoreWebView2_2>()
+            .and_then(|core| unsafe { core.CookieManager() })
+        {
+            let m2 = manager.clone();
+            let t2 = target.clone();
+            let collected = Rc::new(RefCell::new((Vec::<String>::new(), 0usize)));
+            let collected_cb = collected.clone();
+            if GetCookiesCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe {
+                    m2.GetCookies(PCWSTR::null(), &handler)
+                        .map_err(webview2_com::Error::WindowsError)
+                }),
+                Box::new(move |status, list| {
+                    status?;
+                    let mut guard = collected_cb.borrow_mut();
+                    if let Some(list) = list {
+                        let mut count = 0u32;
+                        unsafe { list.Count(&mut count)? };
+                        for i in 0..count {
+                            let cookie = unsafe { list.GetValueAtIndex(i)? };
+                            let domain = text(|p| unsafe { cookie.Domain(p) });
+                            if crate::history::host_matches_site(&domain, &t2) {
+                                let clean = domain.trim().trim_matches('.').to_ascii_lowercase();
+                                if !clean.is_empty() {
+                                    guard.0.push(clean);
+                                }
+                                if clear_cookies && unsafe { manager.DeleteCookie(&cookie) }.is_ok()
+                                {
+                                    guard.1 += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }),
+            )
+            .is_ok()
+            {
+                let guard = collected.borrow();
+                for h in &guard.0 {
+                    matched_hosts.insert(h.clone());
+                }
+                deleted_cookies = guard.1;
+            }
+        }
+
+        if clear_cache_and_storage || clear_cookies {
+            let storage_types = match (clear_cookies, clear_cache_and_storage) {
+                (true, true) => {
+                    "cookies,cache_storage,local_storage,indexeddb,service_workers,websql,file_systems"
+                }
+                (true, false) => "cookies",
+                (false, true) => {
+                    "cache_storage,local_storage,indexeddb,service_workers,websql,file_systems"
+                }
+                (false, false) => "",
+            };
+            if !storage_types.is_empty() {
+                for host in matched_hosts.iter().take(12) {
+                    for scheme in ["https", "http"] {
+                        let origin = format!("{scheme}://{host}");
+                        let params = serde_json::json!({
+                            "origin": origin,
+                            "storageTypes": storage_types,
+                        })
+                        .to_string();
+                        let core = self.core.clone();
+                        let _ = CallDevToolsProtocolMethodCompletedHandler::wait_for_async_operation(
+                            Box::new(move |handler| unsafe {
+                                core.CallDevToolsProtocolMethod(
+                                    &HSTRING::from("Storage.clearDataForOrigin"),
+                                    &HSTRING::from(&params),
+                                    &handler,
+                                )
+                                .map_err(webview2_com::Error::WindowsError)
+                            }),
+                            Box::new(|status, _| status),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(deleted_cookies)
     }
     pub fn find_start(
         &self,

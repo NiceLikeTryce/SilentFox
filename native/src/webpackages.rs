@@ -20,6 +20,8 @@ pub struct Installed {
     pub folder: String,
     #[serde(default)]
     pub registered_path: Option<PathBuf>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 fn store() -> Result<PathBuf, String> {
     std::env::current_exe()
@@ -126,7 +128,9 @@ pub fn entries() -> Vec<Entry> {
             id: rec.guid,
             name: rec.name,
             version: rec.version,
-            status: "SilentFox web tabs".into(),
+            status: rec
+                .note
+                .unwrap_or_else(|| "SilentFox web tabs".into()),
             enabled: rec.enabled,
         })
         .collect()

@@ -21,6 +21,7 @@ mod proxy_switch;
 mod recovery;
 mod history;
 mod history_library;
+mod site_data_ui;
 mod scrollbar;
 mod shortcuts;
 mod logins;
@@ -338,6 +339,7 @@ impl Browser {
             address_host.handle.hwnd().unwrap() as _,
             address.handle.hwnd().unwrap() as _,
         );
+        let retention_days = prefs.retention_days();
         let app = Self {
             closing: Cell::new(false),
             allow_page_focus: Cell::new(true),
@@ -353,8 +355,14 @@ impl Browser {
             history_db: if private_window() {
                 None
             } else {
-                std::env::current_exe().ok()
+                std::env::current_exe()
+                    .ok()
                     .and_then(|exe| history::open(exe.parent()?).ok())
+                    .inspect(|db| {
+                        if retention_days > 0 {
+                            let _ = history::prune_older_than_days(db, retention_days);
+                        }
+                    })
             },
             new_window_requested: Cell::new(false),
             exit_requested: Cell::new(false),
@@ -2248,6 +2256,9 @@ impl Browser {
         if !matches!(u.scheme(), "http" | "https") {
             return;
         }
+        if !self.prefs.borrow().should_remember_history() {
+            return;
+        }
         {
             let mut recent = self.recent.borrow_mut();
             if recent.first() == Some(u) {
@@ -2459,6 +2470,8 @@ impl Browser {
             personalize::SHORTCUT_SETTINGS => return shortcuts::settings(self),
             personalize::SAVED_LOGINS => return logins::show(self),
             personalize::CLEAR_DATA => return self.clear_data(),
+            personalize::MANAGE_SITE_DATA => return self.manage_site_data(),
+            personalize::CLEAR_ON_CLOSE => return self.configure_clear_on_close(),
             personalize::INSTALL_VPN => {
                 if let Err(error) = proxy_switch::install_vpn() {
                     dialogs::info(&self.window, "Install 1-Click VPN", &error.to_string());
@@ -2569,38 +2582,279 @@ impl Browser {
                         }
                     }
                 }
+                personalize::HISTORY_RETENTION => {
+                    self.edit_pref(|p| personalize::set(p, i, choice - 1));
+                    let days = self.prefs.borrow().retention_days();
+                    if days > 0 {
+                        if let Some(db) = &self.history_db {
+                            let _ = history::prune_older_than_days(db, days);
+                        }
+                    }
+                }
                 _ => self.edit_pref(|p| personalize::set(p, i, choice - 1)),
             }
         }
     }
+    fn any_web(&self) -> Option<Rc<engine::Tab>> {
+        self.current_web()
+            .or_else(|| self.tabs.borrow().iter().find_map(|tab| tab.web.clone()))
+            .or_else(|| self.warm_web.borrow().clone())
+    }
+
+    fn history_dir(&self) -> Option<std::path::PathBuf> {
+        if private_window() {
+            None
+        } else {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        }
+    }
+
+    fn purge_site_from_memory(&self, site: &str) {
+        self.recent.borrow_mut().retain(|u| {
+            u.host_str()
+                .is_none_or(|h| !history::host_matches_site(h, site))
+        });
+        self.recent_titles.borrow_mut().retain(|raw, _| {
+            Url::parse(raw)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| !history::host_matches_site(h, site)))
+                .unwrap_or(true)
+        });
+        if !private_window() {
+            self.edit_pref(|p| {
+                p.address_choices.retain(|(raw, _)| {
+                    Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| !history::host_matches_site(h, site)))
+                        .unwrap_or(true)
+                });
+                p.address_titles.retain(|raw, _| {
+                    Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| !history::host_matches_site(h, site)))
+                        .unwrap_or(true)
+                });
+            });
+        }
+        self.update_completion();
+    }
+
+    fn purge_url_from_memory(&self, url: &str) {
+        self.recent.borrow_mut().retain(|u| u.as_str() != url);
+        self.recent_titles.borrow_mut().remove(url);
+        if !private_window() {
+            self.edit_pref(|p| {
+                p.address_choices.retain(|(u, _)| u != url);
+                p.address_titles.remove(url);
+            });
+        }
+        self.update_completion();
+    }
+
+    fn manage_site_data(&self) {
+        let web = self.any_web();
+        let hist_dir = self.history_dir();
+        let profile = proxy_switch::web_profile().ok();
+        let cleared_history_sites = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let web_load = web.clone();
+        let dir_load = hist_dir.clone();
+        let prof_load = profile.clone();
+
+        let web_clear = web.clone();
+        let dir_clear = hist_dir.clone();
+        let prof_clear = profile.clone();
+        let cleared_sites_cb = cleared_history_sites.clone();
+
+        let web_list = web.clone();
+        let prof_list = profile.clone();
+
+        let web_del = web.clone();
+        let prof_del = profile.clone();
+
+        let res = site_data_ui::manage_sites(
+            &self.window,
+            move || {
+                let cookies = web_load
+                    .as_ref()
+                    .and_then(|w| w.list_cookies().ok())
+                    .or_else(|| {
+                        prof_load
+                            .as_ref()
+                            .and_then(|p| cookies::list_offline(p).ok())
+                    })
+                    .unwrap_or_default();
+                let visits = dir_load
+                    .as_ref()
+                    .and_then(|d| history::open(d).ok())
+                    .and_then(|db| history::site_counts(&db).ok())
+                    .unwrap_or_default();
+                site_data_ui::summarize_sites(&cookies, &visits)
+            },
+            move |site, clear_cookies, clear_cache, clear_history| {
+                let mut parts = Vec::new();
+                if clear_cookies || clear_cache {
+                    if let Some(w) = web_clear.as_ref() {
+                        let removed = w.clear_site_data(site, clear_cookies, clear_cache)?;
+                        if clear_cookies {
+                            parts.push(format!(
+                                "{removed} {}",
+                                if removed == 1 { "cookie" } else { "cookies" }
+                            ));
+                        }
+                        if clear_cache {
+                            parts.push("cache & storage".into());
+                        }
+                    } else if clear_cookies {
+                        if let Some(p) = prof_clear.as_ref() {
+                            let removed =
+                                cookies::delete_site_offline(p, site).map_err(|e| e.to_string())?;
+                            parts.push(format!(
+                                "{removed} {}",
+                                if removed == 1 { "cookie" } else { "cookies" }
+                            ));
+                        }
+                        if clear_cache {
+                            parts.push("cache (open a web tab for live storage)".into());
+                        }
+                    } else if clear_cache {
+                        return Err(
+                            "Open any web tab first to clear cached storage for a site.".into(),
+                        );
+                    }
+                }
+                if clear_history {
+                    if let Some(d) = dir_clear.as_ref() {
+                        if let Ok(db) = history::open(d) {
+                            let n = history::delete_site(&db, site).map_err(|e| e.to_string())?;
+                            parts.push(format!(
+                                "{n} history {}",
+                                if n == 1 { "entry" } else { "entries" }
+                            ));
+                        }
+                    }
+                    cleared_sites_cb.borrow_mut().push(site.to_owned());
+                }
+                if parts.is_empty() {
+                    Ok(format!("Nothing selected to clear for {site}."))
+                } else {
+                    Ok(format!("Cleared {} for {site}.", parts.join(", ")))
+                }
+            },
+            move |site| {
+                web_list
+                    .as_ref()
+                    .and_then(|w| w.list_cookies().ok())
+                    .or_else(|| {
+                        prof_list
+                            .as_ref()
+                            .and_then(|p| cookies::list_offline(p).ok())
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| history::host_matches_site(&c.domain, site))
+                    .collect()
+            },
+            move |cookie| {
+                if let Some(w) = web_del.as_ref() {
+                    w.delete_cookie(&cookie.name, &cookie.domain, &cookie.path)
+                } else if let Some(p) = prof_del.as_ref() {
+                    cookies::delete_single_offline(p, &cookie.domain, &cookie.name, &cookie.path)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("Profile unavailable.".into())
+                }
+            },
+        );
+        for site in cleared_history_sites.borrow().iter() {
+            self.purge_site_from_memory(site);
+        }
+        match res {
+            Ok(site_data_ui::ManageAction::OpenClearAll) => self.clear_data(),
+            Ok(site_data_ui::ManageAction::Done) => {}
+            Err(error) => dialogs::info(&self.window, "Manage site data", &error.to_string()),
+        }
+    }
+
+    fn configure_clear_on_close(&self) {
+        let prefs = self.prefs.borrow();
+        let initial = site_data_ui::ClearOnCloseConfig {
+            enabled: prefs.clear_on_close,
+            history: prefs.clear_on_close_history,
+            cookies: prefs.clear_on_close_cookies,
+            cache: prefs.clear_on_close_cache,
+            downloads: prefs.clear_on_close_downloads,
+        };
+        drop(prefs);
+        match site_data_ui::clear_on_close_dialog(&self.window, initial) {
+            Ok(Some(cfg)) => {
+                self.edit_pref(|p| {
+                    if cfg.enabled && p.history_mode == 0 {
+                        p.history_mode = 2;
+                    }
+                    p.clear_on_close = cfg.enabled;
+                    p.clear_on_close_history = cfg.history;
+                    p.clear_on_close_cookies = cfg.cookies;
+                    p.clear_on_close_cache = cfg.cache;
+                    p.clear_on_close_downloads = cfg.downloads;
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                dialogs::info(&self.window, "Clear on close", &error.to_string());
+            }
+        }
+    }
+
     fn clear_data(&self) {
-        let Ok(Some(selection)) = dialogs::clear_browsing_data(&self.window) else { return; };
+        let Ok(Some(selection)) = dialogs::clear_browsing_data(&self.window) else {
+            return;
+        };
+        if selection.open_manage_sites {
+            self.manage_site_data();
+            return;
+        }
         let history = selection.history;
         let site_data = selection.cookies;
         let cache = selection.cache;
+        let autofill = selection.autofill;
         let since = selection.range.since_epoch_secs();
-        let web = self.current_web().or_else(|| self.tabs.borrow().iter().find_map(|tab| tab.web.clone()))
-            .or_else(|| self.warm_web.borrow().clone());
+        let web = self.any_web();
         if let Some(web) = web {
-            if let Err(error) = web.clear_data(history, site_data, cache, since) {
+            if let Err(error) = web.clear_data(history, site_data, cache, autofill, history, since)
+            {
                 dialogs::info(&self.window, "Clear browsing data", &error);
                 return;
             }
-        } else if site_data || cache {
-            dialogs::info(&self.window, "Clear browsing data", "Open a web tab to access site data and the cache.");
+        } else if site_data && since.is_none() {
+            if let Ok(profile) = proxy_switch::web_profile() {
+                if let Err(error) = cookies::clear_all_offline(&profile) {
+                    dialogs::info(&self.window, "Clear browsing data", &error.to_string());
+                    return;
+                }
+            }
+            if cache || autofill {
+                dialogs::info(
+                    &self.window,
+                    "Clear browsing data",
+                    "Cookies cleared. Open a web tab to clear cached files or autofill.",
+                );
+                return;
+            }
+        } else if site_data || cache || autofill {
+            dialogs::info(
+                &self.window,
+                "Clear browsing data",
+                "Open a web tab to access site data, cache, and autofill.",
+            );
             return;
         }
         if history {
             if let Some(db) = &self.history_db {
-                let db_result = if let Some(start_secs) = since {
-                    db.execute(
-                        "DELETE FROM visits WHERE visited >= ?1",
-                        rusqlite::params![(start_secs * 1000.0) as i64],
-                    )
-                } else {
-                    db.execute("DELETE FROM visits", [])
-                };
-                if let Err(error) = db_result {
+                if let Err(error) = history::delete_since(db, since) {
                     dialogs::info(&self.window, "Clear browsing data", &error.to_string());
                     return;
                 }
@@ -2615,6 +2869,7 @@ impl Browser {
                     });
                 }
             }
+            self.update_completion();
         }
         dialogs::info(&self.window, "Clear browsing data", "Selected data cleared.");
     }
@@ -2830,19 +3085,79 @@ impl Browser {
             }
             return;
         }
-        let rows = self.history_db.as_ref().and_then(|db| history::rows(db).ok())
-            .unwrap_or_else(|| self.recent.borrow().iter()
-                .map(|u| history::Record {
-                    url: u.to_string(),
-                    title: self.recent_titles.borrow().get(u.as_str()).cloned().unwrap_or_default(),
-                    age: 0, date: String::new(),
-                }).collect());
-        match history_library::open(&self.window, rows) {
-            Ok(Some(url)) => {
+        let rows = self
+            .history_db
+            .as_ref()
+            .and_then(|db| history::rows(db).ok())
+            .unwrap_or_else(|| {
+                self.recent
+                    .borrow()
+                    .iter()
+                    .map(|u| history::Record {
+                        url: u.to_string(),
+                        title: self
+                            .recent_titles
+                            .borrow()
+                            .get(u.as_str())
+                            .cloned()
+                            .unwrap_or_default(),
+                        age: 0,
+                        date: String::new(),
+                    })
+                    .collect()
+            });
+        let hist_dir = self.history_dir();
+        let web = self.any_web();
+        let profile = proxy_switch::web_profile().ok();
+        let deleted_urls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let forgotten_sites = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let dir_del = hist_dir.clone();
+        let urls_cb = deleted_urls.clone();
+        let dir_forget = hist_dir;
+        let sites_cb = forgotten_sites.clone();
+
+        let outcome = history_library::open(
+            &self.window,
+            rows,
+            move |url| {
+                if let Some(d) = dir_del.as_ref() {
+                    if let Ok(db) = history::open(d) {
+                        let _ = history::delete_url(&db, url);
+                    }
+                }
+                urls_cb.borrow_mut().push(url.to_owned());
+                true
+            },
+            move |site| {
+                if let Some(w) = web.as_ref() {
+                    let _ = w.clear_site_data(site, true, true);
+                } else if let Some(p) = profile.as_ref() {
+                    let _ = cookies::delete_site_offline(p, site);
+                }
+                if let Some(d) = dir_forget.as_ref() {
+                    if let Ok(db) = history::open(d) {
+                        let _ = history::delete_site(&db, site);
+                    }
+                }
+                sites_cb.borrow_mut().push(site.to_owned());
+                true
+            },
+        );
+        for url in deleted_urls.borrow().iter() {
+            self.purge_url_from_memory(url);
+        }
+        for site in forgotten_sites.borrow().iter() {
+            self.purge_site_from_memory(site);
+        }
+        match outcome {
+            Ok(Some(history_library::Outcome::Open(url))) => {
                 if let Ok(u) = Url::parse(&url) {
                     self.navigate(u, None, false)
                 }
             }
+            Ok(Some(history_library::Outcome::ClearHistory)) => self.clear_data(),
+            Ok(Some(history_library::Outcome::ManageSites)) => self.manage_site_data(),
             Ok(None) => {}
             Err(e) => {
                 dialogs::info(&self.window, "Library", &e.to_string());
@@ -3395,6 +3710,7 @@ impl Browser {
             (0, String::new(), false),
             (8, "History".into(), ready),
             (32, caption("Clear browsing data…", shortcuts::Action::ClearData), ready),
+            (33, "Manage site cookies & data…".into(), ready),
             (9, "Bookmarks".into(), ready),
             (10, "Import browser data".into(), true),
             (11, caption("Downloads", shortcuts::Action::Downloads), true),
@@ -3489,6 +3805,7 @@ impl Browser {
             }
             8 => self.library(true),
             32 => self.clear_data(),
+            33 => self.manage_site_data(),
             9 => self.library(false),
             10 => self.import_bookmarks(),
             23 => dialogs::about(&self.window),
@@ -5493,9 +5810,32 @@ fn run() -> Result<(), nwg::NwgError> {
     }
     window_state::flush_saves();
     if !private_window() {
+        let close_cleanup = windows
+            .first()
+            .map(|w| w.app.prefs.borrow().close_cleanup())
+            .unwrap_or((false, false, false, false));
+        let (cl_hist, cl_cook, cl_cache, cl_dl) = close_cleanup;
+        if cl_hist || cl_cook || cl_cache || cl_dl {
+            if let Some(web) = windows.iter().find_map(|w| w.app.any_web()) {
+                let _ = web.clear_data(cl_hist, cl_cook, cl_cache, false, cl_dl, None);
+            }
+            if cl_hist {
+                if let Some(first) = windows.first() {
+                    if let Some(db) = &first.app.history_db {
+                        let _ = history::delete_since(db, None);
+                    }
+                    first.app.edit_pref(|p| {
+                        p.address_choices.clear();
+                        p.address_titles.clear();
+                    });
+                }
+            }
+        }
         drop(windows);
         if let Ok(profile) = proxy_switch::web_profile() {
-            if let Err(error) = cookies::clear_tracking(&profile) {
+            if cl_cook {
+                let _ = cookies::clear_all_offline(&profile);
+            } else if let Err(error) = cookies::clear_tracking(&profile) {
                 eprintln!("Could not clear SilentFox tracking cookies: {error}");
             }
         }

@@ -297,9 +297,30 @@ impl Surface {
         self.settings_offset.set(offset);
         let mut position = 0usize;
         let mut row = 0;
-        let fields = [INSTALL_VPN, SHOW_VPN].into_iter().chain(
+        let fields = [
+            INSTALL_VPN,
+            SHOW_VPN,
+            HISTORY_MODE,
+            HISTORY_RETENTION,
+            CLEAR_ON_CLOSE,
+            CLEAR_DATA,
+            MANAGE_SITE_DATA,
+        ]
+        .into_iter()
+        .chain(
             (0..self.fields.len())
-                .filter(|&index| !matches!(index, INSTALL_VPN | SHOW_VPN))
+                .filter(|&index| {
+                    !matches!(
+                        index,
+                        INSTALL_VPN
+                            | SHOW_VPN
+                            | HISTORY_MODE
+                            | HISTORY_RETENTION
+                            | CLEAR_ON_CLOSE
+                            | CLEAR_DATA
+                            | MANAGE_SITE_DATA
+                    )
+                })
                 .map(|index| match index {
                     SHORTCUT_SETTINGS => RIVATUNER,
                     RIVATUNER => SHORTCUT_SETTINGS,

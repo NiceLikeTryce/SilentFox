@@ -41,6 +41,12 @@ pub fn pick_color(owner: &nwg::Window, initial: u32) -> Option<u32> {
 fn modal(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>, primary: isize) {
     modal_with_entry(owner, win, done, None, primary);
 }
+pub(super) fn modal_public(owner: &nwg::Window, win: &nwg::Window, done: &Cell<bool>, primary: isize) {
+    modal(owner, win, done, primary);
+}
+pub(super) unsafe fn mark_custom_button(hwnd: isize) {
+    SetPropW(hwnd, CUSTOM_BUTTON, 1);
+}
 pub(super) fn modal_with_entry(
     owner: &nwg::Window,
     win: &nwg::Window,
@@ -1101,7 +1107,7 @@ pub(super) fn round_window(window: &nwg::Window) {
     }
 }
 
-fn outline_window(window: &nwg::Window) {
+pub(super) fn outline_window(window: &nwg::Window) {
     const DARK_GREY_OUTLINE: u32 = 0x0052_4d4a;
     unsafe {
         let hwnd = window.handle.hwnd().unwrap() as isize;
@@ -1113,7 +1119,7 @@ fn outline_window(window: &nwg::Window) {
     }
 }
 
-fn owner_draw_listbox_flags() -> nwg::ListBoxFlags {
+pub(super) fn owner_draw_listbox_flags() -> nwg::ListBoxFlags {
     const LBS_OWNERDRAWFIXED: u32 = 0x0010;
     const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
     unsafe {
@@ -1125,7 +1131,7 @@ fn owner_draw_listbox_flags() -> nwg::ListBoxFlags {
     }
 }
 
-unsafe fn install_modern_list(hwnd: isize, row_height_logical: i32, surface: u32) {
+pub(super) unsafe fn install_modern_list(hwnd: isize, row_height_logical: i32, surface: u32) {
     const LB_SETITEMHEIGHT: u32 = 0x01A0;
     remove_field_outline(hwnd);
     SetPropW(hwnd, LIST_SURFACE, (0x0100_0000u32 | (surface & 0x00ff_ffff)) as isize);
@@ -1138,7 +1144,7 @@ unsafe fn install_modern_list(hwnd: isize, row_height_logical: i32, surface: u32
     crate::scrollbar::install(hwnd, surface);
 }
 
-unsafe fn list_hovered_index(hwnd: isize) -> Option<usize> {
+pub(super) unsafe fn list_hovered_index(hwnd: isize) -> Option<usize> {
     let raw = GetPropW(hwnd, LIST_HOVER);
     (raw > 0).then_some((raw - 1) as usize)
 }
@@ -3198,14 +3204,20 @@ pub fn choose(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClearTimeRange {
     LastHour,
+    LastTwoHours,
+    LastFourHours,
+    Today,
     Last24Hours,
     Last7Days,
     Everything,
 }
 
 impl ClearTimeRange {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
         Self::LastHour,
+        Self::LastTwoHours,
+        Self::LastFourHours,
+        Self::Today,
         Self::Last24Hours,
         Self::Last7Days,
         Self::Everything,
@@ -3214,6 +3226,9 @@ impl ClearTimeRange {
     fn label(self) -> &'static str {
         match self {
             Self::LastHour => "Last hour",
+            Self::LastTwoHours => "Last two hours",
+            Self::LastFourHours => "Last four hours",
+            Self::Today => "Today",
             Self::Last24Hours => "Last 24 hours",
             Self::Last7Days => "Last 7 days",
             Self::Everything => "Everything",
@@ -3221,16 +3236,32 @@ impl ClearTimeRange {
     }
 
     pub fn since_epoch_secs(self) -> Option<f64> {
-        let span = match self {
-            Self::LastHour => 3600.0,
-            Self::Last24Hours => 86_400.0,
-            Self::Last7Days => 7.0 * 86_400.0,
-            Self::Everything => return None,
-        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
+        let span = match self {
+            Self::LastHour => 3600.0,
+            Self::LastTwoHours => 7200.0,
+            Self::LastFourHours => 14_400.0,
+            Self::Today => {
+                // Local midnight using Win32 GetLocalTime
+                unsafe {
+                    use windows_sys::Win32::Foundation::SYSTEMTIME;
+                    extern "system" {
+                        fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
+                    }
+                    let mut st: SYSTEMTIME = std::mem::zeroed();
+                    GetLocalTime(&mut st);
+                    f64::from(st.wHour) * 3600.0
+                        + f64::from(st.wMinute) * 60.0
+                        + f64::from(st.wSecond)
+                }
+            }
+            Self::Last24Hours => 86_400.0,
+            Self::Last7Days => 7.0 * 86_400.0,
+            Self::Everything => return None,
+        };
         Some((now - span).max(0.0))
     }
 }
@@ -3240,7 +3271,9 @@ pub struct ClearDataSelection {
     pub history: bool,
     pub cookies: bool,
     pub cache: bool,
+    pub autofill: bool,
     pub range: ClearTimeRange,
+    pub open_manage_sites: bool,
 }
 
 pub fn clear_browsing_data(
@@ -3253,41 +3286,49 @@ pub fn clear_browsing_data(
         UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
     };
 
-    const OPTIONS: [(&str, &str); 3] = [
+    const OPTIONS: [(&str, &str); 4] = [
         (
-            "Browsing history",
-            "Visited pages, recent sites, and address bar suggestions",
+            "Browsing & download history",
+            "Visited pages, recent sites, address suggestions, and downloads",
         ),
         (
             "Cookies and site data",
             "Site logins and preferences. Signs you out of websites.",
         ),
         (
-            "Cached files",
-            "Temporary images, scripts, and saved page files",
+            "Temporary cached files",
+            "Cached images, scripts, and saved page files",
+        ),
+        (
+            "Saved form & autofill data",
+            "Text previously entered into website forms",
         ),
     ];
-    const WIDTH: u32 = 472;
-    const HEIGHT: u32 = 430;
+    const WIDTH: u32 = 492;
+    const HEIGHT: u32 = 502;
     const MARGIN: i32 = 20;
     const RANGE_TOP: i32 = 40;
     const CARD_TOP: i32 = 84;
-    const CARD_HEIGHT: i32 = 64;
-    const CARD_GAP: i32 = 10;
+    const CARD_HEIGHT: i32 = 62;
+    const CARD_GAP: i32 = 9;
 
-    let w = window(owner, "Clear browsing data", (WIDTH as i32, HEIGHT as i32))?;
+    let w = window(
+        owner,
+        "Clear browsing data and cookies",
+        (WIDTH as i32, HEIGHT as i32),
+    )?;
     w.set_size(WIDTH, HEIGHT);
     round_window(&w);
     outline_window(&w);
     let (client_w, client_h) = w.size();
     let card_w = (client_w as i32 - MARGIN * 2).max(200) as u32;
-    let footer_y = (client_h as i32 - 46).max(CARD_TOP + CARD_HEIGHT * 3 + CARD_GAP * 2 + 42);
+    let footer_y = (client_h as i32 - 46).max(CARD_TOP + CARD_HEIGHT * 4 + CARD_GAP * 3 + 42);
 
-    let range_btn = button(&w, "Time range: Everything  ▾", MARGIN, RANGE_TOP)?;
+    let range_btn = button(&w, "When: Everything  ▾", MARGIN, RANGE_TOP)?;
     range_btn.set_size(card_w, 32);
 
     let mut cards = Vec::with_capacity(OPTIONS.len());
-    let mut card_hwnds = [0isize; 3];
+    let mut card_hwnds = [0isize; 4];
     for (index, (title, _)) in OPTIONS.iter().enumerate() {
         let card = chrome::shortcut_button(&w, title)?;
         let y = CARD_TOP + index as i32 * (CARD_HEIGHT + CARD_GAP);
@@ -3301,16 +3342,18 @@ pub fn clear_browsing_data(
         cards.push(card);
     }
 
-    let toggle_all = button(&w, "Select all", MARGIN, footer_y)?;
-    toggle_all.set_size(104, 32);
-    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 210, footer_y)?;
-    cancel.set_size(92, 32);
-    let clear = button(&w, "Clear data", client_w as i32 - MARGIN - 108, footer_y)?;
-    clear.set_size(108, 32);
+    let manage_sites = button(&w, "Specific sites...", MARGIN, footer_y)?;
+    manage_sites.set_size(120, 32);
+    let toggle_all = button(&w, "Select all", MARGIN + 128, footer_y)?;
+    toggle_all.set_size(94, 32);
+    let cancel = button(&w, "Cancel", client_w as i32 - MARGIN - 196, footer_y)?;
+    cancel.set_size(84, 32);
+    let clear = button(&w, "Clear data", client_w as i32 - MARGIN - 104, footer_y)?;
+    clear.set_size(104, 32);
 
     let primary = clear.handle.hwnd().unwrap() as isize;
     let win_hwnd = w.handle.hwnd().unwrap() as isize;
-    let state = Rc::new(Cell::new([true, false, true]));
+    let state = Rc::new(Cell::new([true, false, true, false]));
     let range_state = Rc::new(Cell::new(ClearTimeRange::Everything));
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
@@ -3332,7 +3375,7 @@ pub fn clear_browsing_data(
                     chrome::buffered(dc, ps.rcPaint, |buffer| {
                         chrome::fill(buffer, &client, palette.panel);
                         SetBkMode(buffer, TRANSPARENT as i32);
-                        let sub_font = chrome::cached_font(-(13.5 * scale).round() as i32, 400);
+                        let sub_font = chrome::cached_font(-(13.0 * scale).round() as i32, 400);
                         let old_font = SelectObject(buffer, sub_font);
                         let muted = theme::mix(palette.panel, palette.panel_ink, 62);
                         SetTextColor(buffer, muted);
@@ -3344,7 +3387,7 @@ pub fn clear_browsing_data(
                         };
                         DrawTextW(
                             buffer,
-                            chrome::wide("Choose what to remove from SilentFox.").as_ptr(),
+                            chrome::wide("Clear across all sites, or click Specific sites below.").as_ptr(),
                             -1,
                             &mut subtitle_rect,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
@@ -3359,12 +3402,12 @@ pub fn clear_browsing_data(
                         } else if selected_count == 0 {
                             ("Select at least one item to clear.".to_owned(), muted)
                         } else if selected_count == 1 {
-                            ("1 of 3 items selected".to_owned(), muted)
+                            ("1 of 4 items selected".to_owned(), muted)
                         } else {
-                            (format!("{selected_count} of 3 items selected"), muted)
+                            (format!("{selected_count} of 4 items selected"), muted)
                         };
                         SetTextColor(buffer, note_color);
-                        let note_top = CARD_TOP + 3 * CARD_HEIGHT + 2 * CARD_GAP + 10;
+                        let note_top = CARD_TOP + 4 * CARD_HEIGHT + 3 * CARD_GAP + 10;
                         let mut note_rect = RECT {
                             left: px(MARGIN),
                             top: px(note_top),
@@ -3437,7 +3480,7 @@ pub fn clear_browsing_data(
                     } else {
                         theme::mix(palette.panel, palette.panel_ink, 14)
                     };
-                    let diameter = 20.0 * scale;
+                    let diameter = 18.0 * scale;
                     chrome::rounded_fill(
                         dc,
                         (rect.left as f32, rect.top as f32, width, height),
@@ -3454,10 +3497,10 @@ pub fn clear_browsing_data(
                         255,
                     );
 
-                    let box_size = 20.0 * scale;
-                    let box_x = rect.left as f32 + 16.0 * scale;
+                    let box_size = 19.0 * scale;
+                    let box_x = rect.left as f32 + 15.0 * scale;
                     let box_y = rect.top as f32 + (height - box_size) * 0.5;
-                    let box_diameter = 10.0 * scale;
+                    let box_diameter = 9.0 * scale;
                     if checked {
                         chrome::rounded_fill(
                             dc,
@@ -3489,19 +3532,19 @@ pub fn clear_browsing_data(
                         );
                     }
 
-                    let text_left = rect.left + (50.0 * scale).round() as i32;
+                    let text_left = rect.left + (48.0 * scale).round() as i32;
                     let text_right = rect.right - (16.0 * scale).round() as i32;
                     let (title, desc) = OPTIONS[index];
                     SetBkMode(dc, TRANSPARENT as i32);
 
-                    let title_font = chrome::cached_font(-(14.5 * scale).round() as i32, 600);
+                    let title_font = chrome::cached_font(-(14.0 * scale).round() as i32, 600);
                     let old_font = SelectObject(dc, title_font);
                     SetTextColor(dc, palette.panel_ink);
                     let mut title_rect = RECT {
                         left: text_left,
-                        top: rect.top + (11.0 * scale).round() as i32,
+                        top: rect.top + (10.0 * scale).round() as i32,
                         right: text_right,
-                        bottom: rect.top + (33.0 * scale).round() as i32,
+                        bottom: rect.top + (31.0 * scale).round() as i32,
                     };
                     DrawTextW(
                         dc,
@@ -3512,14 +3555,14 @@ pub fn clear_browsing_data(
                     );
                     SelectObject(dc, old_font);
 
-                    let desc_font = chrome::cached_font(-(12.5 * scale).round() as i32, 400);
+                    let desc_font = chrome::cached_font(-(12.0 * scale).round() as i32, 400);
                     let old_font = SelectObject(dc, desc_font);
                     SetTextColor(dc, theme::mix(palette.panel, palette.panel_ink, 62));
                     let mut desc_rect = RECT {
                         left: text_left,
-                        top: rect.top + (34.0 * scale).round() as i32,
+                        top: rect.top + (32.0 * scale).round() as i32,
                         right: text_right,
-                        bottom: rect.bottom - (10.0 * scale).round() as i32,
+                        bottom: rect.bottom - (9.0 * scale).round() as i32,
                     };
                     DrawTextW(
                         dc,
@@ -3547,11 +3590,11 @@ pub fn clear_browsing_data(
         let repaint = |hwnd: isize| unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
         };
-        let sync_controls = |bits: [bool; 3]| {
+        let sync_controls = |bits: [bool; 4]| {
             let any = bits.iter().any(|&v| v);
             let all = bits.iter().all(|&v| v);
             clear.set_enabled(any);
-            toggle_all.set_text(if all { "Deselect all" } else { "Select all" });
+            toggle_all.set_text(if all { "Clear checks" } else { "Select all" });
             repaint(clear_hwnd);
             repaint(toggle_hwnd);
             repaint(win_hwnd);
@@ -3559,6 +3602,17 @@ pub fn clear_browsing_data(
         match ev {
             nwg::Event::OnWindowClose => d.set(true),
             nwg::Event::OnButtonClick if control == cancel => d.set(true),
+            nwg::Event::OnButtonClick if control == manage_sites => {
+                *r.borrow_mut() = Some(ClearDataSelection {
+                    history: false,
+                    cookies: false,
+                    cache: false,
+                    autofill: false,
+                    range: click_range.get(),
+                    open_manage_sites: true,
+                });
+                d.set(true);
+            }
             nwg::Event::OnButtonClick if control == range_btn => {
                 let current = click_range.get();
                 let menu_items: Vec<(usize, String, bool)> = ClearTimeRange::ALL
@@ -3577,16 +3631,16 @@ pub fn clear_browsing_data(
                 if let Some(&picked) = choice.checked_sub(1).and_then(|i| ClearTimeRange::ALL.get(i))
                 {
                     click_range.set(picked);
-                    range_btn.set_text(&format!("Time range: {}  ▾", picked.label()));
+                    range_btn.set_text(&format!("When: {}  ▾", picked.label()));
                     repaint(range_hwnd);
                 }
             }
             nwg::Event::OnButtonClick if control == toggle_all => {
                 let bits = click_state.get();
                 let next = if bits.iter().all(|&v| v) {
-                    [false, false, false]
+                    [false, false, false, false]
                 } else {
-                    [true, true, true]
+                    [true, true, true, true]
                 };
                 click_state.set(next);
                 for hwnd in card_hwnds {
@@ -3601,7 +3655,9 @@ pub fn clear_browsing_data(
                         history: bits[0],
                         cookies: bits[1],
                         cache: bits[2],
+                        autofill: bits[3],
                         range: click_range.get(),
+                        open_manage_sites: false,
                     });
                     d.set(true);
                 }
@@ -3673,7 +3729,7 @@ fn clear_browsing_data_dialog_uses_rounded_modern_cards_without_search_or_listbo
             && PtInRegion(region, 0, height - 1) == 0;
         DeleteObject(region);
         PROBE.set(
-            cards == 3
+            cards == 4
                 && !has_edit_or_list
                 && rounded
                 && GetPropW(dialog, WINDOW_OUTLINE) != 0
@@ -3704,7 +3760,9 @@ fn clear_browsing_data_dialog_uses_rounded_modern_cards_without_search_or_listbo
             history: true,
             cookies: true,
             cache: true,
+            autofill: false,
             range: ClearTimeRange::Everything,
+            open_manage_sites: false,
         })
     );
 }

@@ -4,17 +4,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn clear_tracking(profile: &Path) -> rusqlite::Result<()> {
-    let database = profile.join("EBWebView/Default/Network/Cookies");
-    if !database.is_file() {
-        return Ok(());
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieRecord {
+    pub domain: String,
+    pub name: String,
+    pub path: String,
+    pub is_session: bool,
+    pub is_secure: bool,
+    pub is_http_only: bool,
+    pub expires_unix: Option<i64>,
+}
 
-    // Wait for WebView2 to release its database lock after closing the last view.
-    // If another SilentFox process still holds the profile, cleanup runs when it exits.
+fn with_retry<T>(
+    database: &Path,
+    mut op: impl FnMut(&Path) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match delete_tracking(&database) {
+        match op(database) {
             Err(Error::SqliteFailure(error, _))
                 if matches!(
                     error.code,
@@ -26,6 +33,121 @@ pub fn clear_tracking(profile: &Path) -> rusqlite::Result<()> {
             result => return result,
         }
     }
+}
+
+pub fn clear_tracking(profile: &Path) -> rusqlite::Result<()> {
+    let database = profile.join("EBWebView/Default/Network/Cookies");
+    if !database.is_file() {
+        return Ok(());
+    }
+    with_retry(&database, delete_tracking)
+}
+
+pub fn clear_all_offline(profile: &Path) -> rusqlite::Result<()> {
+    let database = profile.join("EBWebView/Default/Network/Cookies");
+    if !database.is_file() {
+        return Ok(());
+    }
+    with_retry(&database, |db| {
+        let mut connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(Duration::from_millis(100))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        tx.execute("DELETE FROM cookies", [])?;
+        tx.commit()
+    })
+}
+
+pub fn list_offline(profile: &Path) -> rusqlite::Result<Vec<CookieRecord>> {
+    let database = profile.join("EBWebView/Default/Network/Cookies");
+    if !database.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_millis(100))?;
+    let mut stmt = connection.prepare(
+        "SELECT host_key, name, path, is_secure, is_httponly, is_persistent, expires_utc
+         FROM cookies ORDER BY host_key, name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let is_persistent: i64 = row.get(5).unwrap_or(0);
+        let chrome_us: i64 = row.get(6).unwrap_or(0);
+        // Chrome stores expires_utc as microseconds since 1601-01-01.
+        let unix = if is_persistent != 0 && chrome_us > 11_644_473_600_000_000 {
+            Some((chrome_us - 11_644_473_600_000_000) / 1_000_000)
+        } else {
+            None
+        };
+        Ok(CookieRecord {
+            domain: row.get(0)?,
+            name: row.get(1)?,
+            path: row.get(2)?,
+            is_secure: row.get::<_, i64>(3).unwrap_or(0) != 0,
+            is_http_only: row.get::<_, i64>(4).unwrap_or(0) != 0,
+            is_session: is_persistent == 0,
+            expires_unix: unix,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+pub fn delete_site_offline(profile: &Path, site: &str) -> rusqlite::Result<usize> {
+    let database = profile.join("EBWebView/Default/Network/Cookies");
+    if !database.is_file() {
+        return Ok(0);
+    }
+    let target = site.trim().trim_matches('.').to_ascii_lowercase();
+    with_retry(&database, move |db| {
+        let mut connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(Duration::from_millis(100))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let hosts: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT host_key FROM cookies")?;
+            let found: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .filter(|h| {
+                    let clean = h.trim().trim_matches('.').to_ascii_lowercase();
+                    clean == target
+                        || clean
+                            .strip_suffix(&target)
+                            .is_some_and(|p| p.ends_with('.'))
+                })
+                .collect();
+            found
+        };
+        let mut removed = 0;
+        {
+            let mut del = tx.prepare("DELETE FROM cookies WHERE host_key = ?1")?;
+            for host in hosts {
+                removed += del.execute(params![host])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    })
+}
+
+pub fn delete_single_offline(
+    profile: &Path,
+    domain: &str,
+    name: &str,
+    path: &str,
+) -> rusqlite::Result<usize> {
+    let database = profile.join("EBWebView/Default/Network/Cookies");
+    if !database.is_file() {
+        return Ok(0);
+    }
+    with_retry(&database, |db| {
+        let mut connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(Duration::from_millis(100))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        let removed = tx.execute(
+            "DELETE FROM cookies WHERE host_key = ?1 AND name = ?2 AND path = ?3",
+            params![domain, name, path],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    })
 }
 
 fn delete_tracking(database: &Path) -> rusqlite::Result<()> {
@@ -56,7 +178,6 @@ fn delete_tracking(database: &Path) -> rusqlite::Result<()> {
 }
 
 fn tracking_cookie(domain: &str, name: &str) -> bool {
-    // Dedicated ad and measurement hosts. General account domains are mixed use.
     const TRACKER_DOMAINS: &[&str] = &[
         "adform.net",
         "adnxs.com",

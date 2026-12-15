@@ -46,6 +46,15 @@ pub struct Prefs {
     pub shortcuts: Vec<Shortcut>,
     pub shortcut_order: Vec<String>,
     pub dismissed_shortcuts: Vec<String>,
+    // Firefox-style History & Site Data preferences
+    pub history_mode: usize, // 0 = Remember history, 1 = Never remember history, 2 = Custom
+    pub remember_browsing_history: bool,
+    pub clear_on_close: bool,
+    pub clear_on_close_history: bool,
+    pub clear_on_close_cookies: bool,
+    pub clear_on_close_cache: bool,
+    pub clear_on_close_downloads: bool,
+    pub history_retention: usize, // 0 = Forever, 1 = 30d, 2 = 90d, 3 = 180d, 4 = 1y
 }
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
 // Positions are stored in silentfox-settings.json. Append new providers to preserve saved choices.
@@ -93,6 +102,14 @@ impl Default for Prefs {
             blocked_permissions: [false; 4],
             dismissed_shortcuts: Vec::new(),
             shortcut_order: Vec::new(),
+            history_mode: 0,
+            remember_browsing_history: true,
+            clear_on_close: false,
+            clear_on_close_history: true,
+            clear_on_close_cookies: false,
+            clear_on_close_cache: true,
+            clear_on_close_downloads: false,
+            history_retention: 0,
             shortcuts: [
                 ("YouTube", "https://www.youtube.com/"),
                 ("Mozilla", "https://www.mozilla.org/"),
@@ -123,6 +140,8 @@ impl Prefs {
                     || p.appearance >= 3
                     || p.tracking >= 3
                     || p.secure_dns > 2
+                    || p.history_mode > 2
+                    || p.history_retention > 4
                     || p.theme_library.len() > 64
                     || (p.toolbar_theme >= 3 && p.active_theme().is_none())
                     || p.shortcuts.len() > 64
@@ -232,6 +251,34 @@ impl Prefs {
             self.toolbar_theme = 0;
         }
     }
+    pub fn should_remember_history(&self) -> bool {
+        match self.history_mode {
+            1 => false,
+            2 => self.remember_browsing_history,
+            _ => true,
+        }
+    }
+    pub fn retention_days(&self) -> u32 {
+        match self.history_retention {
+            1 => 30,
+            2 => 90,
+            3 => 180,
+            4 => 365,
+            _ => 0,
+        }
+    }
+    pub fn close_cleanup(&self) -> (bool, bool, bool, bool) {
+        match self.history_mode {
+            1 => (true, true, true, true),
+            2 if self.clear_on_close => (
+                self.clear_on_close_history,
+                self.clear_on_close_cookies,
+                self.clear_on_close_cache,
+                self.clear_on_close_downloads,
+            ),
+            _ => (false, false, false, false),
+        }
+    }
     fn migrate_theme(&mut self) {
         if let Some(old) = self.imported_theme.take() {
             self.theme_library.insert(0, old);
@@ -254,8 +301,12 @@ pub const DNS: usize = 29;
 pub const INSTALL_VPN: usize = 30;
 pub const SHOW_VPN: usize = 31;
 pub const RIVATUNER: usize = 32;
+pub const HISTORY_MODE: usize = 33;
+pub const HISTORY_RETENTION: usize = 34;
+pub const CLEAR_ON_CLOSE: usize = 35;
+pub const MANAGE_SITE_DATA: usize = 36;
 pub const CHOICE_SEPARATOR: &str = "   ·   ";
-pub const LABELS: [&str; 33] = [
+pub const LABELS: [&str; 37] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
@@ -282,17 +333,21 @@ pub const LABELS: [&str; 33] = [
     "Open previous windows and tabs",
     "Keyboard shortcuts",
     "Saved passwords",
-    "Clear browsing data",
+    "Clear history & browsing data",
     "HTTPS-only mode",
     "Block third-party cookies",
     "Secure DNS",
     "Install 1-Click VPN",
     "VPN toolbar button",
     "Allow RivaTuner compatibility",
+    "History",
+    "Keep browsing history",
+    "Clear history when SilentFox closes",
+    "Manage cookies & site data",
 ];
-pub const GROUP: [usize; 33] = [
+pub const GROUP: [usize; 37] = [
     0, 4, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
-    0, 0, 3, 3, 3, 3, 3, 3, 3, 0,
+    0, 0, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3, 3, 3,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
@@ -312,7 +367,33 @@ pub fn field_caption(prefs: &Prefs, field: usize) -> String {
             .get(prefs.toolbar_theme)
             .cloned()
             .unwrap_or_else(|| "SilentFox".into()),
-        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME | SHORTCUT_SETTINGS | SAVED_LOGINS | CLEAR_DATA | INSTALL_VPN => return label.into(),
+        IMPORT_THEME | BROWSE_THEMES | REMOVE_THEME | SHORTCUT_SETTINGS | SAVED_LOGINS | CLEAR_DATA | INSTALL_VPN | MANAGE_SITE_DATA => return label.into(),
+        CLEAR_ON_CLOSE => {
+            if prefs.history_mode == 1 {
+                return format!("{label}{CHOICE_SEPARATOR}Always (Never remember)");
+            }
+            if !prefs.clear_on_close {
+                return format!("{label}{CHOICE_SEPARATOR}Off");
+            }
+            let mut parts = Vec::new();
+            if prefs.clear_on_close_history {
+                parts.push("History");
+            }
+            if prefs.clear_on_close_cookies {
+                parts.push("Cookies");
+            }
+            if prefs.clear_on_close_cache {
+                parts.push("Cache");
+            }
+            if prefs.clear_on_close_downloads {
+                parts.push("Downloads");
+            }
+            if parts.is_empty() {
+                format!("{label}{CHOICE_SEPARATOR}On")
+            } else {
+                format!("{label}{CHOICE_SEPARATOR}{}", parts.join(", "))
+            }
+        }
         HOME_PAGE => prefs.home_url.clone().unwrap_or_else(|| "SilentFox Home".into()),
         _ => choices(field)[index(prefs, field)].clone(),
     };
@@ -333,6 +414,22 @@ pub fn choices(i: usize) -> Vec<String> {
         DNS => ["Off", "On (Cloudflare)", "On (Google)"].map(String::from).to_vec(),
         SHOW_VPN => ["Hide", "Show"].map(String::from).to_vec(),
         RIVATUNER => ["Disabled", "Enabled"].map(String::from).to_vec(),
+        HISTORY_MODE => [
+            "Remember history",
+            "Never remember history",
+            "Use custom settings",
+        ]
+        .map(String::from)
+        .to_vec(),
+        HISTORY_RETENTION => [
+            "Forever",
+            "30 days",
+            "90 days",
+            "180 days",
+            "1 year",
+        ]
+        .map(String::from)
+        .to_vec(),
         _ => ["Off", "On"].map(String::from).to_vec(),
     }
 }
@@ -357,6 +454,8 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         DNS => p.secure_dns,
         SHOW_VPN => p.show_vpn_button as usize,
         RIVATUNER => p.rivatuner_compatibility as usize,
+        HISTORY_MODE => p.history_mode,
+        HISTORY_RETENTION => p.history_retention,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -381,6 +480,13 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
         DNS => p.secure_dns = v,
         SHOW_VPN => p.show_vpn_button = v != 0,
         RIVATUNER => p.rivatuner_compatibility = v != 0,
+        HISTORY_MODE => {
+            p.history_mode = v.min(2);
+            if p.history_mode == 0 {
+                p.remember_browsing_history = true;
+            }
+        }
+        HISTORY_RETENTION => p.history_retention = v.min(4),
         _ => p.blocked_permissions[i - 13] = v != 0,
     }
 }

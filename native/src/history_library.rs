@@ -1,4 +1,4 @@
-use crate::{bookmark_library, chrome, dialogs, history::Record, theme};
+use crate::{bookmark_library, chrome, dialogs, history::{self, Record}, theme};
 use native_windows_gui as nwg;
 use std::{
     cell::{Cell, RefCell},
@@ -16,9 +16,15 @@ struct Library {
     search: nwg::TextInput,
     list: nwg::ListView,
     header: isize,
-    rows: Vec<Record>,
+    rows: RefCell<Vec<Record>>,
     shown: RefCell<Vec<usize>>,
     sort: Cell<(usize, bool)>,
+}
+
+pub(super) enum Outcome {
+    Open(String),
+    ClearHistory,
+    ManageSites,
 }
 
 const COLUMNS: [(&str, i32); 3] = [("Name", 226), ("Location", 259), ("Most Recent Visit", 147)];
@@ -123,8 +129,9 @@ impl Library {
             .and_then(|item| self.tree.item_param(&item))
             .unwrap_or(0);
         let selected = self.selected();
+        let rows = self.rows.borrow();
         let shown = select_rows(
-            &self.rows,
+            &rows,
             group,
             &self.search.text().to_lowercase(),
             self.sort.get(),
@@ -132,7 +139,7 @@ impl Library {
         self.list.set_redraw(false);
         self.list.clear();
         for (position, &index) in shown.iter().enumerate() {
-            let row = &self.rows[index];
+            let row = &rows[index];
             let cells = (0..COLUMNS.len())
                 .map(|column| nwg::InsertListViewItem {
                     index: None,
@@ -203,10 +210,16 @@ impl Library {
     }
 }
 
-pub(super) fn open(
+pub(super) fn open<FDelete, FForget>(
     owner: &nwg::Window,
     rows: Vec<Record>,
-) -> Result<Option<String>, nwg::NwgError> {
+    delete_url: FDelete,
+    forget_site: FForget,
+) -> Result<Option<Outcome>, nwg::NwgError>
+where
+    FDelete: Fn(&str) -> bool + 'static,
+    FForget: Fn(&str) -> bool + 'static,
+{
     let win = dialogs::window(owner, "Library · History", (880, 488))?;
     dialogs::round_window(&win);
     let (sidebar, results, header_color, ink) = colors();
@@ -320,27 +333,76 @@ pub(super) fn open(
         search,
         list,
         header,
-        rows,
+        rows: RefCell::new(rows),
         shown: Default::default(),
         sort: Cell::new((2, true)),
     });
-    let open = dialogs::button(&win, "Open", 751, 401)?;
+    let delete_btn = dialogs::button(&win, "Delete page", 16, 401)?;
+    delete_btn.set_size(106, 32);
+    let forget_btn = dialogs::button(&win, "Forget site", 130, 401)?;
+    forget_btn.set_size(104, 32);
+    let sites_btn = dialogs::button(&win, "Site cookies...", 242, 401)?;
+    sites_btn.set_size(116, 32);
+    let clear_btn = dialogs::button(&win, "Clear history...", 366, 401)?;
+    clear_btn.set_size(118, 32);
     let close = dialogs::button(&win, "Close", 650, 401)?;
+    let open = dialogs::button(&win, "Open", 751, 401)?;
     let primary = hwnd(open.handle);
     let done = Rc::new(Cell::new(false));
     let result = Rc::new(RefCell::new(None));
     let finished = done.clone();
     let output = result.clone();
     let events_view = view.clone();
-    let events = nwg::full_bind_event_handler(&win.handle, move |event, _, control| match event {
+    let win_rc = Rc::new(win);
+    let win_ev = win_rc.clone();
+    let events = nwg::full_bind_event_handler(&win_rc.handle, move |event, _, control| match event {
         nwg::Event::OnTextInput if control == events_view.search => events_view.refresh(),
         nwg::Event::OnWindowClose => finished.set(true),
         nwg::Event::OnButtonClick if control == close => finished.set(true),
+        nwg::Event::OnButtonClick if control == clear_btn => {
+            output.replace(Some(Outcome::ClearHistory));
+            finished.set(true);
+        }
+        nwg::Event::OnButtonClick if control == sites_btn => {
+            output.replace(Some(Outcome::ManageSites));
+            finished.set(true);
+        }
+        nwg::Event::OnButtonClick if control == delete_btn => {
+            if let Some(index) = events_view.selected() {
+                let url = events_view.rows.borrow()[index].url.clone();
+                if delete_url(&url) {
+                    events_view.rows.borrow_mut().remove(index);
+                    events_view.refresh();
+                }
+            }
+        }
+        nwg::Event::OnButtonClick if control == forget_btn => {
+            if let Some(index) = events_view.selected() {
+                let url = events_view.rows.borrow()[index].url.clone();
+                if let Some(site) = history::url_site(&url) {
+                    if dialogs::confirm(
+                        &win_ev,
+                        "Forget About This Site",
+                        &format!(
+                            "Remove all browsing history, cookies, and cached site data for {site}?"
+                        ),
+                    ) && forget_site(&site)
+                    {
+                        events_view.rows.borrow_mut().retain(|r| {
+                            history::url_site(&r.url).as_deref() != Some(site.as_str())
+                        });
+                        events_view.refresh();
+                    }
+                }
+            }
+        }
         nwg::Event::OnButtonClick | nwg::Event::OnListViewDoubleClick
             if control == open || control == events_view.list =>
         {
             if let Some(index) = events_view.selected() {
-                output.replace(Some(events_view.rows[index].url.clone()));
+                output.replace(Some(Outcome::Open(
+                    events_view.rows.borrow()[index].url.clone(),
+                )));
                 finished.set(true);
             }
         }
@@ -348,7 +410,7 @@ pub(super) fn open(
     });
     let tree_view = view.clone();
     let tree_notifications =
-        nwg::bind_raw_event_handler(&win.handle, 0x10110, move |_, message, _, l| unsafe {
+        nwg::bind_raw_event_handler(&win_rc.handle, 0x10110, move |_, message, _, l| unsafe {
             if message == WM_NOTIFY && l != 0 {
                 let note = &*(l as *const NMHDR);
                 if note.hwndFrom == tree_handle
@@ -385,7 +447,7 @@ pub(super) fn open(
     view.refresh();
     dialogs::modal_with_entry(
         owner,
-        &win,
+        &win_rc,
         &done,
         Some((&[search_handle], primary)),
         primary,

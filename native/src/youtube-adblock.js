@@ -3,62 +3,7 @@
     if (window.__silentfoxYtAdblock) return;
     window.__silentfoxYtAdblock = true;
 
-    const AD_KEYS = [
-        "adPlacements",
-        "playerAds",
-        "adSlots",
-        "adBreakHeartbeatParams",
-        "adSafetyReason",
-    ];
-
-    function pruneAds(obj) {
-        if (!obj || typeof obj !== "object") return obj;
-        for (const k of AD_KEYS) {
-            if (k in obj) {
-                try {
-                    if (Array.isArray(obj[k])) obj[k] = [];
-                    else delete obj[k];
-                } catch {}
-            }
-        }
-        if (obj.playerResponse && typeof obj.playerResponse === "object") {
-            pruneAds(obj.playerResponse);
-        }
-        if (obj.auxiliaryUi?.messageRenderers?.bkaEnforcementMessageViewModel) {
-            try { delete obj.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel; } catch {}
-        }
-        return obj;
-    }
-
-    // Intercept initial ytInitialPlayerResponse before YouTube's player reads it.
-    let initialPlayer;
-    try {
-        Object.defineProperty(window, "ytInitialPlayerResponse", {
-            configurable: true,
-            get() { return initialPlayer; },
-            set(v) { initialPlayer = pruneAds(v); },
-        });
-    } catch {}
-
-    // Prune /youtubei/v1/player and /youtubei/v1/next JSON responses cleanly.
-    const origParse = JSON.parse;
-    JSON.parse = function(text, reviver) {
-        const res = origParse.call(this, text, reviver);
-        if (res && typeof res === "object" && (
-            "adPlacements" in res || "playerAds" in res || "adSlots" in res ||
-            (res.playerResponse && typeof res.playerResponse === "object")
-        )) {
-            pruneAds(res);
-        }
-        return res;
-    };
-
-    const origJson = Response.prototype.json;
-    Response.prototype.json = function() {
-        return origJson.call(this).then(data => pruneAds(data));
-    };
-
-    // Hide feed, banner, sidebar, and overlay ads purely via CSS (zero CPU polling).
+    // Fallback-only lightweight YouTube ad hiding when uBlock Origin is disabled.
     const CSS = [
         "ytd-ad-slot-renderer",
         "ytd-in-feed-ad-layout-renderer",
@@ -82,7 +27,6 @@
         (document.head || document.documentElement)?.appendChild(style);
     }
 
-    // Fallback: if an ad slips into the player, fast-forward and click Skip immediately.
     let wasMuted = null;
     function skipActiveAd(player) {
         const isAd = player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting");
