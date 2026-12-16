@@ -1,7 +1,16 @@
 (() => {
     // Chromium needs this before YouTube's initial player scripts can wrap fetch.
     // See https://github.com/uBlockOrigin/uAssets/issues/30157#issuecomment-3328105361
-    if (location.origin !== "https://www.youtube.com") return;
+    const host = location.hostname;
+    if (
+        location.protocol !== "https:" ||
+        (host !== "youtube.com" &&
+            !host.endsWith(".youtube.com") &&
+            host !== "youtube-nocookie.com" &&
+            !host.endsWith(".youtube-nocookie.com"))
+    ) {
+        return;
+    }
     let policy;
     const replaceText = script => {
         const tt = globalThis.trustedTypes;

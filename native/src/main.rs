@@ -1169,6 +1169,8 @@ impl Browser {
             | Event::Favicon(i, ..)
             | Event::Audio(i)
             | Event::Popup(i, ..)
+            | Event::OpenLink(i, ..)
+            | Event::WaitForUbo(i, _)
             | Event::OpenImage(i, _)
             | Event::FindMatches(i, ..)
             | Event::Key(i, _) => *i,
@@ -1288,6 +1290,16 @@ impl Browser {
                     self.open_web_tab(Destination::Popup(PopupTarget(args, deferral)), activate);
                 } else {
                     let _ = unsafe { deferral.Complete() };
+                }
+            }
+            Event::OpenLink(_, url, activate) if index.is_some() && !self.busy.get() => {
+                self.open_link_tab(url, activate);
+            }
+            Event::WaitForUbo(_, url) => {
+                if let Some(i) = index {
+                    if let Some(web) = self.tabs.borrow()[i].web.clone() {
+                        let _ = web.navigate(&url);
+                    }
                 }
             }
             Event::OpenImage(_, url) if index.is_some() => self.open_link_tab(url, true),
@@ -5839,6 +5851,9 @@ fn run() -> Result<(), nwg::NwgError> {
                 eprintln!("Could not clear SilentFox tracking cookies: {error}");
             }
         }
+    } else {
+        drop(windows);
+        proxy_switch::cleanup_private_profile();
     }
     Ok(())
 }

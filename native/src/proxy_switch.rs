@@ -1,7 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use silentfox::proxy;
-use std::{fs, io, os::windows::process::CommandExt, path::PathBuf, process::Command};
+use std::{fs, io, os::windows::process::CommandExt, path::PathBuf, process::Command, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::*,
@@ -77,7 +77,62 @@ fn directory() -> io::Result<PathBuf> {
     Ok(std::env::current_exe()?.parent().unwrap().to_owned())
 }
 
+static PRIVATE_PROFILE: OnceLock<PathBuf> = OnceLock::new();
+
+fn sweep_stale_private_profiles(keep: Option<&std::path::Path>) {
+    let temp = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.is_some_and(|k| k == path.as_path()) {
+            continue;
+        }
+        let is_private = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("silentfox-private-"));
+        if is_private && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn private_profile_dir() -> io::Result<PathBuf> {
+    if let Some(existing) = PRIVATE_PROFILE.get() {
+        return Ok(existing.clone());
+    }
+    sweep_stale_private_profiles(None);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "silentfox-private-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir)?;
+    let _ = PRIVATE_PROFILE.set(dir.clone());
+    Ok(PRIVATE_PROFILE.get().cloned().unwrap_or(dir))
+}
+
+pub(super) fn cleanup_private_profile() {
+    if let Some(dir) = PRIVATE_PROFILE.get() {
+        for _ in 0..10 {
+            if !dir.exists() || fs::remove_dir_all(dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    sweep_stale_private_profiles(None);
+}
+
 pub(super) fn web_profile() -> io::Result<PathBuf> {
+    if private_window() {
+        return private_profile_dir();
+    }
     Ok(directory()?.join(if proxy::enabled() {
         "silentfox-vpn-web-profile"
     } else {

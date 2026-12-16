@@ -126,7 +126,7 @@ pub fn bundled_entries(root: &Path) -> Vec<Entry> {
             name: "uBlock Origin".into(),
             version: v["version"].as_str().unwrap_or("").into(),
             status: "SilentFox web tabs".into(),
-            enabled: !crate::private_window() && crate::webpackages::bundled_enabled(),
+            enabled: crate::webpackages::bundled_enabled(),
         });
     }
     rows

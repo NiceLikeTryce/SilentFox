@@ -6,7 +6,7 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -21,6 +21,7 @@ use windows::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static UBO_READY: AtomicBool = AtomicBool::new(false);
 static BLOCK_THIRD_PARTY_COOKIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(super) fn configure_cookie_policy(block: bool) -> Result<(), &'static str> {
@@ -70,6 +71,8 @@ pub enum Event {
         ICoreWebView2Deferral,
         bool,
     ),
+    OpenLink(u64, Url, bool),
+    WaitForUbo(u64, Url),
     OpenImage(u64, Url),
     Key(u64, crate::shortcuts::Action),
     FindMatches(u64, i32, i32),
@@ -102,6 +105,8 @@ pub struct Tab {
     muted_state: Rc<Cell<bool>>,
     options_url: Rc<RefCell<Option<String>>>,
     ubo_start: Rc<RefCell<Option<(String, Url)>>>,
+    ubo_gated: Rc<Cell<bool>>,
+    from_popup: Rc<Cell<bool>>,
     loading: Rc<Cell<Option<u64>>>,
     permission_blocks: Rc<std::cell::Cell<[bool; 4]>>,
     shortcut_keys: Rc<RefCell<crate::shortcuts::Bindings>>,
@@ -180,8 +185,51 @@ fn handle_middle_click_message(message: &str, nonce: &str, state: &Cell<(bool, O
             state.set((false, None));
             drain_middle_button();
         }
+        "ubo-ready" => UBO_READY.store(true, Ordering::Relaxed),
         _ => {}
     }
+}
+
+fn is_youtube_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|h| {
+            matches!(
+                h,
+                "youtube.com"
+                    | "www.youtube.com"
+                    | "m.youtube.com"
+                    | "music.youtube.com"
+                    | "youtu.be"
+                    | "youtube-nocookie.com"
+                    | "www.youtube-nocookie.com"
+            ) || h.ends_with(".youtube.com")
+                || h.ends_with(".youtube-nocookie.com")
+        })
+}
+
+fn should_open_clean_tab(url: &Url) -> bool {
+    if is_youtube_url(url) {
+        return true;
+    }
+    url.host_str().is_some_and(|h| {
+        matches!(
+            h,
+            "t.co"
+                | "bit.ly"
+                | "tinyurl.com"
+                | "l.facebook.com"
+                | "lm.facebook.com"
+                | "l.instagram.com"
+                | "out.reddit.com"
+                | "redd.it"
+                | "lnkd.in"
+                | "buff.ly"
+                | "ow.ly"
+                | "rb.gy"
+                | "shorturl.at"
+                | "cutt.ly"
+        )
+    })
 }
 
 unsafe fn track_frame_middle_click(
@@ -366,9 +414,11 @@ unsafe fn wait_for_ubo(
     core: &ICoreWebView2,
     page: &str,
     target: &Url,
+    nonce: &str,
 ) -> windows::core::Result<()> {
     let page = serde_json::json!(page);
     let target = serde_json::json!(target.as_str());
+    let ready_msg = serde_json::json!(format!("{nonce}:ubo-ready"));
     let script = format!(
         r#"if (location.href === {page}) {{
         const deadline = performance.now() + 8000;
@@ -379,6 +429,9 @@ unsafe fn wait_for_ubo(
                 const readyAfter = chrome.extension.getBackgroundPage()?.µBlock?.supportStats?.allReadyAfter;
                 ready = typeof readyAfter === "string" && readyAfter !== "?" && /\d/.test(readyAfter);
             }} catch {{}}
+            if (ready) {{
+                try {{ window.chrome?.webview?.postMessage?.({ready_msg}); }} catch {{}}
+            }}
             if (ready || performance.now() >= deadline) location.replace({target});
             else setTimeout(check, 40);
         }})();
@@ -436,6 +489,8 @@ impl Opening {
                         muted_state: Default::default(),
                         options_url: Default::default(),
                         ubo_start: Default::default(),
+                        ubo_gated: Default::default(),
+                        from_popup: Default::default(),
                         loading: Default::default(),
                         permission_blocks: Default::default(),
                         shortcut_keys: Default::default(),
@@ -455,9 +510,8 @@ impl Opening {
         unsafe {
             if let Ok(environment) = env.cast::<ICoreWebView2Environment10>() {
                 let options = environment.CreateCoreWebView2ControllerOptions()?;
-                if crate::private_window() {
-                    options.SetIsInPrivateModeEnabled(true)?;
-                }
+                // Private windows use a dedicated ephemeral profile folder deleted on exit
+                // instead of WebView2 InPrivate mode so uBlock Origin runs normally.
                 if let Ok(early) = options.cast::<ICoreWebView2ControllerOptions3>() {
                     let _ = early.SetDefaultBackgroundColor(SURFACE_COLOR);
                 }
@@ -466,11 +520,6 @@ impl Opening {
                     &options,
                     &handler,
                 )
-            } else if crate::private_window() {
-                Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_NOINTERFACE,
-                    "This WebView2 version cannot open private windows",
-                ))
             } else {
                 env.CreateCoreWebView2Controller(HWND(self.parent as _), &handler)
             }
@@ -545,9 +594,6 @@ impl Opening {
         tab: Tab,
         loaded: Option<Option<String>>,
     ) -> windows::core::Result<()> {
-        if crate::private_window() {
-            return self.finish(tab, None);
-        }
         if let Some(Some(id)) = loaded {
             return self.finish(tab, Some(id));
         }
@@ -752,9 +798,14 @@ impl Tab {
         let request = Rc::new(Opening {
             token,
             parent,
-            package: folder
-                .with_file_name("full-extensions")
-                .join("uBlock0.chromium"),
+            package: std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("full-extensions").join("uBlock0.chromium"))
+                .unwrap_or_else(|| {
+                    folder
+                        .with_file_name("full-extensions")
+                        .join("uBlock0.chromium")
+                }),
             addons,
             events,
         });
@@ -828,7 +879,7 @@ impl Tab {
             );
         }
         if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
-            let nonce_frame = nonce;
+            let nonce_frame = nonce.clone();
             let state_frame = middle_click.clone();
             let _ = core4.add_FrameCreated(
                 &FrameCreatedEventHandler::create(Box::new(move |_, args| {
@@ -918,6 +969,8 @@ impl Tab {
             )?;
         }
         let startup = self.ubo_start.clone();
+        let ubo_gated_completed = self.ubo_gated.clone();
+        let ubo_nonce = nonce;
         let loading = self.loading.clone();
         let signal = events.clone();
         core.add_NavigationCompleted(
@@ -943,12 +996,14 @@ impl Tab {
                         if let Some(args) = args {
                             args.IsSuccess(&mut success)?;
                         }
-                        if !success.as_bool() || wait_for_ubo(&v, &page, &target).is_err() {
+                        ubo_gated_completed.set(true);
+                        if !success.as_bool() || wait_for_ubo(&v, &page, &target, &ubo_nonce).is_err() {
                             startup.borrow_mut().take();
                             v.Navigate(&HSTRING::from(target.as_str()))?;
                         }
                         return Ok(());
                     }
+                    ubo_gated_completed.set(false);
                     present(&v);
                     if current {
                         let mut success = BOOL::default();
@@ -1015,6 +1070,9 @@ impl Tab {
         let dashboard = self.dashboard();
         let options_url = self.options_url.clone();
         let startup = self.ubo_start.clone();
+        let ubo_gated_starting = self.ubo_gated.clone();
+        let from_popup_starting = self.from_popup.clone();
+        let youtube_check_starting = self.youtube_startup_check && self.extension_id.is_some();
         let http_navigation = self.http.clone();
         let loading = self.loading.clone();
         core.add_NavigationStarting(
@@ -1036,6 +1094,17 @@ impl Tab {
                             return Ok(());
                         }
                         startup.borrow_mut().take();
+                        if let Some(target) = https(&s).filter(|u| is_youtube_url(u)) {
+                            let popup_handoff = from_popup_starting.replace(false);
+                            let needs_ubo_wait = youtube_check_starting
+                                && !UBO_READY.load(Ordering::Relaxed)
+                                && !ubo_gated_starting.get();
+                            if popup_handoff || needs_ubo_wait {
+                                a.SetCancel(true)?;
+                                action_events.borrow().post(Event::WaitForUbo(id, target));
+                                return Ok(());
+                            }
+                        }
                         let mut http = http_navigation.borrow_mut();
                         let step = http.step.take();
                         let retry_url = http.retry_url.take();
@@ -1121,17 +1190,22 @@ impl Tab {
                     let mut user = BOOL::default();
                     a.IsUserInitiated(&mut user)?;
                     let s = text(|p| a.Uri(p));
-                    if user.as_bool()
-                        && (s.is_empty()
-                            || s == "about:blank"
-                            || crate::url_drop::parse(&s).is_some())
-                    {
+                    if user.as_bool() {
                         let mbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_MBUTTON);
                         let lbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_LBUTTON);
                         let rbutton = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_RBUTTON);
                         let middle = is_middle_click_popup(middle_popup.get(), mbutton, lbutton, rbutton);
-                        let d = a.GetDeferral()?;
-                        signal.borrow().post(Event::Popup(id, a, d, !middle));
+                        if let Some(url) = crate::url_drop::parse(&s) {
+                            if middle || should_open_clean_tab(&url) {
+                                signal.borrow().post(Event::OpenLink(id, url, !middle));
+                            } else {
+                                let d = a.GetDeferral()?;
+                                signal.borrow().post(Event::Popup(id, a, d, true));
+                            }
+                        } else if s.is_empty() || s == "about:blank" {
+                            let d = a.GetDeferral()?;
+                            signal.borrow().post(Event::Popup(id, a, d, !middle));
+                        }
                     }
                 }
                 Ok(())
@@ -1483,23 +1557,19 @@ impl Tab {
         self.wake();
         self.http.borrow_mut().step = None;
         self.ubo_start.borrow_mut().take();
+        self.from_popup.set(false);
         if self.youtube_startup_check
-            && url.scheme() == "https"
-            && matches!(
-                url.host_str(),
-                Some("www.youtube.com" | "m.youtube.com" | "youtube.com" | "youtu.be")
-            )
+            && !UBO_READY.load(Ordering::Relaxed)
+            && !self.ubo_gated.get()
+            && is_youtube_url(url)
         {
             if let Some(id) = &self.extension_id {
-                let fresh = unsafe { text(|p| self.core.Source(p)) };
-                if matches!(fresh.as_str(), "" | "about:blank") {
-                    let page = format!("chrome-extension://{id}/blank.html");
-                    self.ubo_start.replace(Some((page.clone(), url.clone())));
-                    if unsafe { self.core.Navigate(&HSTRING::from(page)) }.is_ok() {
-                        return Ok(());
-                    }
-                    self.ubo_start.borrow_mut().take();
+                let page = format!("chrome-extension://{id}/blank.html");
+                self.ubo_start.replace(Some((page.clone(), url.clone())));
+                if unsafe { self.core.Navigate(&HSTRING::from(page)) }.is_ok() {
+                    return Ok(());
                 }
+                self.ubo_start.borrow_mut().take();
             }
         }
         result(unsafe { self.core.Navigate(&HSTRING::from(url.as_str())) })
@@ -1554,6 +1624,7 @@ impl Tab {
         active: bool,
     ) -> Result<(), String> {
         unsafe {
+            self.from_popup.set(true);
             let mut address = PWSTR::null();
             result(request.Uri(&mut address))?;
             let address = CoTaskMemPWSTR::from(address).to_string();
@@ -1624,6 +1695,9 @@ impl Tab {
                     .and_then(|p| p.cast::<ICoreWebView2Profile7>()),
             )?;
             let bundled = id == "web:ubo";
+            if bundled || self.extension_id.as_deref() == Some(id.as_str()) {
+                UBO_READY.store(false, Ordering::Relaxed);
+            }
             let id = if bundled {
                 self.extension_id
                     .clone()
@@ -2381,5 +2455,25 @@ mod tests {
         assert!(args.contains("--no-pings"));
         assert!(args.contains("--enable-smooth-scrolling"));
         assert!(args.contains("ForceThirdPartyCookieBlocking"));
+    }
+
+    #[test]
+    fn youtube_and_clean_tab_link_classification() {
+        for yt in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "https://youtube.com/watch?v=abc",
+            "https://youtu.be/abc",
+            "https://www.youtube-nocookie.com/embed/abc",
+        ] {
+            let url = Url::parse(yt).unwrap();
+            assert!(is_youtube_url(&url), "expected YouTube URL: {yt}");
+            assert!(should_open_clean_tab(&url), "expected clean tab for: {yt}");
+        }
+        assert!(!is_youtube_url(&Url::parse("https://x.com/home").unwrap()));
+        assert!(should_open_clean_tab(&Url::parse("https://t.co/abc123").unwrap()));
+        assert!(should_open_clean_tab(&Url::parse("https://out.reddit.com/t3_1").unwrap()));
+        assert!(!should_open_clean_tab(&Url::parse("https://accounts.google.com/o/oauth2/auth").unwrap()));
     }
 }
