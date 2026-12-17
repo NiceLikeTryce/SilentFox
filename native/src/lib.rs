@@ -1,17 +1,11 @@
 use url::Url;
-mod assets;
+
 pub mod catalog;
-mod content_scripts;
 pub mod document;
 pub mod extensions;
-pub mod media;
-mod page_policy;
-mod pictures;
+pub mod html_scan;
 pub mod proxy;
 pub mod secure_dns;
-mod scripting;
-pub mod sites;
-pub mod styling;
 pub mod tracker_block;
 
 /// Lowercase hex SHA-256 digest using `ring`.

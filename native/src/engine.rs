@@ -757,7 +757,13 @@ const PRIVACY_BROWSER_ARGUMENTS: &str = concat!(
     " --disable-sync",
     " --metrics-recording-only",
     " --no-pings",
-    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback",
+    " --disable-speech-api",
+    " --disable-breakpad",
+    " --disable-hang-monitor",
+    " --renderer-process-limit=6",
+    " --disk-cache-size=104857600",
+    " --js-flags=--max-old-space-size=512",
+    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback,LensStandalone,Translate,PreloadMediaEngagementData,BackForwardCache",
 );
 
 fn build_browser_arguments(
@@ -776,12 +782,17 @@ fn build_browser_arguments(
     if smooth_scrolling {
         parts.push("--enable-smooth-scrolling".to_owned());
     }
+    let mut enable_features = vec![
+        "IntensiveWakeUpThrottling",
+        "ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes",
+        "QuickIntensiveTimerThrottlingAfterLoading",
+    ];
     if block_third_party_cookies {
-        parts.push(
-            "--enable-features=ForceThirdPartyCookieBlocking,ThirdPartyStoragePartitioning --test-third-party-cookie-phaseout"
-                .to_owned(),
-        );
+        enable_features.push("ForceThirdPartyCookieBlocking");
+        enable_features.push("ThirdPartyStoragePartitioning");
+        parts.push("--test-third-party-cookie-phaseout".to_owned());
     }
+    parts.push(format!("--enable-features={}", enable_features.join(",")));
     parts.join(" ")
 }
 

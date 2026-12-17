@@ -34,6 +34,8 @@ pub struct Prefs {
     pub recent_tiles: bool,
     pub home_background: crate::home_page::Background,
     pub show_weather: bool,
+    pub show_wallpaper: bool,
+    pub show_theme_banners: bool,
     pub weather_location: Option<crate::home_page::Location>,
     pub weather_fahrenheit: bool,
     pub home_url: Option<String>,
@@ -91,6 +93,8 @@ impl Default for Prefs {
             recent_tiles: true,
             home_background: Default::default(),
             show_weather: true,
+            show_wallpaper: true,
+            show_theme_banners: false,
             weather_location: None,
             weather_fahrenheit: true,
             home_url: None,
@@ -305,8 +309,11 @@ pub const HISTORY_MODE: usize = 33;
 pub const HISTORY_RETENTION: usize = 34;
 pub const CLEAR_ON_CLOSE: usize = 35;
 pub const MANAGE_SITE_DATA: usize = 36;
+pub const THEME_BANNERS: usize = 37;
+pub const SHOW_WEATHER: usize = 38;
+pub const SHOW_WALLPAPER: usize = 39;
 pub const CHOICE_SEPARATOR: &str = "   ·   ";
-pub const LABELS: [&str; 37] = [
+pub const LABELS: [&str; 40] = [
     "Default zoom",
     "Website appearance",
     "Bookmarks toolbar",
@@ -344,10 +351,13 @@ pub const LABELS: [&str; 37] = [
     "Keep browsing history",
     "Clear history when SilentFox closes",
     "Manage cookies & site data",
+    "Animated theme banners",
+    "New Tab weather widget",
+    "New Tab wallpaper",
 ];
-pub const GROUP: [usize; 37] = [
+pub const GROUP: [usize; 40] = [
     0, 4, 0, 1, 1, 2, 2, 3, 3, 3, 1, 0, 0, 3, 3, 3, 3, 4, 4, 1, 2, 4, 4,
-    0, 0, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3, 3, 3,
+    0, 0, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3, 3, 3, 4, 1, 1,
 ];
 pub fn theme_choices(prefs: &Prefs) -> Vec<String> {
     let mut themes = ["SilentFox", "Dark", "Light"].map(String::from).to_vec();
@@ -465,6 +475,9 @@ pub fn index(p: &Prefs, i: usize) -> usize {
         RIVATUNER => p.rivatuner_compatibility as usize,
         HISTORY_MODE => p.history_mode,
         HISTORY_RETENTION => p.history_retention,
+        THEME_BANNERS => p.show_theme_banners as usize,
+        SHOW_WEATHER => p.show_weather as usize,
+        SHOW_WALLPAPER => p.show_wallpaper as usize,
         _ => p.blocked_permissions[i - 13] as usize,
     }
 }
@@ -496,6 +509,9 @@ pub fn set(p: &mut Prefs, i: usize, v: usize) {
             }
         }
         HISTORY_RETENTION => p.history_retention = v.min(4),
+        THEME_BANNERS => p.show_theme_banners = v != 0,
+        SHOW_WEATHER => p.show_weather = v != 0,
+        SHOW_WALLPAPER => p.show_wallpaper = v != 0,
         _ => p.blocked_permissions[i - 13] = v != 0,
     }
 }

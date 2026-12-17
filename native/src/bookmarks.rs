@@ -606,47 +606,32 @@ fn from_html(source: &Path) -> io::Result<Vec<Bookmark>> {
         return Err(io::Error::other("Export exceeds 32 MiB."));
     }
     let html = fs::read_to_string(source)?;
-    let doc = scraper::Html::parse_document(&html);
     let mut rows = vec![];
     let mut path = vec![];
     let mut pending = None;
     let mut levels = vec![];
-    for edge in doc.tree.root().traverse() {
-        match edge {
-            ego_tree::iter::Edge::Open(n) => {
-                if let Some(e) = scraper::ElementRef::wrap(n) {
-                    match e.value().name() {
-                        "h3" => pending = Some(e.text().collect::<String>()),
-                        "dl" => {
-                            levels.push(path.len());
-                            if let Some(folder) = pending.take() {
-                                path.push(folder);
-                            }
-                        }
-                        "a" => {
-                            pending = None;
-                            if let Some(mut b) = e
-                                .attr("href")
-                                .and_then(|u| entry(u, &e.text().collect::<String>(), &path))
-                            {
-                                b.tags = e
-                                    .attr("tags")
-                                    .unwrap_or("")
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|tag| !tag.is_empty())
-                                    .map(str::to_owned)
-                                    .collect();
-                                rows.push(b);
-                            }
-                        }
-                        _ => {}
-                    }
+    for tok in silentfox::html_scan::scan_netscape_bookmarks(&html) {
+        match tok {
+            silentfox::html_scan::BookmarkToken::FolderHeading(name) => pending = Some(name),
+            silentfox::html_scan::BookmarkToken::ListOpen => {
+                levels.push(path.len());
+                if let Some(folder) = pending.take() {
+                    path.push(folder);
                 }
             }
-            ego_tree::iter::Edge::Close(n) => {
-                if n.value().as_element().is_some_and(|e| e.name() == "dl") {
-                    path.truncate(levels.pop().unwrap_or(0));
+            silentfox::html_scan::BookmarkToken::ListClose => {
+                path.truncate(levels.pop().unwrap_or(0));
+            }
+            silentfox::html_scan::BookmarkToken::Link { href, tags, title } => {
+                pending = None;
+                if let Some(mut b) = entry(&href, &title, &path) {
+                    b.tags = tags
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|tag| !tag.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    rows.push(b);
                 }
             }
         }

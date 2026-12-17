@@ -27,46 +27,46 @@ pub struct Palette {
 }
 
 pub const SILENTFOX: Palette = Palette {
-    frame: 0,
-    inactive: 0,
-    toolbar: 0x00121110,
-    field: 0x00232220,
-    ink: 0x00fac03c,
-    field_ink: 0x00fac03c,
-    accent: 0x00fac03c,
-    selected: 0x00151210,
-    selected_ink: 0x00fac03c,
-    tab_ink: 0x00fac03c,
-    panel: 0x001a1715,
-    panel_ink: 0x00f4efeb,
+    frame: 0x00131110,
+    inactive: 0x00181615,
+    toolbar: 0x001B1918,
+    field: 0x00262422,
+    ink: 0x00ECEAE8,
+    field_ink: 0x00F4F2F0,
+    accent: 0x004474F4,
+    selected: 0x00282624,
+    selected_ink: 0x00FFFFFF,
+    tab_ink: 0x00A49E99,
+    panel: 0x00151413,
+    panel_ink: 0x00ECEAE8,
 };
 pub const DARK: Palette = Palette {
-    frame: 0x00202021,
-    inactive: 0x0027292b,
-    toolbar: 0x002c2b2b,
-    field: 0x001b1b1b,
-    ink: 0x00eeeeee,
-    field_ink: 0x00eeeeee,
-    accent: 0x00ffbc81,
-    selected: 0x00424140,
-    selected_ink: 0x00ffffff,
-    tab_ink: 0x00dddddd,
-    panel: 0x00282625,
-    panel_ink: 0x00eeeeee,
+    frame: 0x00191817,
+    inactive: 0x001E1D1C,
+    toolbar: 0x00222120,
+    field: 0x002C2B2A,
+    ink: 0x00ECEAE8,
+    field_ink: 0x00F2F1F0,
+    accent: 0x00F2A868,
+    selected: 0x0031302F,
+    selected_ink: 0x00FFFFFF,
+    tab_ink: 0x00B4B2B0,
+    panel: 0x001B1A19,
+    panel_ink: 0x00ECEAE8,
 };
 pub const LIGHT: Palette = Palette {
-    frame: 0x00e6e3df,
-    inactive: 0x00eceae8,
-    toolbar: 0x00faf8f6,
-    field: 0x00efede9,
-    ink: 0x003a2d21,
-    field_ink: 0x003a2d21,
-    accent: 0x00884d18,
-    selected: 0x00ffffff,
-    selected_ink: 0x003a2d21,
-    tab_ink: 0x00534639,
-    panel: 0x00f6f4f2,
-    panel_ink: 0x003a2d21,
+    frame: 0x00ECEBE9,
+    inactive: 0x00F1F0EE,
+    toolbar: 0x00FAF9F8,
+    field: 0x00F0EFED,
+    ink: 0x00362F2D,
+    field_ink: 0x00362F2D,
+    accent: 0x00385CE0,
+    selected: 0x00FFFFFF,
+    selected_ink: 0x002A2523,
+    tab_ink: 0x0078726E,
+    panel: 0x00FAF9F9,
+    panel_ink: 0x00362F2D,
 };
 impl Default for Palette {
     fn default() -> Self {
@@ -86,6 +86,11 @@ struct ThemeArtwork {
 }
 pub fn apply(prefs: &crate::personalize::Prefs) {
     let fallback = prefs.palette();
+    if !prefs.show_theme_banners {
+        PALETTE.set(fallback);
+        ARTWORK.set(None);
+        return;
+    }
     let Some(key) = prefs
         .active_theme()
         .and_then(|theme| theme.archive.as_ref())
