@@ -1340,16 +1340,28 @@ pub unsafe fn address_surface(dc: HDC, hwnd: HWND, rect: RECT) {
     translucent_field(dc, rect, false);
 }
 pub unsafe fn translucent_field(dc: HDC, rect: RECT, rounded: bool) {
-    capsule_alpha(
-        dc,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        crate::theme::current().field,
-        128,
-        rounded,
-    );
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    if rounded {
+        rounded_fill(
+            dc,
+            (rect.left as f32, rect.top as f32, w, h),
+            Some(22.0_f32.min(h)),
+            crate::theme::current().field,
+            190,
+        );
+    } else {
+        capsule_alpha(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            crate::theme::current().field,
+            190,
+            false,
+        );
+    }
 }
 pub struct EditBackdrop {
     brush: HBRUSH,
@@ -1634,23 +1646,33 @@ unsafe fn paint_tab_pill(
     let palette = crate::theme::current();
     let pill = tab_pill(rect);
     let height = (pill.bottom - pill.top) as f32;
-    let bounds = (
-        pill.left as f32,
-        pill.top as f32,
-        (pill.right - pill.left) as f32,
-        height,
-    );
+    let width = (pill.right - pill.left) as f32;
+    let bounds = (pill.left as f32, pill.top as f32, width, height);
+    let corner_d = 18.0_f32.min(height);
     let surface = tab_color(palette, base, selected, hover);
     let alpha = if selected {
-        128
+        if artwork { 205 } else { 242 }
     } else if artwork {
-        204 * hover / 100
+        168 * hover / 100
     } else {
-        255 * hover / 100
+        220 * hover / 100
     };
-    rounded_fill(dc, bounds, Some(height), surface, alpha as u8);
+    rounded_fill(dc, bounds, Some(corner_d), surface, alpha as u8);
     if selected {
-        tab_outline(dc, bounds, crate::theme::mix(base, palette.accent, 86));
+        let rim = crate::theme::mix(surface, palette.selected_ink, 16);
+        rounded_stroke(
+            dc,
+            (bounds.0 + 0.5, bounds.1 + 0.5, (width - 1.).max(1.), (height - 1.).max(1.)),
+            corner_d,
+            1.0,
+            rim,
+            165,
+        );
+        // Sleek modern minimalist bottom accent bar on active tab
+        let bar_w = (width * 0.36).clamp(18., 54.);
+        let bar_x = bounds.0 + (width - bar_w) * 0.5;
+        let bar_y = bounds.1 + height - 2.5;
+        rounded_fill(dc, (bar_x, bar_y, bar_w, 2.5), Some(2.5), palette.accent, 255);
     }
 }
 
@@ -2024,12 +2046,26 @@ unsafe fn draw_shortcut(
 ) {
     let saved = SaveDC(dc);
     SetBkMode(dc, TRANSPARENT as i32);
+    let hl = shortcut_highlight(r, hover_progress);
+    let tile_d = shortcut_pixels(r, 32) as f32;
     rounded_fill(
         dc,
-        shortcut_highlight(r, hover_progress),
-        Some(shortcut_pixels(r, 30) as f32),
-        crate::theme::mix(0x00232222, 0x002a2727, hover_progress),
-        128,
+        hl,
+        Some(tile_d),
+        crate::theme::mix(0x001b1b1e, 0x002c2d34, hover_progress),
+        if hover { 196 } else { 148 },
+    );
+    rounded_stroke(
+        dc,
+        (hl.0 + 0.5, hl.1 + 0.5, (hl.2 - 1.).max(1.), (hl.3 - 1.).max(1.)),
+        tile_d,
+        1.0,
+        if hover {
+            crate::theme::mix(0x00ffffff, crate::theme::current().accent, 45)
+        } else {
+            0x00ffffff
+        },
+        if hover { 115 } else { 42 },
     );
     let mut picture = shortcut_square(r, 48);
     let tile_ink = 0x00f5f4f3;
@@ -2365,7 +2401,20 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             } else {
                 shade
             };
-            fill(dc, &r, shade);
+            let pad_x = 4.;
+            let pad_y = 5.;
+            rounded_fill(
+                dc,
+                (
+                    r.left as f32 + pad_x,
+                    r.top as f32 + pad_y,
+                    ((r.right - r.left) as f32 - pad_x * 2.).max(1.),
+                    ((r.bottom - r.top) as f32 - pad_y * 2.).max(1.),
+                ),
+                Some(14.),
+                shade,
+                if hover || pressed { 235 } else { 0 },
+            );
         }
         let ink = if pressed || hover {
             0x00ffffff
@@ -2470,31 +2519,41 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let interacted = hover_fade != 0 || pressed || focused;
     if over_home {
         if !matches!(face, Face::Tile(..)) {
-            capsule_alpha(
+            let radius = if matches!(face, Face::Customize) {
+                20.0_f32
+            } else {
+                (r.bottom - r.top - 2).max(1) as f32
+            };
+            let box_rect = (
+                (r.left + 1) as f32,
+                (r.top + 1) as f32,
+                (r.right - r.left - 2).max(1) as f32,
+                (r.bottom - r.top - 2).max(1) as f32,
+            );
+            let bg = if interacted {
+                crate::theme::mix(0x001b1b1e, palette.accent, 22)
+            } else {
+                0x0019191d
+            };
+            rounded_fill(dc, box_rect, Some(radius), bg, if interacted { 210 } else { 172 });
+            rounded_stroke(
                 dc,
-                r.left + 1,
-                r.top + 1,
-                r.right - r.left - 2,
-                r.bottom - r.top - 2,
-                if interacted {
-                    crate::theme::mix(shade, palette.ink, 18)
-                } else {
-                    shade
-                },
-                128,
-                true,
+                (box_rect.0 + 0.5, box_rect.1 + 0.5, (box_rect.2 - 1.).max(1.), (box_rect.3 - 1.).max(1.)),
+                radius,
+                1.0,
+                if interacted { palette.accent } else { 0x00ffffff },
+                if interacted { 145 } else { 52 },
             );
         }
     } else if matches!(face, Face::NewTab) {
         if interacted {
-            let diameter = 24;
-            capsule(
+            let side = 26.;
+            rounded_fill(
                 dc,
-                (r.left + r.right - diameter) / 2,
-                (r.top + r.bottom - diameter) / 2,
-                diameter,
-                diameter,
+                (((r.left + r.right) as f32 - side) * 0.5, ((r.top + r.bottom) as f32 - side) * 0.5, side, side),
+                Some(14.),
                 shade,
+                220,
             );
         }
     } else if let Some(tab) = tab {
@@ -2516,6 +2575,68 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 artwork,
             );
         }
+    } else if matches!(face, Face::Category(..)) {
+        let cr = (
+            (r.left + 2) as f32,
+            (r.top + 2) as f32,
+            (r.right - r.left - 4).max(1) as f32,
+            (r.bottom - r.top - 4).max(1) as f32,
+        );
+        if selected || hover_fade != 0 || pressed {
+            let bg = if selected {
+                crate::theme::mix(palette.panel, palette.panel_ink, 11)
+            } else {
+                crate::theme::mix(palette.panel, palette.panel_ink, 7 * hover_fade / 100)
+            };
+            rounded_fill(dc, cr, Some(16.), bg, 255);
+        }
+        if selected {
+            let ind_h = (cr.3 * 0.46).max(12.);
+            let ind_y = cr.1 + (cr.3 - ind_h) * 0.5;
+            rounded_fill(dc, (cr.0 + 3., ind_y, 3.0, ind_h), Some(3.0), palette.accent, 255);
+        }
+    } else if matches!(face, Face::Preference(_)) {
+        if hover_fade != 0 || pressed {
+            let rr = (
+                r.left as f32,
+                (r.top + 1) as f32,
+                (r.right - r.left).max(1) as f32,
+                (r.bottom - r.top - 3).max(1) as f32,
+            );
+            let bg = crate::theme::mix(
+                palette.panel,
+                palette.panel_ink,
+                if pressed { 11 } else { 6 * hover_fade / 100 },
+            );
+            rounded_fill(dc, rr, Some(16.), bg, 255);
+        }
+        // Minimalist 1px bottom hairline divider (Serra style)
+        fill(
+            dc,
+            &RECT {
+                left: r.left + 6,
+                top: r.bottom - 1,
+                right: r.right - 6,
+                bottom: r.bottom,
+            },
+            crate::theme::mix(palette.panel, palette.panel_ink, 10),
+        );
+    } else if matches!(face, Face::SettingsAction(_) | Face::Action(_) | Face::CenteredAction(_) | Face::AddonCategory(..)) {
+        let cr = (
+            (r.left + 1) as f32,
+            (r.top + 1) as f32,
+            (r.right - r.left - 2).max(1) as f32,
+            (r.bottom - r.top - 2).max(1) as f32,
+        );
+        rounded_fill(dc, cr, Some(16.), shade, 255);
+        rounded_stroke(
+            dc,
+            (cr.0 + 0.5, cr.1 + 0.5, (cr.2 - 1.).max(1.), (cr.3 - 1.).max(1.)),
+            16.,
+            1.0,
+            crate::theme::mix(palette.panel, palette.panel_ink, if hover { 22 } else { 14 }),
+            255,
+        );
     } else if let Face::Vpn(on) = face {
         let (color, alpha) = if on {
             (crate::theme::mix(0x00407217, 0x00ffffff, hover_fade / 16), 255)
@@ -2591,8 +2712,24 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 true,
             );
         }
+    } else if matches!(face, Face::Bookmark(..)) {
+        if interacted {
+            rounded_fill(
+                dc,
+                ((r.left + 1) as f32, (r.top + 2) as f32, (r.right - r.left - 2).max(1) as f32, (r.bottom - r.top - 4).max(1) as f32),
+                Some(14.),
+                if artwork { palette.ink } else { shade },
+                if artwork { 38 } else { 225 },
+            );
+        }
     } else {
-        RoundRect(dc, r.left + 1, r.top + 1, r.right - 1, r.bottom - 1, 24, 24);
+        rounded_fill(
+            dc,
+            ((r.left + 1) as f32, (r.top + 1) as f32, (r.right - r.left - 2).max(1) as f32, (r.bottom - r.top - 2).max(1) as f32),
+            Some(16.),
+            shade,
+            255,
+        );
     }
     if let Face::Weather(label) = face {
         if let Some((temperature, rest)) = label.split_once("  ·  ") {
@@ -2734,33 +2871,49 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         if let Some((label, value)) = s.split_once(crate::personalize::CHOICE_SEPARATOR) {
             text = label;
             let mut value_rect = r;
-            let width = ((r.right - r.left) / 2).clamp(80, 178);
+            let width = ((r.right - r.left) / 2).clamp(84, 184);
             value_rect.left = (r.right - width).max(r.left);
-            value_rect.right -= 7;
+            value_rect.right -= 6;
             value_rect.top += 5;
-            value_rect.bottom -= 5;
-            let surface = CreateSolidBrush(crate::theme::mix(
-                palette.panel,
-                palette.panel_ink,
-                if hover { 20 } else { 12 },
-            ));
-            let prev = SelectObject(dc, surface);
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            RoundRect(
-                dc,
-                value_rect.left,
-                value_rect.top,
-                value_rect.right,
-                value_rect.bottom,
-                8,
-                8,
+            value_rect.bottom -= 6;
+            let is_active_val = matches!(value, "On" | "Enabled" | "Show")
+                || value.starts_with("On (");
+            let pill_fill = if is_active_val {
+                crate::theme::mix(palette.panel, palette.accent, if hover { 28 } else { 20 })
+            } else {
+                crate::theme::mix(palette.panel, palette.panel_ink, if hover { 16 } else { 9 })
+            };
+            let pill_stroke = if is_active_val {
+                crate::theme::mix(palette.panel, palette.accent, 52)
+            } else {
+                crate::theme::mix(palette.panel, palette.panel_ink, 18)
+            };
+            let pr = (
+                value_rect.left as f32,
+                value_rect.top as f32,
+                (value_rect.right - value_rect.left).max(1) as f32,
+                (value_rect.bottom - value_rect.top).max(1) as f32,
             );
-            SelectObject(dc, prev);
-            DeleteObject(surface);
-            content.right = value_rect.left - 3;
-            value_rect.left += 9;
-            value_rect.right -= 7;
-            SetTextColor(dc, palette.panel_ink);
+            rounded_fill(dc, pr, Some(14.), pill_fill, 255);
+            rounded_stroke(
+                dc,
+                (pr.0 + 0.5, pr.1 + 0.5, (pr.2 - 1.).max(1.), (pr.3 - 1.).max(1.)),
+                14.,
+                1.0,
+                pill_stroke,
+                255,
+            );
+            content.right = value_rect.left - 8;
+            value_rect.left += 10;
+            value_rect.right -= 8;
+            SetTextColor(
+                dc,
+                if is_active_val {
+                    crate::theme::mix(palette.panel_ink, palette.accent, 35)
+                } else {
+                    palette.panel_ink
+                },
+            );
             DrawTextW(
                 dc,
                 wide(value).as_ptr(),
@@ -2807,29 +2960,22 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
 unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, details: &str, ink: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
-    let height = (r.bottom - r.top) / 3;
-    let top = (r.top + r.bottom) / 2 - height;
-    let font = cached_font(-17, 600);
+    let font = cached_font(-13, 600);
     let previous = SelectObject(dc, font);
-    let city = wide(city);
-    let temperature = wide(&format!("  ·  {temperature}"));
-    let extent = |text: &[u16]| {
-        let mut size: SIZE = zeroed();
-        GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
-        size.cx
+    let summary = wide(&format!("{temperature}  ·  {details}  ·  {city}"));
+    let mut area = RECT {
+        left: r.left + 12,
+        top: r.top,
+        right: r.right - 12,
+        bottom: r.bottom,
     };
-    let available = (r.right - r.left - 28).max(0);
-    let temp_width = extent(&temperature).min(available);
-    let city_width = extent(&city).min(available - temp_width);
-    let left = (r.left + r.right - city_width - temp_width) / 2;
-    let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    DrawTextW(dc, city.as_ptr(), -1, &mut RECT { left, top, right: left + city_width, bottom: top + height }, format);
-    DrawTextW(dc, temperature.as_ptr(), -1, &mut RECT {
-        left: left + city_width, top, right: left + city_width + temp_width, bottom: top + height,
-    }, format);
-    DrawTextW(dc, wide(details).as_ptr(), -1, &mut RECT {
-        left: r.left + 14, top: top + height, right: r.right - 14, bottom: top + 2 * height,
-    }, format | DT_CENTER);
+    DrawTextW(
+        dc,
+        summary.as_ptr(),
+        -1,
+        &mut area,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
     SelectObject(dc, previous);
 }
 const MENU_TAG: usize = 0x436f7665;
@@ -2898,9 +3044,8 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
         let saved = SaveDC(dc);
         fill(dc, &item.rcItem, surface);
         if selected && item.itemState & ODS_DISABLED == 0 {
-            let r = item.rcItem;
-            let hover = crate::theme::mix(surface, palette.panel_ink, 12);
-            rounded_fill(dc, ((r.left + 4) as f32, (r.top + 1) as f32, (r.right - r.left - 8) as f32, (r.bottom - r.top - 2) as f32), Some(4.), hover, 255);
+            let hover = crate::theme::mix(surface, palette.panel_ink, 14);
+            fill(dc, &item.rcItem, hover);
         }
         if font != 0 {
             SelectObject(dc, font);

@@ -656,7 +656,7 @@ impl Browser {
                 b.set_size(bw as u32, bookmark_toolbar::HEIGHT);
                 visible_sites.extend(site);
             }
-            bx += bw + 2;
+            bx += bw + 6;
         }
         let manager = tabs[self.active.get()].manager;
         let catalog = false;
@@ -816,6 +816,7 @@ impl Browser {
                 theme::mix(palette.toolbar, palette.ink, 14)
             };
             let pill_h = (pill.bottom - pill.top) as f32;
+            let pill_d = 22.0_f32.min(pill_h);
             chrome::rounded_stroke(
                 buffer,
                 (
@@ -824,8 +825,8 @@ impl Browser {
                     (pill.right - pill.left) as f32 - 1.0,
                     pill_h - 1.0,
                 ),
-                pill_h,
-                if focused_addr { 1.4 } else { 1.0 },
+                pill_d,
+                if focused_addr { 1.6 } else { 1.0 },
                 pill_border,
                 255,
             );
@@ -4779,6 +4780,22 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             WM_ERASEBKGND => Some(1),
             WM_COMMAND | WM_DRAWITEM | WM_CTLCOLOREDIT => {
                 Some(unsafe { SendMessageW(a.window.handle.hwnd().unwrap() as isize, msg, w, l) })
+            }
+            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Home => {
+                let point = windows_sys::Win32::Foundation::POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                if unsafe {
+                    a.surface
+                        .home_search_hit(raw as isize, a.window.size().0, point)
+                } {
+                    a.address.set_focus();
+                    a.address.set_selection(0..a.address.text().len() as u32);
+                    Some(0)
+                } else {
+                    None
+                }
             }
             WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Settings => {
                 let point = windows_sys::Win32::Foundation::POINT {
