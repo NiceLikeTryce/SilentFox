@@ -207,6 +207,28 @@ fn is_youtube_url(url: &Url) -> bool {
         })
 }
 
+fn canonicalize_youtube_url(url: &Url) -> Url {
+    if url.scheme() == "https" && url.host_str() == Some("youtu.be") {
+        let video_id = url.path().trim_matches('/');
+        if !video_id.is_empty() && !video_id.contains('/') {
+            if let Ok(mut canonical) = Url::parse("https://www.youtube.com/watch") {
+                {
+                    let mut pairs = canonical.query_pairs_mut();
+                    pairs.append_pair("v", video_id);
+                    for (k, v) in url.query_pairs() {
+                        if k != "v" {
+                            pairs.append_pair(&k, &v);
+                        }
+                    }
+                }
+                canonical.set_fragment(url.fragment());
+                return canonical;
+            }
+        }
+    }
+    url.clone()
+}
+
 fn should_open_clean_tab(url: &Url) -> bool {
     if is_youtube_url(url) {
         return true;
@@ -605,6 +627,7 @@ impl Opening {
         } else {
             return self.finish(tab, None);
         };
+        let _ = crate::webpackages::adapt_ubo_folder(&folder);
         unsafe {
             let Ok(profile) = tab
                 .core
@@ -1073,6 +1096,7 @@ impl Tab {
         let ubo_gated_starting = self.ubo_gated.clone();
         let from_popup_starting = self.from_popup.clone();
         let youtube_check_starting = self.youtube_startup_check && self.extension_id.is_some();
+        let last_clean_yt: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let http_navigation = self.http.clone();
         let loading = self.loading.clone();
         core.add_NavigationStarting(
@@ -1095,15 +1119,27 @@ impl Tab {
                         }
                         startup.borrow_mut().take();
                         if let Some(target) = https(&s).filter(|u| is_youtube_url(u)) {
+                            let canonical = canonicalize_youtube_url(&target);
+                            let mut redirected = BOOL::default();
+                            let _ = a.IsRedirected(&mut redirected);
                             let popup_handoff = from_popup_starting.replace(false);
                             let needs_ubo_wait = youtube_check_starting
                                 && !UBO_READY.load(Ordering::Relaxed)
                                 && !ubo_gated_starting.get();
-                            if popup_handoff || needs_ubo_wait {
+                            let redirected_to_yt = youtube_check_starting
+                                && (redirected.as_bool() || canonical.as_str() != target.as_str())
+                                && last_clean_yt.borrow().as_deref() != Some(canonical.as_str());
+                            if popup_handoff || needs_ubo_wait || redirected_to_yt {
+                                if redirected_to_yt {
+                                    last_clean_yt.replace(Some(canonical.as_str().to_owned()));
+                                }
                                 a.SetCancel(true)?;
-                                action_events.borrow().post(Event::WaitForUbo(id, target));
+                                action_events.borrow().post(Event::WaitForUbo(id, canonical));
                                 return Ok(());
                             }
+                            last_clean_yt.borrow_mut().take();
+                        } else {
+                            last_clean_yt.borrow_mut().take();
                         }
                         let mut http = http_navigation.borrow_mut();
                         let step = http.step.take();
@@ -1554,6 +1590,7 @@ impl Tab {
         self.navigate(&url)
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
+        let url = canonicalize_youtube_url(url);
         self.wake();
         self.http.borrow_mut().step = None;
         self.ubo_start.borrow_mut().take();
@@ -1561,7 +1598,7 @@ impl Tab {
         if self.youtube_startup_check
             && !UBO_READY.load(Ordering::Relaxed)
             && !self.ubo_gated.get()
-            && is_youtube_url(url)
+            && should_open_clean_tab(&url)
         {
             if let Some(id) = &self.extension_id {
                 let page = format!("chrome-extension://{id}/blank.html");
@@ -2475,5 +2512,13 @@ mod tests {
         assert!(should_open_clean_tab(&Url::parse("https://t.co/abc123").unwrap()));
         assert!(should_open_clean_tab(&Url::parse("https://out.reddit.com/t3_1").unwrap()));
         assert!(!should_open_clean_tab(&Url::parse("https://accounts.google.com/o/oauth2/auth").unwrap()));
+        assert_eq!(
+            canonicalize_youtube_url(&Url::parse("https://youtu.be/J64RgnVYU48?t=15").unwrap()).as_str(),
+            "https://www.youtube.com/watch?v=J64RgnVYU48&t=15"
+        );
+        assert_eq!(
+            canonicalize_youtube_url(&Url::parse("https://www.youtube.com/watch?v=J64RgnVYU48").unwrap()).as_str(),
+            "https://www.youtube.com/watch?v=J64RgnVYU48"
+        );
     }
 }

@@ -481,7 +481,57 @@ fn prepare_in(dir: &Path, path: &Path, manifest: &Value, prefix: &str) -> Result
     Ok(tmp)
 }
 
+pub fn adapt_ubo_folder(folder: &Path) -> Result<(), String> {
+    let path = folder.join("js").join("vapi-scripting.js");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let original = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let mut modified = original.clone();
+    const COMMIT_BEFORE: &str = "    const entry = contentScriptDict.get(hostname);";
+    const COMMIT_AFTER: &str = "    if ( contentScriptDict.has(hostname) === false ) {\n        registerContentScript(url);\n    }\n    const entry = contentScriptDict.get(hostname);";
+    if !modified.contains("contentScriptDict.has(hostname) === false") {
+        modified = modified.replace(COMMIT_BEFORE, COMMIT_AFTER);
+    }
+    const START_BEFORE: &str = "    browser.webNavigation.onBeforeNavigate.addListener(onBeforeNavigate);";
+    const START_AFTER: &str = concat!(
+        "    for ( const ytHost of [\n",
+        "        'https://www.youtube.com/',\n",
+        "        'https://m.youtube.com/',\n",
+        "        'https://music.youtube.com/',\n",
+        "        'https://www.youtube-nocookie.com/',\n",
+        "    ] ) {\n",
+        "        registerContentScript(ytHost);\n",
+        "    }\n",
+        "    if ( browser.webRequest?.onBeforeRedirect ) {\n",
+        "        browser.webRequest.onBeforeRedirect.addListener(details => {\n",
+        "            if ( details.tabId < 0 ) { return; }\n",
+        "            const dest = details.redirectUrl;\n",
+        "            if ( typeof dest === 'string' && reIsHTTP.test(dest) ) {\n",
+        "                registerContentScript(dest);\n",
+        "            }\n",
+        "        }, { urls: [ 'http://*/*', 'https://*/*' ], types: [ 'main_frame', 'sub_frame' ] });\n",
+        "    }\n",
+        "    browser.webNavigation.onBeforeNavigate.addListener(onBeforeNavigate);",
+    );
+    if !modified.contains("browser.webRequest?.onBeforeRedirect") {
+        modified = modified.replace(START_BEFORE, START_AFTER);
+    }
+    if modified != original {
+        let mut swap = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+            .map_err(|error| error.to_string())?;
+        swap.write_all(modified.as_bytes())
+            .map_err(|error| error.to_string())?;
+        swap.persist(path)
+            .map_err(|error| error.error.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn adapt_package(guid: &str, version: &str, folder: &Path) -> Result<(), String> {
+    if guid == UBO {
+        return adapt_ubo_folder(folder);
+    }
     if guid != HIDE_SHORTS || version != "1.11.0" {
         return Ok(());
     }
