@@ -1797,6 +1797,43 @@ impl Browser {
             self.open_extensions();
         }
     }
+    fn open_suggestion_menu(&self) {
+        let Some(req) = self.completion.as_ref().and_then(|c| c.take_row_menu()) else {
+            return;
+        };
+        let items = [
+            (1usize, "Remove from history".to_owned(), true),
+            (2usize, "Learn more".to_owned(), true),
+        ];
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let choice = unsafe { chrome::context_menu(owner, &items, req.point) };
+        if let Some(c) = &self.completion {
+            c.end_row_menu();
+        }
+        match choice {
+            1 => {
+                if let Some(dir) = self.history_dir() {
+                    if let Ok(db) = history::open(&dir) {
+                        let _ = history::delete_url(&db, &req.url);
+                    }
+                }
+                self.purge_url_from_memory(&req.url);
+                self.refresh_address_suggestions(false, false);
+            }
+            2 => {
+                if let Some(c) = &self.completion {
+                    c.hide();
+                }
+                if let Ok(url) = Url::parse(
+                    "https://support.mozilla.org/en-US/kb/address-bar-autocomplete-firefox",
+                ) {
+                    self.navigate(url, None, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn enter(&self, assets: bool) {
         let picked = self.completion.as_ref().and_then(|completion| {
             let choice = completion.selected();
@@ -4214,6 +4251,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     autocomplete::ACCEPT => {
                         a.enter(false);
+                        Some(0)
+                    }
+                    autocomplete::ROW_MENU => {
+                        a.open_suggestion_menu();
                         Some(0)
                     }
                     WM_TIMER if w == theme::ARTWORK_TIMER => {

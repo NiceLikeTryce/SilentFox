@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 };
 
 pub const ACCEPT: u32 = WM_APP + 0x51;
+pub const ROW_MENU: u32 = WM_APP + 0x52;
 const EDIT_FOCUS: usize = 0x4650;
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressSuggestions");
 const ROW: i32 = 35;
@@ -121,11 +122,20 @@ impl Row {
     }
 }
 
+#[derive(Clone)]
+pub struct RowMenuRequest {
+    pub url: String,
+    pub point: (i32, i32),
+}
+
 #[derive(Default)]
 struct Popup {
     rows: Vec<Row>,
     selected: Option<usize>,
     hovered: Option<usize>,
+    hovered_menu: Option<usize>,
+    menu_row: Option<usize>,
+    pending_menu: Option<RowMenuRequest>,
     hovered_one_off: Option<usize>,
     picked_one_off: Option<usize>,
     query: String,
@@ -149,6 +159,35 @@ impl Popup {
 
     fn row_at(&self, y: i32) -> Option<usize> {
         (0..self.rows.len()).find(|&i| (self.row_top(i)..self.row_top(i) + ROW).contains(&y))
+    }
+
+    fn row_has_menu(&self, index: usize) -> bool {
+        if index < usize::from(self.primary) {
+            return false;
+        }
+        self.rows
+            .get(index)
+            .is_some_and(|row| row.kind != Kind::Tab && row.site().is_some())
+    }
+
+    fn menu_button_rect(&self, index: usize, width: i32) -> RECT {
+        let y = self.row_top(index);
+        let top = y + (ROW - 22) / 2;
+        RECT {
+            left: width - 34,
+            top,
+            right: width - 12,
+            bottom: top + 22,
+        }
+    }
+
+    fn menu_at(&self, x: i32, y: i32, width: i32) -> Option<usize> {
+        let row = self.row_at(y)?;
+        if !self.row_has_menu(row) {
+            return None;
+        }
+        let r = self.menu_button_rect(row, width);
+        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(row)
     }
 
     fn footer_top(&self) -> i32 {
@@ -555,10 +594,29 @@ impl Completion {
             .map(|row| row.choice.clone())
     }
 
+    pub fn take_row_menu(&self) -> Option<RowMenuRequest> {
+        self.popup.borrow_mut().pending_menu.take()
+    }
+
+    pub fn end_row_menu(&self) {
+        let mut popup = self.popup.borrow_mut();
+        popup.menu_row = None;
+        popup.hovered_menu = None;
+        drop(popup);
+        unsafe {
+            InvalidateRect(self.window, ptr::null(), 0);
+        }
+    }
+
     pub fn hide(&self) -> bool {
         let open = !self.popup.borrow().rows.is_empty();
         if open {
-            self.popup.borrow_mut().rows.clear();
+            let mut popup = self.popup.borrow_mut();
+            popup.rows.clear();
+            popup.menu_row = None;
+            popup.hovered_menu = None;
+            popup.pending_menu = None;
+            drop(popup);
             unsafe {
                 ShowWindow(self.window, SW_HIDE);
             }
@@ -590,8 +648,11 @@ unsafe extern "system" fn edit_proc(
         let popup = popup as HWND;
         let state = GetWindowLongPtrW(popup, GWLP_USERDATA) as *const RefCell<Popup>;
         if let Some(state) = state.as_ref() {
-            state.borrow_mut().rows.clear();
-            ShowWindow(popup, SW_HIDE);
+            let mut guard = state.borrow_mut();
+            if guard.menu_row.is_none() {
+                guard.rows.clear();
+                ShowWindow(popup, SW_HIDE);
+            }
         }
     }
     DefSubclassProc(edit, message, w, l)
@@ -622,16 +683,24 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             let mut rect: RECT = zeroed();
             GetClientRect(window, &mut rect);
             let mut state = (*popup).borrow_mut();
-            let (next_row, next_chip) = if msg == WM_MOUSEMOVE {
-                (state.row_at(y), state.one_off_at(x, y, rect.right))
+            let (next_row, next_menu, next_chip) = if msg == WM_MOUSEMOVE {
+                (
+                    state.row_at(y),
+                    state.menu_at(x, y, rect.right),
+                    state.one_off_at(x, y, rect.right),
+                )
             } else {
-                (None, None)
+                (None, None, None)
             };
-            if state.hovered != next_row || state.hovered_one_off != next_chip {
+            if state.hovered != next_row
+                || state.hovered_menu != next_menu
+                || state.hovered_one_off != next_chip
+            {
                 state.hovered = next_row;
+                state.hovered_menu = next_menu;
                 state.hovered_one_off = next_chip;
                 InvalidateRect(window, ptr::null(), 0);
-                if next_row.is_some() || next_chip.is_some() {
+                if next_row.is_some() || next_menu.is_some() || next_chip.is_some() {
                     TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -646,7 +715,25 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             let mut rect: RECT = zeroed();
             GetClientRect(window, &mut rect);
             let mut state = (*popup).borrow_mut();
-            if let Some(row) = state.row_at(y) {
+            if let Some(menu_row) = state.menu_at(x, y, rect.right) {
+                if let Some(url) = state.rows[menu_row].site().map(str::to_owned) {
+                    let btn = state.menu_button_rect(menu_row, rect.right);
+                    let mut screen = windows_sys::Win32::Foundation::POINT {
+                        x: btn.left,
+                        y: btn.bottom + 4,
+                    };
+                    ClientToScreen(window, &mut screen);
+                    state.menu_row = Some(menu_row);
+                    state.hovered = Some(menu_row);
+                    state.hovered_menu = Some(menu_row);
+                    state.pending_menu = Some(RowMenuRequest {
+                        url,
+                        point: (screen.x, screen.y),
+                    });
+                    InvalidateRect(window, ptr::null(), 0);
+                    PostMessageW(GetWindow(window, GW_OWNER), ROW_MENU, 0, 0);
+                }
+            } else if let Some(row) = state.row_at(y) {
                 state.selected = Some(row);
                 state.picked_one_off = None;
                 PostMessageW(GetWindow(window, GW_OWNER), ACCEPT, 0, 0);
@@ -718,7 +805,10 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
         for (i, row) in popup.rows.iter().enumerate() {
             let y = popup.row_top(i);
             let is_selected = selected_row == Some(i);
-            let is_hovered = popup.hovered == Some(i) && !is_selected;
+            let is_menu_open = popup.menu_row == Some(i);
+            let is_hovered = (popup.hovered == Some(i) || is_menu_open) && !is_selected;
+            let show_menu_btn = popup.row_has_menu(i)
+                && (popup.hovered == Some(i) || is_menu_open || is_selected);
             if is_selected {
                 crate::chrome::rounded_fill(
                     dc,
@@ -742,7 +832,7 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                         (ROW - 2) as f32,
                     ),
                     Some(10.),
-                    colors(10),
+                    colors(14),
                     255,
                 );
             }
@@ -797,7 +887,7 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 );
             };
             let mut start = 40;
-            let end = (bounds.right - 16).max(start);
+            let end = (bounds.right - if show_menu_btn { 42 } else { 16 }).max(start);
             if row.kind == Kind::Bookmark {
                 let star_rect = RECT {
                     left: start - 2,
@@ -865,6 +955,42 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                     end,
                     detail_color,
                 );
+            }
+            if show_menu_btn {
+                let btn = popup.menu_button_rect(i, bounds.right);
+                let active_btn = popup.hovered_menu == Some(i) || is_menu_open;
+                let circle_bg = if active_btn {
+                    if dark { 0x00CECECE } else { colors(26) }
+                } else if is_selected {
+                    0x00B84B00
+                } else {
+                    colors(22)
+                };
+                let dot_color = if active_btn && dark {
+                    0x001E1D1C
+                } else if is_selected {
+                    0x00FFFFFF
+                } else {
+                    palette.panel_ink
+                };
+                crate::chrome::rounded_fill(
+                    dc,
+                    (btn.left as f32, btn.top as f32, 22., 22.),
+                    Some(22.),
+                    circle_bg,
+                    255,
+                );
+                let cy = (btn.top + btn.bottom) as f32 * 0.5 - 1.3;
+                let cx = (btn.left + btn.right) as f32 * 0.5;
+                for offset in [-4.8f32, 0.0, 4.8] {
+                    crate::chrome::rounded_fill(
+                        dc,
+                        (cx + offset - 1.3, cy, 2.6, 2.6),
+                        Some(2.6),
+                        dot_color,
+                        255,
+                    );
+                }
             }
         }
         let footer = popup.footer_top();
