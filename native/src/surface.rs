@@ -51,9 +51,7 @@ pub struct Surface {
     brand_y: Cell<i32>,
     layout_width: Cell<i32>,
     search_bounds: Cell<Option<RECT>>,
-    home_search_bounds: Cell<Option<RECT>>,
     home_dock_bounds: Cell<Option<RECT>>,
-    home_search_hint: RefCell<String>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
@@ -182,9 +180,7 @@ impl Surface {
             brand_y: Cell::new(0),
             layout_width: Cell::new(1),
             search_bounds: Cell::new(None),
-            home_search_bounds: Cell::new(None),
             home_dock_bounds: Cell::new(None),
-            home_search_hint: RefCell::new(String::new()),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
             import: chrome::button(parent, "Import browser data")?,
@@ -220,7 +216,6 @@ impl Surface {
             self.customize.set_size(38, 38);
             self.weather.set_position(w - 252, 16);
             self.weather.set_size(236, 36);
-            *self.home_search_hint.borrow_mut() = p.search_hint();
             let desired_bg = if p.show_wallpaper {
                 p.home_background.clone()
             } else {
@@ -237,22 +232,9 @@ impl Surface {
             }
         }
         self.layout_width.set(w.max(1));
-        let brand_y = ((h - top) * 13 / 100).clamp(34, 126);
+        let brand_y = ((h - top) * 16 / 100).clamp(44, 148);
         self.brand_y.set(brand_y);
-        let search_w = (w - 48).clamp(240, 540);
-        let search_y = brand_y + 92;
-        if home {
-            let sx = (w - search_w) / 2;
-            self.home_search_bounds.set(Some(RECT {
-                left: sx,
-                top: search_y,
-                right: sx + search_w,
-                bottom: search_y + 44,
-            }));
-        } else {
-            self.home_search_bounds.set(None);
-        }
-        let y = search_y + 72;
+        let y = brand_y + 114;
         self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
         let buttons = self.tiles.borrow();
@@ -462,22 +444,6 @@ impl Surface {
             bottom: px(rect.bottom),
         })
     }
-    pub unsafe fn home_search_hit(&self, canvas: isize, width: u32, point: POINT) -> bool {
-        let Some(rect) = self.home_search_bounds.get() else {
-            return false;
-        };
-        let mut bounds: RECT = std::mem::zeroed();
-        GetClientRect(canvas, &mut bounds);
-        let scale = bounds.right as f32 / width.max(1) as f32;
-        let px = |v: i32| (v as f32 * scale).round() as i32;
-        let scaled = RECT {
-            left: px(rect.left),
-            top: px(rect.top),
-            right: px(rect.right),
-            bottom: px(rect.bottom),
-        };
-        PtInRect(&scaled, point) != 0
-    }
     pub unsafe fn focus_search_at(&self, canvas: isize, width: u32, point: POINT) -> bool {
         if self.search_bounds.get().is_none() {
             return false;
@@ -658,55 +624,6 @@ impl Surface {
         }
         if home {
             self.paint_brand(dc, r.right, px(self.brand_y.get()), px(52), px(14), px(34));
-            if let Some(sb) = self.home_search_bounds.get() {
-                let srect = RECT {
-                    left: px(sb.left),
-                    top: px(sb.top),
-                    right: px(sb.right),
-                    bottom: px(sb.bottom),
-                };
-                let sf = (
-                    srect.left as f32,
-                    srect.top as f32,
-                    (srect.right - srect.left).max(1) as f32,
-                    (srect.bottom - srect.top).max(1) as f32,
-                );
-                let radius = px(26) as f32;
-                chrome::rounded_fill(dc, sf, Some(radius), 0x0018181c, 192);
-                chrome::rounded_stroke(
-                    dc,
-                    (sf.0 + 0.5, sf.1 + 0.5, (sf.2 - 1.).max(1.), (sf.3 - 1.).max(1.)),
-                    radius,
-                    1.0,
-                    0x00ffffff,
-                    58,
-                );
-                let saved_s = SaveDC(dc);
-                let f = chrome::cached_font(-px(14), 400);
-                SelectObject(dc, f);
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, 0x00b8bcc4);
-                let hint = self.home_search_hint.borrow();
-                let label = if hint.is_empty() {
-                    "Search the web or enter an address...".to_owned()
-                } else {
-                    format!("⌕   {hint}")
-                };
-                let mut tr = RECT {
-                    left: srect.left + px(18),
-                    top: srect.top,
-                    right: srect.right - px(18),
-                    bottom: srect.bottom,
-                };
-                DrawTextW(
-                    dc,
-                    chrome::wide(&label).as_ptr(),
-                    -1,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-                RestoreDC(dc, saved_s);
-            }
             self.paint_home_dock(dc, r);
         }
         let saved = SaveDC(dc);

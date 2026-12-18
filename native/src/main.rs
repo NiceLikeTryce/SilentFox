@@ -4781,22 +4781,6 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             WM_COMMAND | WM_DRAWITEM | WM_CTLCOLOREDIT => {
                 Some(unsafe { SendMessageW(a.window.handle.hwnd().unwrap() as isize, msg, w, l) })
             }
-            WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Home => {
-                let point = windows_sys::Win32::Foundation::POINT {
-                    x: l as i16 as i32,
-                    y: (l >> 16) as i16 as i32,
-                };
-                if unsafe {
-                    a.surface
-                        .home_search_hit(raw as isize, a.window.size().0, point)
-                } {
-                    a.address.set_focus();
-                    a.address.set_selection(0..a.address.text().len() as u32);
-                    Some(0)
-                } else {
-                    None
-                }
-            }
             WM_LBUTTONDOWN if a.surface.screen.get() == Screen::Settings => {
                 let point = windows_sys::Win32::Foundation::POINT {
                     x: l as i16 as i32,
