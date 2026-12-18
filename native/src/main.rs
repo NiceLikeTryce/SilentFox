@@ -1809,6 +1809,23 @@ impl Browser {
                 self.navigate(url, None, assets);
                 return;
             }
+            Some(autocomplete::Choice::SearchUrl(target)) => {
+                if let Ok(url) = Url::parse(&target) {
+                    self.navigate(url, None, assets);
+                    return;
+                }
+            }
+            Some(autocomplete::Choice::SwitchTab(target)) => {
+                let matched = self.tabs.borrow().iter().position(|tab| {
+                    Self::suggestion_tab_url(tab)
+                        .is_some_and(|url| url.as_str() == target)
+                });
+                if let Some(index) = matched {
+                    self.select_tab(index);
+                    return;
+                }
+                self.address.set_text(&target);
+            }
             Some(autocomplete::Choice::Site(url)) => self.address.set_text(&url),
             None => {}
         }

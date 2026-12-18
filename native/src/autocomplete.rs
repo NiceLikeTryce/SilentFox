@@ -18,7 +18,68 @@ const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxAddressSugges
 const ROW: i32 = 35;
 const EDGE: i32 = 5;
 const GROUP: i32 = 26;
+const ONE_OFF_BAR: i32 = 40;
 const LIMIT: usize = 8;
+
+struct OneOff {
+    name: &'static str,
+    badge: &'static str,
+    accent: u32,
+    home: &'static str,
+    endpoint: &'static str,
+    param: &'static str,
+    width: i32,
+}
+
+const ONE_OFFS: &[OneOff] = &[
+    OneOff {
+        name: "DuckDuckGo",
+        badge: "D",
+        accent: 0x003358DE,
+        home: "https://duckduckgo.com/",
+        endpoint: "https://duckduckgo.com/",
+        param: "q",
+        width: 128,
+    },
+    OneOff {
+        name: "Google",
+        badge: "G",
+        accent: 0x00F48542,
+        home: "https://www.google.com/",
+        endpoint: "https://www.google.com/search",
+        param: "q",
+        width: 90,
+    },
+    OneOff {
+        name: "Bing",
+        badge: "B",
+        accent: 0x009E8000,
+        home: "https://www.bing.com/",
+        endpoint: "https://www.bing.com/search",
+        param: "q",
+        width: 74,
+    },
+    OneOff {
+        name: "Wikipedia",
+        badge: "W",
+        accent: 0x008A847E,
+        home: "https://en.wikipedia.org/",
+        endpoint: "https://en.wikipedia.org/wiki/Special:Search",
+        param: "search",
+        width: 112,
+    },
+];
+
+fn one_off_url(index: usize, query: &str) -> String {
+    let engine = &ONE_OFFS[index];
+    let term = query.trim();
+    if term.is_empty() {
+        return engine.home.to_owned();
+    }
+    let mut url = Url::parse(engine.endpoint).unwrap();
+    url.query_pairs_mut().append_pair(engine.param, term);
+    url.into()
+}
 
 pub struct Entry {
     pub url: String,
@@ -39,20 +100,23 @@ pub enum Kind {
 #[derive(Clone)]
 pub enum Choice {
     Site(String),
+    SwitchTab(String),
     Search(String),
+    SearchUrl(String),
 }
 
 struct Row {
     label: String,
     detail: String,
     choice: Choice,
+    kind: Kind,
     favicon: Option<Rc<Bitmap>>,
 }
 impl Row {
     fn site(&self) -> Option<&str> {
         match &self.choice {
-            Choice::Site(url) => Some(url),
-            Choice::Search(_) => None,
+            Choice::Site(url) | Choice::SwitchTab(url) => Some(url),
+            Choice::Search(_) | Choice::SearchUrl(_) => None,
         }
     }
 }
@@ -62,6 +126,9 @@ struct Popup {
     rows: Vec<Row>,
     selected: Option<usize>,
     hovered: Option<usize>,
+    hovered_one_off: Option<usize>,
+    picked_one_off: Option<usize>,
+    query: String,
     font: HFONT,
     primary: bool,
 }
@@ -82,6 +149,42 @@ impl Popup {
 
     fn row_at(&self, y: i32) -> Option<usize> {
         (0..self.rows.len()).find(|&i| (self.row_top(i)..self.row_top(i) + ROW).contains(&y))
+    }
+
+    fn footer_top(&self) -> i32 {
+        self.row_top(self.rows.len()) + EDGE
+    }
+
+    fn total_height(&self) -> i32 {
+        self.footer_top() + ONE_OFF_BAR
+    }
+
+    fn one_off_rects(&self, width: i32) -> Vec<(usize, RECT)> {
+        let top = self.footer_top() + (ONE_OFF_BAR - 24) / 2;
+        let mut x = 186;
+        let mut out = Vec::with_capacity(ONE_OFFS.len());
+        for (i, engine) in ONE_OFFS.iter().enumerate() {
+            if x + engine.width > width - 10 {
+                break;
+            }
+            out.push((
+                i,
+                RECT {
+                    left: x,
+                    top,
+                    right: x + engine.width,
+                    bottom: top + 24,
+                },
+            ));
+            x += engine.width + 6;
+        }
+        out
+    }
+
+    fn one_off_at(&self, x: i32, y: i32, width: i32) -> Option<usize> {
+        self.one_off_rects(width).into_iter().find_map(|(i, r)| {
+            (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(i)
+        })
     }
 }
 
@@ -272,6 +375,7 @@ impl Completion {
                         label: address.into(),
                         detail: "Visit".into(),
                         choice: Choice::Site(url),
+                        kind: Kind::History,
                         favicon: None,
                     }
                 }
@@ -279,6 +383,7 @@ impl Completion {
                     label: typed.into(),
                     detail: format!("Search with {engine}"),
                     choice: Choice::Search(typed.into()),
+                    kind: Kind::Search,
                     favicon: None,
                 },
             });
@@ -297,6 +402,10 @@ impl Completion {
                     format!("Search with {engine}"),
                     Choice::Search(entry.title.clone()),
                 ),
+                Kind::Tab => (
+                    compact(&entry.url).to_owned(),
+                    Choice::SwitchTab(entry.url.clone()),
+                ),
                 _ => (
                     compact(&entry.url).to_owned(),
                     Choice::Site(entry.url.clone()),
@@ -306,6 +415,7 @@ impl Completion {
                 label: entry.title.clone(),
                 detail,
                 choice,
+                kind: entry.kind,
                 favicon: None,
             });
         }
@@ -317,6 +427,7 @@ impl Completion {
         let font = self.popup.borrow().font;
         self.popup.replace(Popup {
             rows,
+            query: typed.into(),
             font,
             primary,
             ..Default::default()
@@ -371,7 +482,7 @@ impl Completion {
             if GetWindowRect(self.anchor, &mut anchor) == 0 || IsIconic(self.owner) != 0 {
                 return;
             }
-            let height = popup.row_top(count) + EDGE;
+            let height = popup.total_height();
             drop(popup);
             let monitor = MonitorFromWindow(self.anchor, MONITOR_DEFAULTTONEAREST);
             let mut info: MONITORINFO = zeroed();
@@ -415,6 +526,8 @@ impl Completion {
             return false;
         }
         popup.hovered = None;
+        popup.hovered_one_off = None;
+        popup.picked_one_off = None;
         popup.selected = match popup.selected {
             Some(i) if down && i + 1 < count => Some(i + 1),
             Some(i) if !down && i > 0 => Some(i - 1),
@@ -433,6 +546,9 @@ impl Completion {
 
     pub fn selected(&self) -> Option<Choice> {
         let popup = self.popup.borrow();
+        if let Some(index) = popup.picked_one_off {
+            return Some(Choice::SearchUrl(one_off_url(index, &popup.query)));
+        }
         popup
             .selected
             .and_then(|i| popup.rows.get(i))
@@ -494,6 +610,7 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
     if popup.is_null() {
         return DefWindowProcW(window, msg, w, l);
     }
+    let x = (l & 0xffff) as i16 as i32;
     let y = (l >> 16) as i16 as i32;
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
@@ -502,16 +619,19 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                 TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
             };
+            let mut rect: RECT = zeroed();
+            GetClientRect(window, &mut rect);
             let mut state = (*popup).borrow_mut();
-            let next = if msg == WM_MOUSEMOVE {
-                state.row_at(y)
+            let (next_row, next_chip) = if msg == WM_MOUSEMOVE {
+                (state.row_at(y), state.one_off_at(x, y, rect.right))
             } else {
-                None
+                (None, None)
             };
-            if state.hovered != next {
-                state.hovered = next;
+            if state.hovered != next_row || state.hovered_one_off != next_chip {
+                state.hovered = next_row;
+                state.hovered_one_off = next_chip;
                 InvalidateRect(window, ptr::null(), 0);
-                if next.is_some() {
+                if next_row.is_some() || next_chip.is_some() {
                     TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -523,9 +643,16 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_LBUTTONUP => {
+            let mut rect: RECT = zeroed();
+            GetClientRect(window, &mut rect);
             let mut state = (*popup).borrow_mut();
             if let Some(row) = state.row_at(y) {
                 state.selected = Some(row);
+                state.picked_one_off = None;
+                PostMessageW(GetWindow(window, GW_OWNER), ACCEPT, 0, 0);
+            } else if let Some(chip) = state.one_off_at(x, y, rect.right) {
+                state.selected = None;
+                state.picked_one_off = Some(chip);
                 PostMessageW(GetWindow(window, GW_OWNER), ACCEPT, 0, 0);
             }
             0
@@ -547,18 +674,15 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LPARAM
 
 unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
     let palette = crate::theme::current();
-    let colors = |percent| crate::theme::mix(palette.panel, palette.panel_ink, percent);
-    let url_ink = if crate::chrome::relative_luminance(palette.panel) < 0.3 {
-        0x00ffce95
-    } else {
-        0x00a05000
-    };
-    let focused = popup
-        .hovered
-        .or(popup.selected)
-        .or_else(|| popup.primary.then_some(0));
+    let dark = crate::chrome::relative_luminance(palette.panel) < 0.3;
+    let surface = palette.panel;
+    let colors = |percent| crate::theme::mix(surface, palette.panel_ink, percent);
+    let firefox_blue = 0x00DF6000; // #0060DF (Firefox Proton focus/selection blue)
+    let url_ink = if dark { 0x00FFBE78 } else { 0x00CC5200 };
+    let star_blue = if dark { 0x00FFAA40 } else { 0x00E06100 };
+    let selected_row = popup.selected.or_else(|| popup.primary.then_some(0));
     crate::chrome::buffered(dc, bounds, |dc| {
-        crate::chrome::fill(dc, &bounds, palette.panel);
+        crate::chrome::fill(dc, &bounds, surface);
         SetBkMode(dc, TRANSPARENT as i32);
         if popup.font != 0 {
             SelectObject(dc, popup.font);
@@ -569,23 +693,23 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 crate::chrome::fill(
                     dc,
                     &RECT {
-                        left: 13,
+                        left: 12,
                         top: y + 2,
-                        right: bounds.right - 13,
+                        right: bounds.right - 12,
                         bottom: y + 3,
                     },
-                    colors(18),
+                    colors(14),
                 );
             }
-            SetTextColor(dc, colors(72));
+            SetTextColor(dc, colors(58));
             DrawTextW(
                 dc,
                 windows_sys::w!("SilentFox Suggest"),
                 -1,
                 &mut RECT {
-                    left: 15,
+                    left: 14,
                     top: y + 4,
-                    right: bounds.right - 15,
+                    right: bounds.right - 14,
                     bottom: y + GROUP + 1,
                 },
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -593,42 +717,57 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
         }
         for (i, row) in popup.rows.iter().enumerate() {
             let y = popup.row_top(i);
-            let selected = focused == Some(i);
-            if selected {
+            let is_selected = selected_row == Some(i);
+            let is_hovered = popup.hovered == Some(i) && !is_selected;
+            if is_selected {
                 crate::chrome::rounded_fill(
                     dc,
                     (
-                        EDGE as f32,
+                        (EDGE + 1) as f32,
                         (y + 1) as f32,
-                        (bounds.right - 2 * EDGE).max(1) as f32,
+                        (bounds.right - 2 * (EDGE + 1)).max(1) as f32,
                         (ROW - 2) as f32,
                     ),
-                    Some(8.),
-                    0x00ffdcbe,
+                    Some(10.),
+                    firefox_blue,
+                    255,
+                );
+            } else if is_hovered {
+                crate::chrome::rounded_fill(
+                    dc,
+                    (
+                        (EDGE + 1) as f32,
+                        (y + 1) as f32,
+                        (bounds.right - 2 * (EDGE + 1)).max(1) as f32,
+                        (ROW - 2) as f32,
+                    ),
+                    Some(10.),
+                    colors(10),
                     255,
                 );
             }
-            let ink = if selected {
-                0x00302218
+            let ink = if is_selected {
+                0x00FFFFFF
             } else {
                 palette.panel_ink
             };
-            let detail = if selected { 0x00723b13 } else { url_ink };
+            let detail_color = if is_selected { 0x00FFDEC2 } else { url_ink };
+            let icon_color = if is_selected { 0x00FFFFFF } else { colors(68) };
             let slot = RECT {
-                left: 10,
+                left: 14,
                 top: y + 2,
-                right: 28,
+                right: 30,
                 bottom: y + ROW - 2,
             };
             if !row.favicon.as_ref().is_some_and(|icon| {
-                let top = y + (ROW - 18) / 2;
+                let top = y + (ROW - 16) / 2;
                 icon.paint_icon(
                     dc,
                     RECT {
                         left: slot.left,
                         top,
                         right: slot.right,
-                        bottom: top + 18,
+                        bottom: top + 16,
                     },
                 )
             }) {
@@ -637,9 +776,12 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                 } else {
                     Icon::Search
                 };
-                icon.paint_centered(dc, slot, detail);
+                icon.paint_centered(dc, slot, icon_color);
             }
             let write = |text: &[u16], left: i32, right: i32, color| {
+                if right <= left {
+                    return;
+                }
                 SetTextColor(dc, color);
                 DrawTextW(
                     dc,
@@ -654,20 +796,168 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
                     DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER,
                 );
             };
-            let start = 39;
-            let end = (bounds.right - 17).max(start);
+            let mut start = 40;
+            let end = (bounds.right - 16).max(start);
+            if row.kind == Kind::Bookmark {
+                let star_rect = RECT {
+                    left: start - 2,
+                    top: y + (ROW - 13) / 2,
+                    right: start + 11,
+                    bottom: y + (ROW + 13) / 2,
+                };
+                Icon::Saved.paint_centered(
+                    dc,
+                    star_rect,
+                    if is_selected { 0x00FFFFFF } else { star_blue },
+                );
+                start += 16;
+            }
             let title = crate::chrome::wide(&row.label);
             let mut extent = zeroed();
             GetTextExtentPoint32W(dc, title.as_ptr(), title.len() as i32 - 1, &mut extent);
-            let boundary = start + extent.cx.min((end - start) * 2 / 3);
+            let max_title = ((end - start) * 3 / 5).max(80);
+            let boundary = (start + extent.cx.min(max_title)).min(end);
             write(&title, start, boundary, ink);
-            write(
-                &crate::chrome::wide(&format!(" —  {}", row.detail)),
-                boundary + 3,
-                end,
-                detail,
+            if row.kind == Kind::Tab && boundary + 98 < end {
+                let badge_left = boundary + 10;
+                let badge_right = (badge_left + 84).min(end);
+                let badge_bg = if is_selected {
+                    0x00B84B00
+                } else {
+                    colors(12)
+                };
+                let badge_ink = if is_selected { 0x00FFFFFF } else { colors(78) };
+                crate::chrome::rounded_fill(
+                    dc,
+                    (
+                        badge_left as f32,
+                        (y + 7) as f32,
+                        (badge_right - badge_left) as f32,
+                        (ROW - 14) as f32,
+                    ),
+                    Some(8.),
+                    badge_bg,
+                    255,
+                );
+                SetTextColor(dc, badge_ink);
+                DrawTextW(
+                    dc,
+                    windows_sys::w!("Switch to tab"),
+                    -1,
+                    &mut RECT {
+                        left: badge_left,
+                        top: y + 7,
+                        right: badge_right,
+                        bottom: y + ROW - 7,
+                    },
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                );
+                write(
+                    &crate::chrome::wide(&format!(" - {}", row.detail)),
+                    badge_right + 4,
+                    end,
+                    detail_color,
+                );
+            } else {
+                write(
+                    &crate::chrome::wide(&format!(" - {}", row.detail)),
+                    boundary + 3,
+                    end,
+                    detail_color,
+                );
+            }
+        }
+        let footer = popup.footer_top();
+        crate::chrome::fill(
+            dc,
+            &RECT {
+                left: 1,
+                top: footer,
+                right: bounds.right - 1,
+                bottom: footer + 1,
+            },
+            colors(14),
+        );
+        SetTextColor(dc, colors(58));
+        DrawTextW(
+            dc,
+            windows_sys::w!("This time, search with:"),
+            -1,
+            &mut RECT {
+                left: 14,
+                top: footer + 1,
+                right: 180,
+                bottom: bounds.bottom - 1,
+            },
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        for (i, chip) in popup.one_off_rects(bounds.right) {
+            let engine = &ONE_OFFS[i];
+            let hovered = popup.hovered_one_off == Some(i);
+            let bg = if hovered { colors(16) } else { colors(7) };
+            let w = (chip.right - chip.left) as f32;
+            let h = (chip.bottom - chip.top) as f32;
+            crate::chrome::rounded_fill(
+                dc,
+                (chip.left as f32, chip.top as f32, w, h),
+                Some(10.),
+                bg,
+                255,
+            );
+            if hovered {
+                crate::chrome::rounded_stroke(
+                    dc,
+                    (chip.left as f32, chip.top as f32, w, h),
+                    10.,
+                    1.,
+                    colors(28),
+                    255,
+                );
+            }
+            crate::chrome::rounded_fill(
+                dc,
+                ((chip.left + 5) as f32, (chip.top + 4) as f32, 16., 16.),
+                Some(8.),
+                engine.accent,
+                255,
+            );
+            SetTextColor(dc, 0x00FFFFFF);
+            let badge = crate::chrome::wide(engine.badge);
+            DrawTextW(
+                dc,
+                badge.as_ptr(),
+                -1,
+                &mut RECT {
+                    left: chip.left + 5,
+                    top: chip.top + 4,
+                    right: chip.left + 21,
+                    bottom: chip.top + 20,
+                },
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+            );
+            SetTextColor(dc, palette.panel_ink);
+            let name = crate::chrome::wide(engine.name);
+            DrawTextW(
+                dc,
+                name.as_ptr(),
+                -1,
+                &mut RECT {
+                    left: chip.left + 25,
+                    top: chip.top,
+                    right: chip.right - 4,
+                    bottom: chip.bottom,
+                },
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
+        crate::chrome::rounded_stroke(
+            dc,
+            (0., 0., bounds.right as f32, bounds.bottom as f32),
+            22.,
+            1.,
+            colors(22),
+            255,
+        );
     });
 }
 
@@ -681,6 +971,7 @@ mod tests {
             label: "Test".into(),
             detail: "Test result".into(),
             choice: Choice::Search("Test".into()),
+            kind: Kind::Search,
             favicon: None,
         };
         let popup = Popup {
@@ -775,5 +1066,12 @@ mod tests {
         assert!(completion.step(true));
         assert!(matches!(completion.selected(), Some(Choice::Site(url))
             if url == "https://example.com/bookmark"));
+    }
+
+    #[test]
+    fn one_off_search_engines_build_query_or_homepage_urls() {
+        assert_eq!(one_off_url(0, "rust lang"), "https://duckduckgo.com/?q=rust+lang");
+        assert_eq!(one_off_url(1, "firefox"), "https://www.google.com/search?q=firefox");
+        assert_eq!(one_off_url(3, ""), "https://en.wikipedia.org/");
     }
 }
