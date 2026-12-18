@@ -600,10 +600,10 @@ impl Browser {
         let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
         let has_downloads = self.downloads.has_session_download();
         let vpn_offset = if has_downloads { 179 } else { 143 };
-        let star_offset = 63;
-        let star_width = 28;
+        let star_offset = 60;
+        let star_width = 24;
         let right_inset =
-            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 5);
+            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 12);
         let width = w.saturating_sub((address_x + right_inset) as u32).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
@@ -611,12 +611,12 @@ impl Browser {
         // Center the taller EDIT inside the clip to keep its system edge out of the pill.
         self.address.set_position(-5, -3);
         self.address.set_size(width + 10, 30);
-        self.go.set_position(address_x + width as i32 + 9, 50);
+        self.go.set_position(address_x + width as i32 + 8, 50);
         self.go.set_size(24, 24);
-        self.translate.set_position(address_x + width as i32 + 35, 48);
-        self.translate.set_size(28, 28);
-        self.star.set_position(address_x + width as i32 + star_offset, 48);
-        self.star.set_size(star_width as u32, 28);
+        self.translate.set_position(address_x + width as i32 + 34, 50);
+        self.translate.set_size(24, 24);
+        self.star.set_position(address_x + width as i32 + star_offset, 50);
+        self.star.set_size(star_width as u32, 24);
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
         self.proxy_button
             .set_position(w as i32 - vpn_offset, toolbar_top + 3);
