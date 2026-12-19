@@ -1,9 +1,21 @@
 # SilentFox
 
-SilentFox is a lightweight Rust browser for Windows with a Firefox-inspired interface. It uses the system WebView2 runtime for regular tabs and has a built-in reader for simpler pages.
+SilentFox is a fast, clean, and lightweight web browser for Windows inspired by Firefox.
 
-Run **SilentFoxSetup.exe** on Windows x64 and choose **Install with WARP (1-Click VPN)** (OPTIONAL). Setup installs any missing dependencies, prepares WARP Local proxy mode, adds SilentFox to Start, and opens it. Select **VPN** beside the extension button to open a separate VPN window. If you choose **Install browser only**, add the button later from **Settings → Privacy & Security → Install 1-Click VPN**. The portable **SilentFox.exe** is also available.
+## What makes it great
+- **Fast and light:** Uses less memory and puts inactive tabs to sleep so your computer stays quick.
+- **Clean look:** Simple, modern design with dark and light themes.
+- **Smart address bar:** Shows matching sites, open tabs you can jump right to, quick search buttons at the bottom, and a 3-dot button to remove items from your history.
+- **Built-in ad and tracker blocking:** Helps keep websites clean and private right out of the box.
+- **Easy privacy controls:** Clear your history, cookies, and saved site data for all sites or just one specific website.
+- **Add-on support:** Browse and install your favorite Firefox add-ons directly from **My extensions**.
+- **Optional 1-Click VPN:** Turn on a separate private VPN window whenever you want.
 
-Cloudflare update pop-ups are disabled by VPN setup. To update WARP manually, run the latest Windows MSI from [Cloudflare's downloads page](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/). Existing SilentFox users can rerun the updated installer with WARP to apply this setting.
+## How to start
+- **Easy setup:** Run **SilentFoxSetup.exe** to install SilentFox and add it to your Start menu. You can also choose to include the optional **1-Click VPN** during setup (or add it later in **Settings > Privacy & Security**).
+- **No install needed:** Just open **SilentFox.exe** directly.
 
-Open **My extensions** to install the best verified build available for SilentFox. Browse the Firefox Addons catalog, select **Add to SilentFox**, and review the chosen build and permissions. Your profile lives beside the native executable. See [SilentFox](native/README.md) for build instructions and supported features.
+## Adding extensions
+1. Open **My extensions** from the menu.
+2. Search for an add-on you like.
+3. Click **Add to SilentFox**.
