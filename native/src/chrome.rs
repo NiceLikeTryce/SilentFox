@@ -3082,6 +3082,10 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
             r.left += if settings { 12 } else { 15 };
         }
         r.right -= 10;
+        if crate::menu_window::is_cascade_menu(item.hwndItem) {
+            r.top += 3;
+            r.bottom += 3;
+        }
         DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         RestoreDC(dc, saved);
     });
