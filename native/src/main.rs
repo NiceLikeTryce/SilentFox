@@ -52,12 +52,12 @@ mod window_drag;
 mod window_state;
 use native_windows_gui as nwg;
 use silentfox::{
-    document::{fetch_with_assets, Page, Style},
+    document::Page,
     extensions::Addons,
 };
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::Ordering,
     Arc,
 };
 use std::{
@@ -71,16 +71,14 @@ use std::{
 };
 use url::Url;
 use view::View;
-type MediaResult = (Arc<AtomicBool>, Result<(), String>);
 const LOADING: &str = "Loading...";
 const LOADING_TIMER: usize = 0xC073;
-const READER_SCROLL_TIMER: usize = 0xC07A;
 const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
 const TAB_SLEEP_TIMER: usize = 0xC07C;
-const TAB_SLEEP_CHECK_MS: u32 = 60_000;
-const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(900);
+const TAB_SLEEP_CHECK_MS: u32 = 30_000;
+const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 const WARM_TAB_LIFETIME_MS: u32 = 30_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -219,14 +217,8 @@ struct Browser {
     web_rx: mpsc::Receiver<engine::Event>,
     history: RefCell<Vec<Url>>,
     busy: Cell<bool>,
-    reader_request: Cell<u64>,
-    send: mpsc::Sender<(u64, Result<(Url, Page), String>)>,
-    receive: mpsc::Receiver<(u64, Result<(Url, Page), String>)>,
     reload_is_stop: Cell<bool>,
     returning: Cell<Option<usize>>,
-    media: RefCell<Option<Arc<AtomicBool>>>,
-    media_tx: mpsc::Sender<MediaResult>,
-    media_rx: mpsc::Receiver<MediaResult>,
 }
 fn private_window() -> bool {
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -240,8 +232,26 @@ fn private_border_width() -> i32 {
     (2.0 * nwg::scale_factor()).round().max(1.0) as i32
 }
 
+fn trim_process_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            process: isize,
+            min_working_set_size: usize,
+            max_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 fn browser_name() -> &'static str {
-    if silentfox::proxy::enabled() { "SilentFox VPN" } else { "SilentFox" }
+    if silentfox::proxy::enabled() {
+        "SilentFox Experimental Build VPN"
+    } else {
+        "SilentFox Experimental Build"
+    }
 }
 impl Browser {
     fn new(source: Option<&Browser>) -> Result<Self, nwg::NwgError> {
@@ -275,8 +285,6 @@ impl Browser {
             .build(&mut web_staging)?;
         let mut notice = Default::default();
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
-        let (send, receive) = mpsc::channel();
-        let (media_tx, media_rx) = mpsc::channel();
         let (preview_tx, preview_rx) = mpsc::channel();
         let (listing_tx, listing_rx) = mpsc::channel();
         let back = button("Back")?;
@@ -430,14 +438,8 @@ impl Browser {
             addons: source.map(|s| s.addons.clone()).unwrap_or_default(),
             history: Default::default(),
             busy: Cell::new(false),
-            reader_request: Cell::new(0),
             reload_is_stop: Cell::new(false),
-            send,
-            receive,
             returning: Cell::new(None),
-            media: RefCell::new(None),
-            media_tx,
-            media_rx,
         };
         if let Some(dir) = std::env::current_exe()
             .ok()
@@ -598,10 +600,10 @@ impl Browser {
         let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
         let has_downloads = self.downloads.has_session_download();
         let vpn_offset = if has_downloads { 179 } else { 143 };
-        let star_offset = 63;
-        let star_width = 28;
+        let star_offset = 60;
+        let star_width = 24;
         let right_inset =
-            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 5);
+            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 12);
         let width = w.saturating_sub((address_x + right_inset) as u32).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
@@ -609,12 +611,12 @@ impl Browser {
         // Center the taller EDIT inside the clip to keep its system edge out of the pill.
         self.address.set_position(-5, -3);
         self.address.set_size(width + 10, 30);
-        self.go.set_position(address_x + width as i32 + 9, 50);
+        self.go.set_position(address_x + width as i32 + 8, 50);
         self.go.set_size(24, 24);
-        self.translate.set_position(address_x + width as i32 + 35, 48);
-        self.translate.set_size(28, 28);
-        self.star.set_position(address_x + width as i32 + star_offset, 48);
-        self.star.set_size(star_width as u32, 28);
+        self.translate.set_position(address_x + width as i32 + 34, 50);
+        self.translate.set_size(24, 24);
+        self.star.set_position(address_x + width as i32 + star_offset, 50);
+        self.star.set_size(star_width as u32, 24);
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
         self.proxy_button
             .set_position(w as i32 - vpn_offset, toolbar_top + 3);
@@ -654,21 +656,13 @@ impl Browser {
                 b.set_size(bw as u32, bookmark_toolbar::HEIGHT);
                 visible_sites.extend(site);
             }
-            bx += bw + 2;
+            bx += bw + 6;
         }
         let manager = tabs[self.active.get()].manager;
-        let view = self.view.borrow();
-        let catalog = !manager && (view.page.catalog || view.page.form.is_some());
-        self.panel.search.set_placeholder_text(Some(if manager {
-            "Search addons.mozilla.org"
-        } else {
-            view.page
-                .form
-                .as_ref()
-                .map(|f| f.prompt.as_str())
-                .unwrap_or("Search addons.mozilla.org")
-        }));
-        drop(view);
+        let catalog = false;
+        self.panel
+            .search
+            .set_placeholder_text(Some("Search addons.mozilla.org"));
         let top = if catalog {
             160
         } else if show_bar || manager {
@@ -742,7 +736,7 @@ impl Browser {
             h,
             manager.then_some(self.surface.native_page.handle),
             catalog,
-            self.view.borrow().page.offer.as_deref(),
+            None,
             &self.extension_rows.borrow(),
         );
         self.panel.add.set_enabled(!self.installing.get());
@@ -812,7 +806,44 @@ impl Browser {
                 MapWindowPoints(0, hwnd, (&mut controls as *mut RECT).cast(), 2);
                 chrome::paint_private_badge(buffer, controls, nwg::scale_factor() as f32);
             }
-            chrome::translucent_field(buffer, self.address_pill_bounds(hwnd), true);
+            let pill = self.address_pill_bounds(hwnd);
+            chrome::translucent_field(buffer, pill, true);
+            let focused_addr = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                == self.address.handle.hwnd().unwrap() as isize;
+            let pill_border = if focused_addr {
+                theme::mix(palette.toolbar, palette.accent, 72)
+            } else {
+                theme::mix(palette.toolbar, palette.ink, 14)
+            };
+            let pill_h = (pill.bottom - pill.top) as f32;
+            let pill_d = 22.0_f32.min(pill_h);
+            chrome::rounded_stroke(
+                buffer,
+                (
+                    pill.left as f32 + 0.5,
+                    pill.top as f32 + 0.5,
+                    (pill.right - pill.left) as f32 - 1.0,
+                    pill_h - 1.0,
+                ),
+                pill_d,
+                if focused_addr { 1.6 } else { 1.0 },
+                pill_border,
+                255,
+            );
+            let show_bar = self.prefs.borrow().bookmarks_bar;
+            let divider_y = self.client_y(if show_bar { 107 } else { 80 }) - 1;
+            if divider_y >= clip.top && divider_y < clip.bottom {
+                chrome::fill(
+                    buffer,
+                    &RECT {
+                        left: clip.left,
+                        top: divider_y,
+                        right: clip.right,
+                        bottom: divider_y + 1,
+                    },
+                    theme::mix(palette.toolbar, palette.ink, 12),
+                );
+            }
         });
     }
     unsafe fn address_pill_bounds(&self, hwnd: isize) -> RECT {
@@ -930,17 +961,12 @@ impl Browser {
                 .is_some_and(|web| web.is_presentable())
         })
     }
-    fn navigate(&self, url: Url, target: Option<usize>, assets: bool) {
+    fn navigate(&self, url: Url, _target: Option<usize>, _assets: bool) {
         self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
-        if url.scheme() == "https" && (assets || target.is_some()) {
-            self.native_navigate(url, target, assets);
-            return;
-        }
         if self.busy.get() {
             return;
         }
         self.allow_page_focus.set(true);
-        self.stop_video();
         if let Some(web) = self.current_web() {
             if let Err(e) = web.navigate(&url) {
                 self.message(&e)
@@ -1551,37 +1577,6 @@ impl Browser {
         }
         self.downloads.toggle(owner, rect);
     }
-    fn native_navigate(&self, url: Url, target: Option<usize>, assets: bool) {
-        self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
-        self.stop_video();
-        if self.busy.replace(true) {
-            return;
-        }
-        self.tabs.borrow_mut()[self.active.get()].pending.take();
-        self.tabs.borrow_mut()[self.active.get()].web.take();
-        if self.is_manager() {
-            self.tabs.borrow_mut()[self.active.get()].manager = false;
-            self.resize();
-        }
-        self.go.set_enabled(false);
-        self.forward.set_enabled(false);
-        self.back.set_enabled(false);
-        self.returning.set(target);
-        self.address.set_text(url.as_str());
-        self.show_loading();
-        self.resize();
-        self.update_reload();
-        self.window.set_text(&format!("{LOADING} — {}", browser_name()));
-        let addons = self.addons.borrow().clone();
-        let sender = self.send.clone();
-        let notify = self.notice.sender();
-        let request = self.reader_request.get() + 1;
-        self.reader_request.set(request);
-        std::thread::spawn(move || {
-            let _ = sender.send((request, fetch_with_assets(url, &addons, assets)));
-            notify.notice();
-        });
-    }
     fn request_install(&self, id: u64, listing: Url) {
         if private_window() {
             self.extension_status("Open a regular SilentFox window to install add-ons.");
@@ -1602,10 +1597,7 @@ impl Browser {
         let addons = self.addons.borrow().clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let (_, page) = fetch_with_assets(listing.clone(), &addons, false)?;
-                let offer = page.offer.ok_or_else(|| {
-                    "Mozilla did not offer a compatible download for this listing.".to_string()
-                })?;
+                let offer = Arc::new(silentfox::catalog::fetch_offer(&listing, &addons)?);
                 if offer.is_theme {
                     let archive = silentfox::catalog::download(&offer, &addons)?;
                     return Ok(InstallPreview {
@@ -1780,89 +1772,12 @@ impl Browser {
         while let Ok(event) = self.web_rx.try_recv() {
             self.handle_web(event);
         }
-        while let Ok((id, result)) = self.media_rx.try_recv() {
-            if self
-                .media
-                .borrow()
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &id))
-            {
-                self.stop_video();
-                if let Err(err) = result {
-                    self.message(&err);
-                } else {
-                    self.redraw();
-                }
-            }
-        }
-        let Some(result) = self.receive.try_iter().find_map(|(request, result)| {
-            (self.busy.get() && request == self.reader_request.get()).then_some(result)
-        }) else {
-            return;
-        };
-        self.busy.set(false);
-        self.go.set_enabled(true);
-        self.window.set_text(browser_name());
-        match result {
-            Ok((url, page)) => {
-                if let Some(form) = &page.form {
-                    self.panel.search.set_text(&form.value);
-                }
-                if page.catalog && url.path().trim_end_matches('/').ends_with("/search") {
-                    let query = url
-                        .query_pairs()
-                        .find(|(k, _)| k == "q")
-                        .map(|(_, v)| v.into_owned())
-                        .unwrap_or_default();
-                    self.panel.search.set_text(&query);
-                }
-                let mut history = self.history.borrow_mut();
-                if let Some(i) = self.returning.take() {
-                    history[i] = url.clone();
-                    self.position.set(i);
-                } else {
-                    history.truncate(self.position.get() + 1);
-                    if history.last() != Some(&url) {
-                        history.push(url.clone());
-                    }
-                    self.position.set(history.len() - 1);
-                }
-                if history.len() > 64 {
-                    history.remove(0);
-                    self.position.set(history.len() - 1);
-                }
-                self.address.set_text(url.as_str());
-                self.window
-                    .set_text(&format!("{} — SilentFox", url.host_str().unwrap_or("Page")));
-                self.view.borrow_mut().replace(page);
-                self.tabs.borrow()[self.active.get()]
-                    .button
-                    .set_text(url.host_str().unwrap_or("Page"));
-                self.redraw();
-            }
-            Err(error) => self.message(&error),
-        }
-        self.nav_buttons();
-        self.resize();
     }
     fn search_catalog(&self) {
         if self.busy.get() {
             return;
         }
         let q = self.panel.search.text();
-        if !self.is_manager() {
-            let target = self
-                .view
-                .borrow()
-                .page
-                .form
-                .as_ref()
-                .map(|form| form.submit(q.trim()));
-            if let Some(url) = target {
-                self.navigate(url, None, false);
-                return;
-            }
-        }
         self.open_catalog(silentfox::catalog::search_url(q.trim(), 1));
     }
     fn open_catalog(&self, url: Url) {
@@ -1882,6 +1797,43 @@ impl Browser {
             self.open_extensions();
         }
     }
+    fn open_suggestion_menu(&self) {
+        let Some(req) = self.completion.as_ref().and_then(|c| c.take_row_menu()) else {
+            return;
+        };
+        let items = [
+            (1usize, "Remove from history".to_owned(), true),
+            (2usize, "Learn more".to_owned(), true),
+        ];
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let choice = unsafe { chrome::context_menu(owner, &items, req.point) };
+        if let Some(c) = &self.completion {
+            c.end_row_menu();
+        }
+        match choice {
+            1 => {
+                if let Some(dir) = self.history_dir() {
+                    if let Ok(db) = history::open(&dir) {
+                        let _ = history::delete_url(&db, &req.url);
+                    }
+                }
+                self.purge_url_from_memory(&req.url);
+                self.refresh_address_suggestions(false, false);
+            }
+            2 => {
+                if let Some(c) = &self.completion {
+                    c.hide();
+                }
+                if let Ok(url) = Url::parse(
+                    "https://support.mozilla.org/en-US/kb/address-bar-autocomplete-firefox",
+                ) {
+                    self.navigate(url, None, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn enter(&self, assets: bool) {
         let picked = self.completion.as_ref().and_then(|completion| {
             let choice = completion.selected();
@@ -1893,6 +1845,23 @@ impl Browser {
                 let url = self.prefs.borrow().query(&query);
                 self.navigate(url, None, assets);
                 return;
+            }
+            Some(autocomplete::Choice::SearchUrl(target)) => {
+                if let Ok(url) = Url::parse(&target) {
+                    self.navigate(url, None, assets);
+                    return;
+                }
+            }
+            Some(autocomplete::Choice::SwitchTab(target)) => {
+                let matched = self.tabs.borrow().iter().position(|tab| {
+                    Self::suggestion_tab_url(tab)
+                        .is_some_and(|url| url.as_str() == target)
+                });
+                if let Some(index) = matched {
+                    self.select_tab(index);
+                    return;
+                }
+                self.address.set_text(&target);
             }
             Some(autocomplete::Choice::Site(url)) => self.address.set_text(&url),
             None => {}
@@ -1935,39 +1904,7 @@ impl Browser {
             }
         }
     }
-    fn stop_video(&self) {
-        let playing = self.media.borrow_mut().take();
-        if let Some(id) = playing {
-            id.store(true, Ordering::Release);
-            self.back.set_text("Back");
-            self.nav_buttons();
-            self.redraw();
-        }
-    }
-    fn play_video(&self, url: Url) {
-        if self.media.borrow().is_some() || self.busy.get() {
-            return;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let Some(parent) = exe.parent() else { return };
-        let folder = parent.join("silentfox-media");
-        let id = Arc::new(AtomicBool::new(false));
-        *self.media.borrow_mut() = Some(id.clone());
-        self.back.set_text("Stop");
-        self.back.set_enabled(true);
-        let sender = self.media_tx.clone();
-        let notice = self.notice.sender();
-        let hwnd = self.canvas.handle.hwnd().unwrap() as isize;
-        let addons = self.addons.borrow().clone();
-        std::thread::spawn(move || {
-            let result = silentfox::media::play(&url, &folder, hwnd, &addons, &id);
-            if sender.send((id, result)).is_ok() {
-                notice.notice();
-            }
-        });
-    }
+    fn stop_video(&self) {}
     fn nav_buttons(&self) {
         self.update_reload();
         self.translate.set_enabled(self.translation_source().is_some());
@@ -1979,8 +1916,7 @@ impl Browser {
             return;
         }
         let len = self.history.borrow().len();
-        self.back
-            .set_enabled(self.position.get() > 0 || self.media.borrow().is_some());
+        self.back.set_enabled(self.position.get() > 0);
         self.forward.set_enabled(self.position.get() + 1 < len);
         self.star.set_enabled(len > 0);
         unsafe {
@@ -3469,6 +3405,7 @@ impl Browser {
     fn sleep_idle_tabs(&self) {
         let active = self.active.get();
         let tabs = self.tabs.borrow();
+        let mut slept_any = false;
         for (i, tab) in tabs.iter().enumerate() {
             if i == active || tab.pinned || tab.manager || tab.pending.is_some() {
                 continue;
@@ -3477,9 +3414,14 @@ impl Browser {
                 if let Some(web) = &tab.web {
                     if !web.is_suspended() && !web.is_playing_audio() {
                         web.suspend();
+                        slept_any = true;
                     }
                 }
             }
+        }
+        drop(tabs);
+        if slept_any {
+            trim_process_working_set();
         }
     }
     fn focus_active_page(&self) {
@@ -3533,9 +3475,6 @@ impl Browser {
         let live = self.current_web().filter(|web| web.is_presentable());
         if let Some(web) = &live {
             web.visible(!self.is_minimized());
-        }
-        if let Some(form) = &next.page.form {
-            self.panel.search.set_text(&form.value);
         }
         self.address.set_text(&next.address);
         self.window.set_text(&next.title);
@@ -3752,7 +3691,6 @@ impl Browser {
                 ready && !private_window() && !silentfox::proxy::enabled(),
             ),
             (3, "Manage extensions".into(), ready),
-            (4, "Open address in lightweight reader".into(), ready),
         ];
         if !proxy_switch::available() {
             items.retain(|(id, _, _)| !matches!(id, 28 | 29));
@@ -3850,14 +3788,6 @@ impl Browser {
             5 => {
                 if let Some(url) = self.current_web().and_then(|w| w.dashboard()) {
                     self.navigate(url, None, false)
-                }
-            }
-            4 => {
-                let addr = self.address.text();
-                if !addr.trim().is_empty() {
-                    self.add_tab();
-                    self.address.set_text(&addr);
-                    self.enter(true);
                 }
             }
             26 => {
@@ -4323,6 +4253,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.enter(false);
                         Some(0)
                     }
+                    autocomplete::ROW_MENU => {
+                        a.open_suggestion_menu();
+                        Some(0)
+                    }
                     WM_TIMER if w == theme::ARTWORK_TIMER => {
                         if drag_pacer.is_active() {
                             return Some(0);
@@ -4763,14 +4697,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             return Some(1);
                         }
                         for (b, g) in [
-                            (
-                                &a.back,
-                                if a.media.try_borrow().is_ok_and(|m| m.is_some()) {
-                                    "■"
-                                } else {
-                                    "←"
-                                },
-                            ),
+                            (&a.back, "←"),
                             (&a.forward, "→"),
                             (&a.reload, if a.reload_is_stop.get() { "×" } else { "↻" }),
                             (&a.home, "⌂"),
@@ -4934,46 +4861,48 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
     )?;
     let a = app.clone();
     let loading_since = Cell::new(None);
-    let reader_scrolling = Cell::new(false);
-    let paint = nwg::bind_raw_event_handler(&app.canvas.handle, 0x10001, move |raw, msg, w, l| {
+    let paint = nwg::bind_raw_event_handler(&app.canvas.handle, 0x10001, move |raw, msg, w, _| {
         let hwnd = raw as isize;
         match msg {
             WM_PAINT => {
                 if a.surface.screen.get() != Screen::Web {
-                    unsafe { scrollbar::set_enabled(hwnd, false); }
                     unsafe {
+                        scrollbar::set_enabled(hwnd, false);
                         windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
                     }
                     return Some(0);
                 }
                 if a.has_presented_web() {
-                    unsafe { scrollbar::set_enabled(hwnd, false); }
-                    // The native canvas is only the WebView's backdrop once a
-                    // document is visible. Painting it here can obscure the page.
                     unsafe {
+                        scrollbar::set_enabled(hwnd, false);
                         windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
                     }
                     return Some(0);
                 }
                 let loading = a.displays_loader();
-                unsafe { scrollbar::set_enabled(hwnd, !loading); }
+                unsafe { scrollbar::set_enabled(hwnd, false); }
                 if let Ok(mut v) = a.view.try_borrow_mut() {
-                    unsafe {
-                        if loading {
-                            let since = loading_since.get().unwrap_or_else(|| {
-                                let now = Instant::now();
+                    let step = if loading {
+                        let since = loading_since.get().unwrap_or_else(|| {
+                            let now = Instant::now();
+                            unsafe {
                                 if SetTimer(hwnd, LOADING_TIMER, view::LOADING_STEP_MS, None) != 0 {
                                     loading_since.set(Some(now));
                                 }
-                                now
-                            });
-                            let step =
-                                since.elapsed().as_millis() / u128::from(view::LOADING_STEP_MS);
-                            v.paint_loading(hwnd, (step % 4) as i32);
-                        } else {
-                            v.paint(hwnd);
-                        }
+                            }
+                            now
+                        });
+                        (since.elapsed().as_millis() / u128::from(view::LOADING_STEP_MS)) as usize
+                    } else {
+                        0
                     };
+                    let palette = theme::current();
+                    unsafe {
+                        let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = zeroed();
+                        let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                        v.paint(hwnd, dc, palette.panel, palette.panel_ink, step);
+                        windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                    }
                     return Some(0);
                 }
                 None
@@ -4989,100 +4918,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 }
                 Some(0)
             }
-            WM_TIMER if w == READER_SCROLL_TIMER => {
-                let reader_visible = a.surface.screen.get() == Screen::Web
-                    && !a.has_presented_web() && !a.displays_loader() && !a.is_minimized();
-                let Ok(mut view) = a.view.try_borrow_mut() else { return Some(0); };
-                if !reader_visible {
-                    view.stop_scrolling();
-                    reader_scrolling.set(false);
-                    unsafe { KillTimer(hwnd, READER_SCROLL_TIMER); }
-                    return Some(0);
-                }
-                let mut client: RECT = unsafe { zeroed() };
-                unsafe { GetClientRect(hwnd, &mut client); }
-                let previous = view.offset;
-                let active = view.advance_scroll(client.bottom, Instant::now());
-                unsafe {
-                    if !active {
-                        reader_scrolling.set(false);
-                        KillTimer(hwnd, READER_SCROLL_TIMER);
-                    }
-                    if previous != view.offset { InvalidateRect(hwnd, ptr::null(), 0); }
-                }
-                Some(0)
-            }
             WM_ERASEBKGND => Some(1),
-            WM_MOUSEWHEEL | WM_VSCROLL => {
-                if a.surface.screen.get() != Screen::Web {
-                    return Some(0);
-                }
-                let mut rect: RECT = unsafe { zeroed() };
-                unsafe {
-                    GetClientRect(hwnd, &mut rect);
-                }
-                let Ok(mut view) = a.view.try_borrow_mut() else {
-                    return Some(0);
-                };
-                let previous = view.offset;
-                if msg == WM_MOUSEWHEEL {
-                    let now = Instant::now();
-                    let active = view.wheel_scroll((w >> 16) as i16 as i32, rect.bottom, motion::enabled(), now);
-                    unsafe {
-                        if active {
-                            if !reader_scrolling.get() {
-                                if SetTimer(hwnd, READER_SCROLL_TIMER, 15, None) != 0 {
-                                    reader_scrolling.set(true);
-                                } else {
-                                    view.advance_scroll(rect.bottom, now + std::time::Duration::from_secs(1));
-                                }
-                            }
-                        } else if reader_scrolling.replace(false) {
-                            KillTimer(hwnd, READER_SCROLL_TIMER);
-                        }
-                    }
-                } else {
-                    if reader_scrolling.replace(false) {
-                        unsafe { KillTimer(hwnd, READER_SCROLL_TIMER); }
-                    }
-                    let delta = match (w & 0xffff) as i32 {
-                        SB_LINEUP => -24,
-                        SB_LINEDOWN => 24,
-                        SB_PAGEUP => -rect.bottom,
-                        SB_PAGEDOWN => rect.bottom,
-                        SB_THUMBTRACK | SB_THUMBPOSITION => {
-                            let mut s: SCROLLINFO = unsafe { zeroed() };
-                            s.cbSize = size_of::<SCROLLINFO>() as u32;
-                            s.fMask = SIF_TRACKPOS;
-                            unsafe {
-                                GetScrollInfo(hwnd, SB_VERT, &mut s);
-                            }
-                            s.nTrackPos - view.offset
-                        }
-                        _ => 0,
-                    };
-                    view.scroll(delta, rect.bottom);
-                }
-                if view.offset != previous {
-                    unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
-                }
-                Some(0)
-            }
-            WM_LBUTTONUP => {
-                if a.is_manager() || a.surface.screen.get() != Screen::Web {
-                    return Some(0);
-                }
-                let link = a
-                    .view
-                    .borrow()
-                    .link(l as i16 as i32, (l >> 16) as i16 as i32);
-                match link {
-                    Some(Style::Link(url)) => a.navigate((*url).clone(), None, false),
-                    Some(Style::Play(url)) => a.play_video((*url).clone()),
-                    _ => {}
-                }
-                Some(0)
-            }
             _ => None,
         }
     })?;
@@ -5169,12 +5005,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnTextInput if handle == a.find_bar.input => a.run_find(),
                 OnButtonClick if handle == a.proxy_button => a.proxy_action(false),
                 OnButtonClick if handle == a.panel.submit => a.search_catalog(),
-                OnButtonClick if handle == a.panel.add => {
-                    let offer = a.view.borrow().page.offer.clone();
-                    if let Some(o) = offer {
-                        a.open_catalog(o.listing.clone())
-                    }
-                }
+                OnButtonClick if handle == a.panel.add => {}
                 OnButtonClick if handle == a.panel.installed => a.open_extensions(),
                 OnButtonClick if handle == a.panel.themes => a.open_theme_settings(),
                 OnButtonClick if handle == a.panel.browse => {
@@ -5205,13 +5036,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.quit => unsafe {
                     PostMessageW(a.window.handle.hwnd().unwrap() as isize, WM_CLOSE, 0, 0);
                 },
-                OnButtonClick if handle == a.back => {
-                    if a.media.borrow().is_some() {
-                        a.stop_video();
-                        return;
-                    }
-                    a.history_step(-1);
-                }
+                OnButtonClick if handle == a.back => a.history_step(-1),
                 OnTextInput if handle == a.surface.filter => {
                     a.surface.settings_offset.set(0);
                     a.resize();

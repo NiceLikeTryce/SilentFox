@@ -451,24 +451,46 @@ fn page_icons(requests: &IconRequests<'_>, page: &Url) -> (Vec<(bool, u32, Url)>
     let Some((document, bytes)) = requests.fetch(page, 256 << 10, "document") else {
         return (Vec::new(), None);
     };
-    let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));
-    let selector = |css| scraper::Selector::parse(css).unwrap();
-    let base = html
-        .select(&selector("head base[href]"))
-        .next()
-        .and_then(|tag| document.join(tag.value().attr("href")?).ok())
+    let text = String::from_utf8_lossy(&bytes);
+    let head = silentfox::html_scan::head_slice(&text);
+    let base = silentfox::html_scan::iter_tags(head, "base")
+        .into_iter()
+        .find_map(|tag| silentfox::html_scan::attr_value(tag, "href"))
+        .and_then(|href| document.join(&href).ok())
         .filter(resource_url)
         .unwrap_or(document);
-    let candidates = html.select(&selector("head link[rel~=icon i][href], head link[rel~=apple-touch-icon i][href], head link[rel~=apple-touch-icon-precomposed i][href]"))
-        .take(32).filter_map(|link| {
-            let tag = link.value();
-            let touch = tag.attr("rel").unwrap_or("").split_whitespace().any(|rel| rel.to_ascii_lowercase().starts_with("apple-touch-icon"));
-            icon_candidate(&base, tag.attr("href")?, tag.attr("type"), tag.attr("sizes"), if touch { 180 } else { 48 })
-        }).collect();
-    let manifest = html
-        .select(&selector("head link[rel~=manifest i][href]"))
-        .next()
-        .and_then(|link| base.join(link.value().attr("href")?).ok());
+    let mut candidates = Vec::new();
+    let mut manifest = None;
+    for tag in silentfox::html_scan::iter_tags(head, "link") {
+        let Some(rel) = silentfox::html_scan::attr_value(tag, "rel") else {
+            continue;
+        };
+        let Some(href) = silentfox::html_scan::attr_value(tag, "href") else {
+            continue;
+        };
+        let rel_tokens: Vec<String> = rel
+            .split_whitespace()
+            .map(|r| r.to_ascii_lowercase())
+            .collect();
+        if manifest.is_none() && rel_tokens.iter().any(|r| r == "manifest") {
+            manifest = base.join(&href).ok();
+        }
+        let touch = rel_tokens.iter().any(|r| r.starts_with("apple-touch-icon"));
+        let is_icon = touch || rel_tokens.iter().any(|r| r == "icon");
+        if is_icon && candidates.len() < 32 {
+            let kind = silentfox::html_scan::attr_value(tag, "type");
+            let sizes = silentfox::html_scan::attr_value(tag, "sizes");
+            if let Some(c) = icon_candidate(
+                &base,
+                &href,
+                kind.as_deref(),
+                sizes.as_deref(),
+                if touch { 180 } else { 48 },
+            ) {
+                candidates.push(c);
+            }
+        }
+    }
     (candidates, manifest)
 }
 
@@ -729,11 +751,9 @@ impl PageData {
             let Some((_, bytes)) = requests.fetch(&url, 256 << 10, "document") else {
                 return;
             };
-            let html = scraper::Html::parse_document(&String::from_utf8_lossy(&bytes));
-            let selector = scraper::Selector::parse("head title").unwrap();
-            if let Some(title) = html.select(&selector).next() {
-                let title: String = title.text().collect();
-                if !title.trim().is_empty() && tx.send(Event::BookmarkTitle(mark, title)).is_ok() {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(title) = silentfox::html_scan::extract_title(&text) {
+                if tx.send(Event::BookmarkTitle(mark, title)).is_ok() {
                     notice.notice();
                 }
             }

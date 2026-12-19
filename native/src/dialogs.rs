@@ -1224,10 +1224,10 @@ pub fn about(owner: &nwg::Window) {
     use crate::{chrome, theme};
     use windows_sys::Win32::Graphics::Gdi::*;
 
-    const WIDTH: u32 = 430;
+    const WIDTH: u32 = 460;
     const HEIGHT: u32 = 228;
     const MARGIN: i32 = 22;
-    let Ok(w) = window(owner, "About SilentFox", (WIDTH as i32, HEIGHT as i32)) else {
+    let Ok(w) = window(owner, "About SilentFox Experimental Build", (WIDTH as i32, HEIGHT as i32)) else {
         return;
     };
     w.set_size(WIDTH, HEIGHT);
@@ -1268,7 +1268,7 @@ pub fn about(owner: &nwg::Window) {
                 };
                 DrawTextW(
                     buffer,
-                    chrome::wide("SilentFox").as_ptr(),
+                    chrome::wide("SilentFox Experimental").as_ptr(),
                     -1,
                     &mut brand_r,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1288,7 +1288,7 @@ pub fn about(owner: &nwg::Window) {
                 );
                 let bw = (bm.right - bm.left) + px(18);
                 let bh = px(22);
-                let bx = px(MARGIN + 102);
+                let bx = px(MARGIN + 224);
                 let by = px(21);
                 chrome::rounded_fill(
                     buffer,
@@ -1368,7 +1368,7 @@ pub fn about(owner: &nwg::Window) {
                 };
                 DrawTextW(
                     buffer,
-                    chrome::wide("Firefox-compatible packages run in the lightweight reader.").as_ptr(),
+                    chrome::wide("Firefox-compatible add-ons install directly into SilentFox Experimental Build.").as_ptr(),
                     -1,
                     &mut line2,
                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,

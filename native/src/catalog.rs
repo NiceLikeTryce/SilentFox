@@ -1,15 +1,11 @@
-use crate::{
-    document::{Block, Page, Style},
-    extensions::Addons,
-};
+use crate::extensions::Addons;
 use serde_json::Value;
-use std::{io::Write, sync::Arc};
+use std::io::Write;
 use tempfile::NamedTempFile;
 use url::Url;
 
 const SITE: &str = "https://addons.mozilla.org";
 const MAX_FILE: u64 = 16 << 20;
-const PAGE_SIZE: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
@@ -163,13 +159,6 @@ pub fn listing_for_id(id: &str, addons: &Addons) -> Result<Url, String> {
         .map(listing)
         .ok_or_else(|| "No Firefox Add-ons listing is available.".into())
 }
-fn row(page: &mut Page, text: impl Into<String>, style: Style) {
-    page.blocks.push(Block {
-        text: text.into(),
-        style,
-        ..Default::default()
-    })
-}
 fn available(v: &Value) -> bool {
     matches!(v["type"].as_str(), Some("extension" | "statictheme"))
         && v["status"] == "public"
@@ -293,9 +282,9 @@ pub fn find_offers(term: &str, addons: &Addons) -> Result<Vec<Offer>, String> {
         .filter_map(|a| offer(a).ok())
         .collect())
 }
-pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Page, String>> {
+pub fn fetch_offer(url: &Url, addons: &Addons) -> Result<Offer, String> {
     if !trusted(url) {
-        return None;
+        return Err("Only official addons.mozilla.org listings can be installed.".into());
     }
     let segments: Vec<_> = url
         .path()
@@ -306,123 +295,17 @@ pub fn page(url: &Url, agent: &ureq::Agent, addons: &Addons) -> Option<Result<Pa
     let path = match segments.as_slice() {
         [locale, "firefox", tail @ ..] if locale.len() <= 12 => tail,
         ["firefox", tail @ ..] => tail,
-        [] => &[],
-        _ => return None,
+        _ => return Err("Open a Firefox Add-ons listing page to install.".into()),
     };
-    let mut page = Page {
-        catalog: true,
-        ..Default::default()
+    let sl = match path {
+        ["addon", sl] | ["downloads", "latest", sl, "latest.xpi"] if slug(sl) => *sl,
+        _ => return Err("Open a Firefox Add-ons listing page to install.".into()),
     };
-    match path {
-        [] | ["extensions"] => {
-            row(&mut page, "Firefox Browser Add-ons", Style::Heading);
-            row(
-                &mut page,
-                "Search Mozilla’s catalog for Firefox extensions.",
-                Style::Text,
-            );
-            row(
-                &mut page,
-                "Browse popular extensions",
-                Style::Link(Arc::new(search_url("", 1))),
-            );
-            Some(Ok(page))
-        }
-        ["search"] => Some((|| {
-            let themes = url
-                .query_pairs()
-                .any(|(key, value)| key == "type" && value == "statictheme");
-            let q = url
-                .query_pairs()
-                .find(|(k, _)| k == "q")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            if q.chars().count() > 100 {
-                return Err("Search terms are limited to 100 characters.".into());
-            }
-            let p = url
-                .query_pairs()
-                .find(|(k, _)| k == "page")
-                .and_then(|(_, v)| v.parse::<u32>().ok())
-                .unwrap_or(1)
-                .clamp(1, 1000);
-            let v = query(agent, addons, &q, p, PAGE_SIZE, themes)?;
-            row(
-                &mut page,
-                if q.is_empty() {
-                    if themes {
-                        "Popular Firefox themes".into()
-                    } else {
-                        "Popular Firefox extensions".into()
-                    }
-                } else {
-                    format!("Search results for “{}”", clean(&q, 100))
-                },
-                Style::Heading,
-            );
-            let list = v["results"].as_array().ok_or("Missing search results.")?;
-            let mut count = 0;
-            for addon in list.iter().filter(|a| available(a)) {
-                let Some(sl) = addon["slug"].as_str().filter(|s| slug(s)) else {
-                    continue;
-                };
-                row(
-                    &mut page,
-                    label(&addon["name"], 140),
-                    Style::Link(Arc::new(listing(sl))),
-                );
-                row(&mut page, label(&addon["summary"], 220), Style::Text);
-                count += 1;
-            }
-            if count == 0 {
-                row(
-                    &mut page,
-                    "No available extensions matched this search.",
-                    Style::Text,
-                )
-            }
-            if p > 1 {
-                row(
-                    &mut page,
-                    "Previous results",
-                    Style::Link(Arc::new(search_url_for(&q, p - 1, themes))),
-                )
-            }
-            if !v["next"].is_null() && p < 1000 {
-                row(
-                    &mut page,
-                    "Next results",
-                    Style::Link(Arc::new(search_url_for(&q, p + 1, themes))),
-                )
-            }
-            Ok(page)
-        })()),
-        ["addon", sl] | ["downloads", "latest", sl, "latest.xpi"] if slug(sl) => Some((|| {
-            let v = json(
-                agent,
-                Url::parse(&format!("{SITE}/api/v5/addons/addon/{sl}/?lang=en-US")).unwrap(),
-                addons,
-            )?;
-            row(&mut page, label(&v["name"], 140), Style::Heading);
-            row(&mut page, label(&v["summary"], 512), Style::Text);
-            match offer(&v) {
-                Ok(o) => {
-                    row(
-                        &mut page,
-                        format!("{}   ·   Version {}", o.author, o.version),
-                        Style::Text,
-                    );
-                    page.offer = Some(Arc::new(o));
-                    row(
-                        &mut page,
-                        "Open the Mozilla listing to review this add-on in SilentFox.",
-                        Style::Text,
-                    );
-                }
-                Err(e) => row(&mut page, e, Style::Text),
-            }
-            Ok(page)
-        })()),
-        _ => None,
-    }
+    let agent: ureq::Agent = crate::proxy::https_client(20, true);
+    let v = json(
+        &agent,
+        Url::parse(&format!("{SITE}/api/v5/addons/addon/{sl}/?lang=en-US")).unwrap(),
+        addons,
+    )?;
+    offer(&v)
 }

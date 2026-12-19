@@ -1,41 +1,31 @@
 [package]
 name = "silentfox"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
-serde = {version="1",features=["derive"]}
+serde = { version = "1", features = ["derive"] }
 windows-core = "0.62"
 webview2-com = "0.39.1"
-windows = {version="0.62", features=["Win32_Foundation","Win32_Graphics_Gdi","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_SystemServices","Win32_System_WinRT","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
-image = {version="0.25",default-features=false,features=["gif","ico","jpeg","png","webp"]}
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 resvg = { version = "=0.50.0", default-features = false }
 csscolorparser = "=0.9.2"
 roxmltree = "=0.21.2"
 kurbo = "=0.13.1"
-encoding_rs = "0.8"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ring = "0.17"
 zeroize = "1"
 tempfile = "3"
-adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
-simplecss = "0.2"
-wasmi = { version = "0.46", default-features = false, features = ["std"] }
 url = "2.5"
-scraper = { version = "0.24", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-native-windows-gui = { version = "1.0", default-features = false, features = ["extern-canvas", "notice", "file-dialog","listbox","list-view","tree-view","textbox","clipboard"] }
+native-windows-gui = { version = "1.0", default-features = false, features = ["extern-canvas", "notice", "file-dialog", "listbox", "list-view", "tree-view", "textbox", "clipboard"] }
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading"] }
-ego-tree = "0.10"
 serde_json = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
-[build-dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true

@@ -49,7 +49,9 @@ pub struct Surface {
     wallpaper_cache: RefCell<Option<CachedWallpaper>>,
     logo: Option<Bitmap>,
     brand_y: Cell<i32>,
+    layout_width: Cell<i32>,
     search_bounds: Cell<Option<RECT>>,
+    home_dock_bounds: Cell<Option<RECT>>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
@@ -176,7 +178,9 @@ impl Surface {
             wallpaper_cache: Default::default(),
             logo: Bitmap::silentfox_logo(),
             brand_y: Cell::new(0),
+            layout_width: Cell::new(1),
             search_bounds: Cell::new(None),
+            home_dock_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
             import: chrome::button(parent, "Import browser data")?,
@@ -208,34 +212,51 @@ impl Surface {
             }
         }
         if home {
-            self.customize.set_position(w - 56, (h - top - 56).max(2));
-            self.customize.set_size(40, 40);
-            self.weather.set_position(w - 212, 12);
-            self.weather.set_size(196, 66);
+            self.customize.set_position(w - 54, (h - top - 54).max(2));
+            self.customize.set_size(38, 38);
+            self.weather.set_position(w - 252, 16);
+            self.weather.set_size(236, 36);
+            let desired_bg = if p.show_wallpaper {
+                p.home_background.clone()
+            } else {
+                Background::default()
+            };
             let mut background = self.background.borrow_mut();
-            if background.0 != p.home_background {
-                let image = match &p.home_background {
+            if background.0 != desired_bg {
+                let image = match &desired_bg {
                     Background::Image(key) => home_page::wallpaper(key),
                     _ => None,
                 };
-                *background = (p.home_background.clone(), image);
+                *background = (desired_bg, image);
                 self.wallpaper_cache.borrow_mut().take();
             }
         }
-        let brand_y = ((h - top) * 16 / 100).clamp(46, 151);
+        self.layout_width.set(w.max(1));
+        let brand_y = ((h - top) * 16 / 100).clamp(44, 148);
         self.brand_y.set(brand_y);
-        let y = brand_y + 132;
+        let y = brand_y + 114;
         self.search_clip.set_visible(settings);
         self.search_bounds.set(None);
         let buttons = self.tiles.borrow();
         let n = tiles.len().min(buttons.len());
         let total = (n + 1) as i32;
-        let gap = 4;
-        let tile_width = ((w - 24 - (total - 1) * gap) / total)
+        let gap = 8;
+        let tile_width = ((w - 48 - (total - 1) * gap) / total)
             .clamp(1, chrome::SHORTCUT_WIDTH as i32);
-        let left = (w - total * tile_width - (total - 1) * gap) / 2;
+        let dock_inner_w = total * tile_width + (total - 1) * gap;
+        let left = (w - dock_inner_w) / 2;
         let tile_left = |i: usize| left + i as i32 * (tile_width + gap);
         let show_shortcuts = home && p.shortcut_rows != 0;
+        if show_shortcuts {
+            self.home_dock_bounds.set(Some(RECT {
+                left: (left - 18).max(8),
+                top: y - 12,
+                right: (left + dock_inner_w + 18).min(w - 8),
+                bottom: y + chrome::SHORTCUT_HEIGHT as i32 + 12,
+            }));
+        } else {
+            self.home_dock_bounds.set(None);
+        }
         for (i, b) in buttons.iter().enumerate() {
             let on = show_shortcuts && i < n;
             if on {
@@ -460,7 +481,32 @@ impl Surface {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
         self.paint_home_background(dc, backdrop, rect);
+        self.paint_home_dock(dc, backdrop);
         RestoreDC(dc, saved);
+    }
+    unsafe fn paint_home_dock(&self, dc: isize, canvas: RECT) {
+        let Some(dk) = self.home_dock_bounds.get() else {
+            return;
+        };
+        let logical_w = self.layout_width.get().max(1) as f32;
+        let scale = (canvas.right - canvas.left).max(1) as f32 / logical_w;
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        let df = (
+            (canvas.left + px(dk.left)) as f32,
+            (canvas.top + px(dk.top)) as f32,
+            px(dk.right - dk.left).max(1) as f32,
+            px(dk.bottom - dk.top).max(1) as f32,
+        );
+        let radius = px(38) as f32;
+        chrome::rounded_fill(dc, df, Some(radius), 0x00151519, 128);
+        chrome::rounded_stroke(
+            dc,
+            (df.0 + 0.5, df.1 + 0.5, (df.2 - 1.).max(1.), (df.3 - 1.).max(1.)),
+            radius,
+            1.0,
+            0x00ffffff,
+            38,
+        );
     }
     unsafe fn paint_home_background(&self, dc: isize, canvas: RECT, paint: RECT) {
         let background = self.background.borrow();
@@ -560,12 +606,25 @@ impl Surface {
         let scale = r.right as f32 / w.max(1) as f32;
         let px = |v: i32| (v as f32 * scale).round() as i32;
         if let Some(search) = self.search_rect(px) {
-            chrome::rounded_fill(dc, (search.left as f32, search.top as f32,
-                (search.right - search.left) as f32, (search.bottom - search.top) as f32),
-                Some(px(12) as f32), palette.field, 255);
+            let sr = (
+                search.left as f32,
+                search.top as f32,
+                (search.right - search.left) as f32,
+                (search.bottom - search.top) as f32,
+            );
+            chrome::rounded_fill(dc, sr, Some(px(14) as f32), palette.field, 255);
+            chrome::rounded_stroke(
+                dc,
+                sr,
+                px(14) as f32,
+                1.0,
+                crate::theme::mix(palette.panel, palette.panel_ink, 14),
+                255,
+            );
         }
         if home {
-            self.paint_brand(dc, r.right, px(self.brand_y.get()), px(68), px(15), px(38));
+            self.paint_brand(dc, r.right, px(self.brand_y.get()), px(52), px(14), px(34));
+            self.paint_home_dock(dc, r);
         }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {
@@ -589,6 +648,16 @@ impl Surface {
         };
         if settings {
             let nav = settings_sidebar(w as i32);
+            chrome::fill(
+                dc,
+                &RECT {
+                    left: px(nav),
+                    top: r.top,
+                    right: px(nav) + px(1).max(1),
+                    bottom: r.bottom,
+                },
+                crate::theme::mix(palette.panel, palette.panel_ink, 11),
+            );
             title("Settings", 16, nav);
             title(
                 if self.filter.text().is_empty() {
@@ -658,6 +727,52 @@ impl Surface {
             -1,
             &mut label,
             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let badge_text = chrome::wide("EXPERIMENTAL BUILD");
+        let badge_h = (side * 22 / 52).max(18);
+        let badge_font = chrome::cached_font(-((badge_h * 56) / 100).max(10), 600);
+        SelectObject(dc, badge_font);
+        let mut bm: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, badge_text.as_ptr(), (badge_text.len() - 1) as i32, &mut bm);
+        let bw = bm.cx + (badge_h * 11 / 10);
+        let bx = (width - bw) / 2;
+        let by = y + side + (side / 5).max(8);
+        let palette = crate::theme::current();
+        chrome::rounded_fill(
+            dc,
+            (bx as f32, by as f32, bw as f32, badge_h as f32),
+            Some(badge_h as f32),
+            crate::theme::mix(palette.panel, palette.accent, 20),
+            235,
+        );
+        chrome::rounded_stroke(
+            dc,
+            (bx as f32, by as f32, bw as f32, badge_h as f32),
+            badge_h as f32,
+            1.0,
+            crate::theme::mix(palette.panel, palette.accent, 48),
+            235,
+        );
+        SetTextColor(
+            dc,
+            if background <= 0.179 {
+                crate::theme::mix(0x00ffffff, palette.accent, 35)
+            } else {
+                palette.accent
+            },
+        );
+        let mut br = RECT {
+            left: bx,
+            top: by,
+            right: bx + bw,
+            bottom: by + badge_h,
+        };
+        DrawTextW(
+            dc,
+            badge_text.as_ptr(),
+            -1,
+            &mut br,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         RestoreDC(dc, saved);
     }
