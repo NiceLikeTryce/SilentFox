@@ -329,6 +329,83 @@ unsafe fn set_menu_shape(window: HWND, bounds: RECT, id: usize, previous_size: u
     }
 }
 
+unsafe fn paint_menu_outline(window: HWND, dc: HDC) {
+    let Some(color) = ACTIVE.with(|active| active.borrow().as_ref().map(|style| style.color))
+    else {
+        return;
+    };
+    let Some((bounds, client)) = menu_bounds(window) else { return };
+    let dpi = menu_dpi(window);
+    let cascade = popup_menu(window).is_some_and(|menu| !is_root_popup(menu));
+    let (rect, diameter) = if cascade {
+        let shadow = 3 * dpi / 96;
+        let right = client.right - shadow;
+        let bottom = client.bottom - shadow;
+        let width = right - client.left;
+        let height = bottom - client.top;
+        if width <= 2 || height <= 2 {
+            return;
+        }
+        let d = (16 * dpi / 96).min(width).min(height) as f32;
+        (
+            (
+                client.left as f32 + 0.5,
+                client.top as f32 + 0.5,
+                (width - 1).max(1) as f32,
+                (height - 1).max(1) as f32,
+            ),
+            (d - 1.0).max(1.0),
+        )
+    } else {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 2 || height <= 2 {
+            return;
+        }
+        let d = (20 * dpi / 96).min(width).min(height) as f32;
+        (
+            (
+                0.5,
+                0.5,
+                (width - 2).max(1) as f32,
+                (height - 2).max(1) as f32,
+            ),
+            (d - 1.0).max(1.0),
+        )
+    };
+    crate::chrome::rounded_stroke(
+        dc,
+        rect,
+        diameter,
+        1.5,
+        crate::theme::outline(color),
+        255,
+    );
+}
+
+unsafe fn paint_outline_now(window: HWND) {
+    let dc = GetWindowDC(window);
+    if dc != 0 {
+        paint_menu_outline(window, dc);
+        ReleaseDC(window, dc);
+    }
+}
+
+pub(crate) unsafe fn repaint_outlines() {
+    let windows: Vec<HWND> = ACTIVE.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .map(|style| style.windows.clone())
+            .unwrap_or_default()
+    });
+    for window in windows {
+        if IsWindowVisible(window) != 0 {
+            paint_outline_now(window);
+        }
+    }
+}
+
 unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
     let Some(color) = ACTIVE.with(|active| active.borrow().as_ref().map(|style| style.color))
     else {
@@ -345,61 +422,11 @@ unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
     let painted = region != 0 && brush != 0 && FillRgn(dc, region, brush) != 0;
     DeleteObject(brush);
     DeleteObject(region);
-    if painted {
-        let width = bounds.right - bounds.left;
-        let height = bounds.bottom - bounds.top;
-        let diameter = (20 * menu_dpi(window) / 96).min(width).min(height) as f32;
-        crate::chrome::rounded_stroke(
-            dc,
-            (
-                0.5,
-                0.5,
-                (width - 2).max(1) as f32,
-                (height - 2).max(1) as f32,
-            ),
-            (diameter - 1.0).max(1.0),
-            1.5,
-            crate::theme::outline(color),
-            255,
-        );
-    }
     RestoreDC(dc, saved);
+    if painted {
+        paint_menu_outline(window, dc);
+    }
     painted
-}
-
-unsafe fn paint_cascade_outline(window: HWND) {
-    let Some(color) = ACTIVE.with(|active| active.borrow().as_ref().map(|style| style.color))
-    else {
-        return;
-    };
-    let Some((_, client)) = menu_bounds(window) else { return };
-    let dpi = menu_dpi(window);
-    let shadow = 3 * dpi / 96;
-    let right = client.right - shadow;
-    let bottom = client.bottom - shadow;
-    let width = right - client.left;
-    let height = bottom - client.top;
-    if width <= 2 || height <= 2 {
-        return;
-    }
-    let diameter = (16 * dpi / 96).min(width).min(height) as f32;
-    let dc = GetWindowDC(window);
-    if dc != 0 {
-        crate::chrome::rounded_stroke(
-            dc,
-            (
-                client.left as f32 + 0.5,
-                client.top as f32 + 0.5,
-                (width - 1).max(1) as f32,
-                (height - 1).max(1) as f32,
-            ),
-            (diameter - 1.0).max(1.0),
-            1.5,
-            crate::theme::outline(color),
-            255,
-        );
-        ReleaseDC(window, dc);
-    }
 }
 
 unsafe extern "system" fn menu_proc(
@@ -441,18 +468,17 @@ unsafe extern "system" fn menu_proc(
                 let mut bounds = zeroed();
                 if GetWindowRect(window, &mut bounds) != 0 {
                     set_menu_shape(window, bounds, id, previous_size, true);
+                    paint_outline_now(window);
                 }
             }
             return result;
         }
-        WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
+        WM_PAINT => {
             let result = DefSubclassProc(window, message, w, l);
-            reveal_popup(window);
-            return result;
-        }
-        WM_PAINT if previous_size & CLIPPED_REGION != 0 => {
-            let result = DefSubclassProc(window, message, w, l);
-            paint_cascade_outline(window);
+            paint_outline_now(window);
+            if GetPropW(window, STAGED_MENU) == 1 {
+                reveal_popup(window);
+            }
             return result;
         }
         WM_NCPAINT => {
@@ -465,13 +491,19 @@ unsafe extern "system" fn menu_proc(
                 }
             }
         }
-        WM_PRINT if w != 0 && l & PRF_NONCLIENT as isize != 0 && paint_edges(window, w as HDC) => {
+        WM_PRINT if w != 0 => {
             let remaining = l & !(PRF_NONCLIENT as isize);
-            return if remaining == 0 {
+            let result = if remaining == 0 {
                 0
             } else {
                 DefSubclassProc(window, message, w, remaining)
             };
+            if l & PRF_NONCLIENT as isize != 0 {
+                paint_edges(window, w as HDC);
+            } else {
+                paint_menu_outline(window, w as HDC);
+            }
+            return result;
         }
         WM_NCDESTROY => {
             RemovePropW(window, STAGED_MENU);

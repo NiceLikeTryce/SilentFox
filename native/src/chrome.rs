@@ -3085,6 +3085,7 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
         DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         RestoreDC(dc, saved);
     });
+    crate::menu_window::repaint_outlines();
     true
 }
 pub unsafe fn menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
