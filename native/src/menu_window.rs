@@ -345,8 +345,56 @@ unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
     let painted = region != 0 && brush != 0 && FillRgn(dc, region, brush) != 0;
     DeleteObject(brush);
     DeleteObject(region);
+    if painted {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let diameter = (20 * menu_dpi(window) / 96).min(width).min(height) as f32;
+        crate::chrome::rounded_stroke(
+            dc,
+            (0.0, 0.0, width as f32, height as f32),
+            diameter,
+            1.25,
+            crate::theme::outline(color),
+            255,
+        );
+    }
     RestoreDC(dc, saved);
     painted
+}
+
+unsafe fn paint_cascade_outline(window: HWND) {
+    let Some(color) = ACTIVE.with(|active| active.borrow().as_ref().map(|style| style.color))
+    else {
+        return;
+    };
+    let Some((_, client)) = menu_bounds(window) else { return };
+    let dpi = menu_dpi(window);
+    let shadow = 3 * dpi / 96;
+    let right = client.right - shadow;
+    let bottom = client.bottom - shadow;
+    let width = right - client.left;
+    let height = bottom - client.top;
+    if width <= 2 || height <= 2 {
+        return;
+    }
+    let diameter = (16 * dpi / 96).min(width).min(height) as f32;
+    let dc = GetWindowDC(window);
+    if dc != 0 {
+        crate::chrome::rounded_stroke(
+            dc,
+            (
+                client.left as f32,
+                client.top as f32,
+                width as f32,
+                height as f32,
+            ),
+            diameter,
+            1.25,
+            crate::theme::outline(color),
+            255,
+        );
+        ReleaseDC(window, dc);
+    }
 }
 
 unsafe extern "system" fn menu_proc(
@@ -395,6 +443,11 @@ unsafe extern "system" fn menu_proc(
         WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
             let result = DefSubclassProc(window, message, w, l);
             reveal_popup(window);
+            return result;
+        }
+        WM_PAINT if previous_size & CLIPPED_REGION != 0 => {
+            let result = DefSubclassProc(window, message, w, l);
+            paint_cascade_outline(window);
             return result;
         }
         WM_NCPAINT => {

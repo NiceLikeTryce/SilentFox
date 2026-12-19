@@ -148,6 +148,14 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
     channel(0) | (channel(8) << 8) | (channel(16) << 16)
 }
 
+pub fn outline(surface: u32) -> u32 {
+    if crate::chrome::relative_luminance(surface) < 0.35 {
+        mix(surface, 0x00ff_ffff, 18)
+    } else {
+        mix(surface, 0x0000_0000, 18)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Imported {
     pub name: String,

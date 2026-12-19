@@ -229,7 +229,7 @@ pub unsafe fn show(
     let round = 2u32;
     let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast(), 4);
     let palette = theme::current();
-    let border = theme::mix(palette.panel, palette.panel_ink, 24);
+    let border = theme::outline(palette.panel);
     let _ = DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
     let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, CORNER_DIAMETER, CORNER_DIAMETER);
     if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
@@ -731,21 +731,14 @@ unsafe extern "system" fn popup_wndproc(
                     );
                 }
 
-                let border_pen = CreatePen(PS_SOLID, 1, theme::mix(bg, palette.panel_ink, 22));
-                let old_pen = SelectObject(buffer, border_pen as _);
-                let old_brush = SelectObject(buffer, GetStockObject(HOLLOW_BRUSH));
-                RoundRect(
+                chrome::rounded_stroke(
                     buffer,
-                    0,
-                    0,
-                    state.width,
-                    state.height,
-                    CORNER_DIAMETER,
-                    CORNER_DIAMETER,
+                    (0.0, 0.0, state.width as f32, state.height as f32),
+                    CORNER_DIAMETER as f32,
+                    1.25,
+                    theme::outline(bg),
+                    255,
                 );
-                SelectObject(buffer, old_brush);
-                SelectObject(buffer, old_pen);
-                DeleteObject(border_pen as _);
             });
 
             EndPaint(hwnd, &ps);

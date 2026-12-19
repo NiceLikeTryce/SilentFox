@@ -1080,8 +1080,8 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
             dc,
             (0., 0., bounds.right as f32, bounds.bottom as f32),
             22.,
-            1.,
-            colors(22),
+            1.25,
+            crate::theme::outline(surface),
             255,
         );
     });

@@ -3661,7 +3661,7 @@ impl Browser {
             (0, String::new(), false),
             (8, "History".into(), ready),
             (32, caption("Clear browsing data…", shortcuts::Action::ClearData), ready),
-            (33, "Manage site cookies & data…".into(), ready),
+            (33, "Manage site cookies && data…".into(), ready),
             (9, "Bookmarks".into(), ready),
             (10, "Import browser data".into(), true),
             (11, caption("Downloads", shortcuts::Action::Downloads), true),

@@ -1108,13 +1108,13 @@ pub(super) fn round_window(window: &nwg::Window) {
 }
 
 pub(super) fn outline_window(window: &nwg::Window) {
-    const DARK_GREY_OUTLINE: u32 = 0x0052_4d4a;
+    let outline = crate::theme::outline(crate::theme::current().panel);
     unsafe {
         let hwnd = window.handle.hwnd().unwrap() as isize;
         SetPropW(
             hwnd,
             WINDOW_OUTLINE,
-            (0x0100_0000u32 | DARK_GREY_OUTLINE) as isize,
+            (0x0100_0000u32 | (outline & 0x00ff_ffff)) as isize,
         );
     }
 }

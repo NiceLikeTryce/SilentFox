@@ -11,9 +11,9 @@ use windows_sys::Win32::{
         Dwm::DwmSetWindowAttribute,
         Gdi::{
             BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-            DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, LineTo, MoveToEx,
+            DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx,
             RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS,
-            DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HOLLOW_BRUSH,
+            DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
             PAINTSTRUCT, PS_SOLID, TRANSPARENT,
         },
     },
@@ -190,7 +190,7 @@ impl Downloads {
             if hwnd != 0 {
                 let round = 2u32;
                 let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast(), 4);
-                let border = theme::current().field;
+                let border = theme::outline(theme::current().panel);
                 let _ = DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
                 let region = CreateRoundRectRgn(0, 0, POPUP_WIDTH + 1, h + 1, 22, 22);
                 if region != 0 && SetWindowRgn(hwnd, region, 1) == 0 {
@@ -588,13 +588,14 @@ unsafe extern "system" fn popup_wndproc(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            let border_pen = CreatePen(PS_SOLID, 1, theme::mix(palette.panel, palette.panel_ink, 22));
-            let prev_pen = SelectObject(dc, border_pen as _);
-            let prev_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-            RoundRect(dc, 0, 0, rect.right, rect.bottom, 22, 22);
-            SelectObject(dc, prev_brush);
-            SelectObject(dc, prev_pen);
-            DeleteObject(border_pen as _);
+            chrome::rounded_stroke(
+                dc,
+                (0.0, 0.0, rect.right as f32, rect.bottom as f32),
+                22.0,
+                1.25,
+                theme::outline(palette.panel),
+                255,
+            );
 
             SelectObject(dc, old_pen);
             DeleteObject(sep_pen as _);
