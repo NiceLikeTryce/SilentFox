@@ -759,11 +759,7 @@ const PRIVACY_BROWSER_ARGUMENTS: &str = concat!(
     " --no-pings",
     " --disable-speech-api",
     " --disable-breakpad",
-    " --disable-hang-monitor",
-    " --renderer-process-limit=6",
-    " --disk-cache-size=104857600",
-    " --js-flags=--max-old-space-size=512",
-    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback,LensStandalone,Translate,PreloadMediaEngagementData,BackForwardCache",
+    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback,LensStandalone,Translate",
 );
 
 fn build_browser_arguments(
@@ -782,11 +778,7 @@ fn build_browser_arguments(
     if smooth_scrolling {
         parts.push("--enable-smooth-scrolling".to_owned());
     }
-    let mut enable_features = vec![
-        "IntensiveWakeUpThrottling",
-        "ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes",
-        "QuickIntensiveTimerThrottlingAfterLoading",
-    ];
+    let mut enable_features = vec!["ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes"];
     if block_third_party_cookies {
         enable_features.push("ForceThirdPartyCookieBlocking");
         enable_features.push("ThirdPartyStoragePartitioning");
