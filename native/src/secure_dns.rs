@@ -49,7 +49,7 @@ pub fn webview_config(provider: usize) -> (&'static str, &'static str) {
     match provider {
         1 => ("automatic", "https://cloudflare-dns.com/dns-query{?dns}"),
         2 => ("automatic", "https://dns.google/dns-query{?dns}"),
-        3 => ("automatic", "https://dns.adguard-dns.com/dns-query{?dns}"),
+        3 => ("automatic", "https://unfiltered.adguard-dns.com/dns-query{?dns}"),
         4 => ("automatic", "https://dns.quad9.net/dns-query{?dns}"),
         5 => ("automatic", "https://doh.opendns.com/dns-query{?dns}"),
         _ => ("off", ""),
@@ -194,7 +194,7 @@ impl Resolver for Doh {
         let (provider_id, endpoint, bootstrap) = match self {
             Self::Cloudflare => (1usize, "https://cloudflare-dns.com/dns-query", [1, 1, 1, 1]),
             Self::Google => (2usize, "https://dns.google/resolve", [8, 8, 8, 8]),
-            Self::AdGuard => (3usize, "https://dns.adguard-dns.com/resolve", [94, 140, 14, 14]),
+            Self::AdGuard => (3usize, "https://unfiltered.adguard-dns.com/resolve", [94, 140, 14, 140]),
         };
         let cache_key = (provider_id, host.to_ascii_lowercase());
         if let Ok(cache) = dns_cache().lock() {
@@ -291,6 +291,15 @@ fn webview_local_state_syncs_secure_dns_and_preserves_other_keys() {
     assert_eq!(
         saved["dns_over_https"]["templates"],
         "https://cloudflare-dns.com/dns-query{?dns}"
+    );
+
+    sync_webview_local_state(dir.path(), 3).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["dns_over_https"]["mode"], "automatic");
+    assert_eq!(
+        saved["dns_over_https"]["templates"],
+        "https://unfiltered.adguard-dns.com/dns-query{?dns}"
     );
 
     sync_webview_local_state(dir.path(), 0).unwrap();
