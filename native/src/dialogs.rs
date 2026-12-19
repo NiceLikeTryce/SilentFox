@@ -1227,7 +1227,7 @@ pub fn about(owner: &nwg::Window) {
     const WIDTH: u32 = 460;
     const HEIGHT: u32 = 228;
     const MARGIN: i32 = 22;
-    let Ok(w) = window(owner, "About SilentFox Experimental Build", (WIDTH as i32, HEIGHT as i32)) else {
+    let Ok(w) = window(owner, "About SilentFox", (WIDTH as i32, HEIGHT as i32)) else {
         return;
     };
     w.set_size(WIDTH, HEIGHT);
@@ -1268,7 +1268,7 @@ pub fn about(owner: &nwg::Window) {
                 };
                 DrawTextW(
                     buffer,
-                    chrome::wide("SilentFox Experimental").as_ptr(),
+                    chrome::wide("SilentFox").as_ptr(),
                     -1,
                     &mut brand_r,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1368,7 +1368,7 @@ pub fn about(owner: &nwg::Window) {
                 };
                 DrawTextW(
                     buffer,
-                    chrome::wide("Firefox-compatible add-ons install directly into SilentFox Experimental Build.").as_ptr(),
+                    chrome::wide("Firefox-compatible add-ons install directly into SilentFox.").as_ptr(),
                     -1,
                     &mut line2,
                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,

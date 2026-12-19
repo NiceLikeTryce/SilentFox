@@ -248,9 +248,9 @@ fn trim_process_working_set() {
 
 fn browser_name() -> &'static str {
     if silentfox::proxy::enabled() {
-        "SilentFox Experimental Build VPN"
+        "SilentFox VPN"
     } else {
-        "SilentFox Experimental Build"
+        "SilentFox"
     }
 }
 impl Browser {

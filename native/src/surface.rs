@@ -728,52 +728,6 @@ impl Surface {
             &mut label,
             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
-        let badge_text = chrome::wide("EXPERIMENTAL BUILD");
-        let badge_h = (side * 22 / 52).max(18);
-        let badge_font = chrome::cached_font(-((badge_h * 56) / 100).max(10), 600);
-        SelectObject(dc, badge_font);
-        let mut bm: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
-        GetTextExtentPoint32W(dc, badge_text.as_ptr(), (badge_text.len() - 1) as i32, &mut bm);
-        let bw = bm.cx + (badge_h * 11 / 10);
-        let bx = (width - bw) / 2;
-        let by = y + side + (side / 5).max(8);
-        let palette = crate::theme::current();
-        chrome::rounded_fill(
-            dc,
-            (bx as f32, by as f32, bw as f32, badge_h as f32),
-            Some(badge_h as f32),
-            crate::theme::mix(palette.panel, palette.accent, 20),
-            235,
-        );
-        chrome::rounded_stroke(
-            dc,
-            (bx as f32, by as f32, bw as f32, badge_h as f32),
-            badge_h as f32,
-            1.0,
-            crate::theme::mix(palette.panel, palette.accent, 48),
-            235,
-        );
-        SetTextColor(
-            dc,
-            if background <= 0.179 {
-                crate::theme::mix(0x00ffffff, palette.accent, 35)
-            } else {
-                palette.accent
-            },
-        );
-        let mut br = RECT {
-            left: bx,
-            top: by,
-            right: bx + bw,
-            bottom: by + badge_h,
-        };
-        DrawTextW(
-            dc,
-            badge_text.as_ptr(),
-            -1,
-            &mut br,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
         RestoreDC(dc, saved);
     }
 }
