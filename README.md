@@ -5,7 +5,7 @@ SilentFox is a fast, clean, and lightweight web browser for Windows inspired by 
 ## Features
 - **Fast and light:** Uses less memory and puts inactive tabs to sleep so your computer stays quick.
 - **Clean look:** Simple, modern design with dark and light themes.
-- **Smart address bar:** Shows matching sites, open tabs you can jump right to, quick search buttons at the bottom, and a 3-dot button to remove items from your history.
+- **Smart address bar:** Shows matching sites, open tabs you can jump right to, quick search buttons at the bottom. 
 - **Built-in ad and tracker blocking:** Helps keep websites clean and private right out of the box.
 - **Easy privacy controls:** Clear your history, cookies, and saved site data for all sites or just one specific website.
 - **Add-on support:** Browse and install your favorite Firefox add-ons directly from **My extensions**.
