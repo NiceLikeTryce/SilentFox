@@ -1,6 +1,6 @@
 # SilentFox
 
-SilentFox is a fast, clean, and lightweight web browser for Windows inspired by Firefox.
+SilentFox is a fast, clean, and lightweight web browser for Windows inspired by Firefox, built in Rust.
 
 ## What makes it great
 - **Fast and light:** Uses less memory and puts inactive tabs to sleep so your computer stays quick.
