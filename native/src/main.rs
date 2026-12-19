@@ -3808,7 +3808,11 @@ impl Browser {
         }
     }
     fn is_manager(&self) -> bool {
-        self.tabs.borrow()[self.active.get()].manager
+        self.tabs
+            .try_borrow()
+            .ok()
+            .and_then(|tabs| tabs.get(self.active.get()).map(|tab| tab.manager))
+            .unwrap_or(self.surface.screen.get() == Screen::Extensions)
     }
     fn refresh_extensions(&self) -> Result<(), String> {
         let engine = self.packages.borrow_mut().refresh()?;
@@ -4646,7 +4650,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 chrome::Face::Vpn(silentfox::proxy::enabled()),
                             ),
                             (&a.panel.add, chrome::Face::Action(&add_label)),
-                            (&a.panel.submit, if a.is_manager() { chrome::Face::Glyph("🔍") } else { chrome::Face::CenteredAction("Search") }),
+                            (
+                                &a.panel.submit,
+                                if a.surface.screen.get() == Screen::Extensions {
+                                    chrome::Face::Glyph("🔍")
+                                } else {
+                                    chrome::Face::CenteredAction("Search")
+                                },
+                            ),
                             (
                                 &a.panel.installed,
                                 chrome::Face::AddonCategory("Extensions", true),
