@@ -590,9 +590,14 @@ unsafe extern "system" fn popup_wndproc(
 
             chrome::rounded_stroke(
                 dc,
-                (0.0, 0.0, rect.right as f32, rect.bottom as f32),
-                22.0,
-                1.25,
+                (
+                    0.5,
+                    0.5,
+                    (rect.right - 1).max(1) as f32,
+                    (rect.bottom - 1).max(1) as f32,
+                ),
+                21.0,
+                1.5,
                 theme::outline(palette.panel),
                 255,
             );

@@ -351,9 +351,14 @@ unsafe fn paint_edges(window: HWND, dc: HDC) -> bool {
         let diameter = (20 * menu_dpi(window) / 96).min(width).min(height) as f32;
         crate::chrome::rounded_stroke(
             dc,
-            (0.0, 0.0, width as f32, height as f32),
-            diameter,
-            1.25,
+            (
+                0.5,
+                0.5,
+                (width - 2).max(1) as f32,
+                (height - 2).max(1) as f32,
+            ),
+            (diameter - 1.0).max(1.0),
+            1.5,
             crate::theme::outline(color),
             255,
         );
@@ -383,13 +388,13 @@ unsafe fn paint_cascade_outline(window: HWND) {
         crate::chrome::rounded_stroke(
             dc,
             (
-                client.left as f32,
-                client.top as f32,
-                width as f32,
-                height as f32,
+                client.left as f32 + 0.5,
+                client.top as f32 + 0.5,
+                (width - 1).max(1) as f32,
+                (height - 1).max(1) as f32,
             ),
-            diameter,
-            1.25,
+            (diameter - 1.0).max(1.0),
+            1.5,
             crate::theme::outline(color),
             255,
         );

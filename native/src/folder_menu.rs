@@ -733,9 +733,14 @@ unsafe extern "system" fn popup_wndproc(
 
                 chrome::rounded_stroke(
                     buffer,
-                    (0.0, 0.0, state.width as f32, state.height as f32),
-                    CORNER_DIAMETER as f32,
-                    1.25,
+                    (
+                        0.5,
+                        0.5,
+                        (state.width - 1).max(1) as f32,
+                        (state.height - 1).max(1) as f32,
+                    ),
+                    (CORNER_DIAMETER - 1) as f32,
+                    1.5,
                     theme::outline(bg),
                     255,
                 );

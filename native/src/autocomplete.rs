@@ -1078,9 +1078,14 @@ unsafe fn draw(dc: HDC, bounds: RECT, popup: &Popup) {
         }
         crate::chrome::rounded_stroke(
             dc,
-            (0., 0., bounds.right as f32, bounds.bottom as f32),
-            22.,
-            1.25,
+            (
+                0.5,
+                0.5,
+                (bounds.right - 1).max(1) as f32,
+                (bounds.bottom - 1).max(1) as f32,
+            ),
+            21.0,
+            1.5,
             crate::theme::outline(surface),
             255,
         );

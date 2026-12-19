@@ -150,9 +150,9 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
 
 pub fn outline(surface: u32) -> u32 {
     if crate::chrome::relative_luminance(surface) < 0.35 {
-        mix(surface, 0x00ff_ffff, 18)
+        mix(surface, 0x00ff_ffff, 28)
     } else {
-        mix(surface, 0x0000_0000, 18)
+        mix(surface, 0x0000_0000, 20)
     }
 }
 
