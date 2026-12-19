@@ -76,8 +76,8 @@ pub fn load_startup(root: &Path) -> (Packages, Addons, Vec<String>) {
 }
 pub fn metadata(path: &Path) -> Result<(String, String, String), String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
-    if f.metadata().map_err(|e| e.to_string())?.len() > 16 << 20 {
-        return Err("Package exceeds 16 MiB.".into());
+    if f.metadata().map_err(|e| e.to_string())?.len() > 64 << 20 {
+        return Err("Package exceeds 64 MiB.".into());
     }
     manifest_metadata(f)
 }
@@ -219,10 +219,10 @@ impl Packages {
         let result = (|| {
             let mut out = File::create_new(&temp).map_err(|e| e.to_string())?;
             let f = File::open(source).map_err(|e| e.to_string())?;
-            if io::copy(&mut f.take((16 << 20) + 1), &mut out).map_err(|e| e.to_string())?
-                > 16 << 20
+            if io::copy(&mut f.take((64 << 20) + 1), &mut out).map_err(|e| e.to_string())?
+                > 64 << 20
             {
-                return Err("Package exceeds 16 MiB.".to_owned());
+                return Err("Package exceeds 64 MiB.".to_owned());
             }
             drop(out);
             let (id, _, _) = metadata(&temp)?;

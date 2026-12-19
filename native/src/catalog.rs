@@ -5,7 +5,7 @@ use tempfile::NamedTempFile;
 use url::Url;
 
 const SITE: &str = "https://addons.mozilla.org";
-const MAX_FILE: u64 = 16 << 20;
+const MAX_FILE: u64 = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {

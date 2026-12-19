@@ -81,7 +81,7 @@ impl Addons {
 
     fn install_package(&mut self, path: &Path, require_ublock: bool) -> Result<String, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+        if file.metadata().map_err(|e| e.to_string())?.len() > 64 * 1024 * 1024 {
             return Err("Extension exceeds the package size limit.".into());
         }
         let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;

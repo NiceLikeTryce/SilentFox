@@ -1644,19 +1644,19 @@ impl Browser {
         if let Some(source) = source {
             source.listing_progress(&listing, false);
         }
-        let Some(web) = self.current_web().filter(|w| {
-            w.id == id
-                && Url::parse(&w.state().0)
-                    .is_ok_and(|u| u.origin() == listing.origin() && u.path() == listing.path())
-        }) else {
-            return;
-        };
         let preview = match result {
             Ok(p) => p,
             Err(e) => {
                 self.extension_status(&e);
                 return;
             }
+        };
+        let Some(web) = self.current_web().filter(|w| {
+            w.id == id
+                && Url::parse(&w.state().0)
+                    .is_ok_and(|u| u.origin() == listing.origin() && u.path() == listing.path())
+        }) else {
+            return;
         };
         let (build, permissions) = match &preview.selection {
             AddonSelection::Theme(_) => ("Firefox theme", &[][..]),
