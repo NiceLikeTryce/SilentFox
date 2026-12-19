@@ -9,7 +9,7 @@ use std::{
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 const HEADER: i32 = 107;
-const ROW: i32 = 66;
+const ROW: i32 = 76;
 pub const SWITCH_TIMER: usize = 0xC071;
 const SLIDE: Duration = Duration::from_millis(165);
 struct Motion {
@@ -157,27 +157,37 @@ impl Panel {
                     end -= 152;
                 }
             }
-            let width = (end - start - 85).max(58) as u32;
-            self.search_host.set_position(start, header + 12);
-            self.search_host.set_size(width, 30);
-            self.search_clip.set_position(13, 3);
+            let width = if open {
+                (end - start - 150).clamp(180, 320) as u32
+            } else {
+                (end - start - 85).max(58) as u32
+            };
+            let search_x = if open { end - width as i32 - 42 } else { start };
+            self.search_host.set_position(search_x, header + 16);
+            self.search_host.set_size(width, 32);
+            self.search_clip.set_position(14, 4);
             self.search_clip
-                .set_size(width - 26, chrome::EDIT_VIEWPORT_HEIGHT);
+                .set_size(width - 28, chrome::EDIT_VIEWPORT_HEIGHT);
             self.search.set_position(-5, -3);
-            self.search.set_size(width - 16, 30);
-            self.submit.set_position(end - 78, header + 12);
-            self.submit.set_size(78, 30);
+            self.search.set_size(width - 18, 32);
+            if open {
+                self.submit.set_position(end - 36, header + 16);
+                self.submit.set_size(34, 32);
+            } else {
+                self.submit.set_position(end - 78, header + 16);
+                self.submit.set_size(78, 32);
+            }
         }
         self.installed.set_visible(open);
         self.browse.set_visible(open);
         self.themes.set_visible(open);
         if open {
-            for (i, button) in [&self.installed, &self.browse, &self.themes]
+            for (i, button) in [&self.installed, &self.themes, &self.browse]
                 .iter()
                 .enumerate()
             {
-                button.set_position(8, header + 61 + i as i32 * 49);
-                button.set_size((sidebar(w) - 16) as _, 42);
+                button.set_position(14, header + 72 + i as i32 * 48);
+                button.set_size((sidebar(w) - 28) as _, 40);
             }
         }
         self.amount.set(per);
@@ -191,12 +201,12 @@ impl Panel {
             more.set_visible(visible);
             if visible {
                 let row = e.unwrap();
-                let top = header + if w < 555 { 209 } else { 198 } + i as i32 * ROW;
-                more.set_position(right - 48, top);
-                more.set_size(40, 32);
+                let top = header + 168 + i as i32 * ROW + 16;
+                more.set_position(right - 46, top);
+                more.set_size(34, 32);
                 more.set_text(&format!("More options for {} ({})", row.name, row.status));
-                switch.set_position(right - 109, top);
-                switch.set_size(54, 32);
+                switch.set_position(right - 98, top);
+                switch.set_size(48, 32);
                 switch.set_text(&format!(
                     "Turn {} {} ({})",
                     if row.enabled { "off" } else { "on" },
@@ -209,7 +219,7 @@ impl Panel {
             let visible = open && entries.len() > per;
             b.set_visible(visible);
             if visible {
-                b.set_position(right - 84 + i as i32 * 42, header + 148);
+                b.set_position(right - 84 + i as i32 * 42, header + 126);
                 b.set_size(36, 28);
             }
         }
@@ -355,53 +365,62 @@ impl Panel {
             DeleteObject(font);
         };
         {
-            chrome::fill(
-                dc,
-                &rect(
-                    0,
-                    0,
-                    sidebar(logical_width as i32),
-                    (r.bottom as f32 / scale) as i32,
-                ),
-                crate::theme::mix(palette.panel, palette.panel_ink, 5),
-            );
+            Icon::Extensions.paint(dc, rect(18, 22, 42, 46), palette.accent);
             text(
-                "Add-ons Manager",
-                13,
-                12,
-                sidebar(logical_width as i32) - 8,
-                49,
-                if logical_width >= 760 { 20 } else { 16 },
+                "Add-ons",
+                50,
+                16,
+                sidebar(logical_width as i32) - 12,
+                52,
+                20,
                 600,
                 palette.panel_ink,
             );
+            chrome::fill(
+                dc,
+                &rect(16, 232, sidebar(logical_width as i32) - 16, 233),
+                crate::theme::mix(palette.panel, palette.panel_ink, 12),
+            );
         }
-        Icon::Extensions.paint(dc, rect(left, 58, left + 36, 96), palette.accent);
+        if logical_width >= 760 {
+            let search_w = (right - left - 150).clamp(180, 320);
+            let label_right = right - search_w - 54;
+            text(
+                "Find more add-ons",
+                (label_right - 132).max(left),
+                16,
+                label_right,
+                48,
+                13,
+                400,
+                crate::theme::mix(palette.panel, palette.panel_ink, 72),
+            );
+        }
         text(
             if logical_width >= 760 {
-                "Manage your extensions"
+                "Manage Your Extensions"
             } else {
                 "Extensions"
             },
-            left + 48,
-            53,
+            left,
+            60,
             right,
-            99,
+            102,
             22,
             600,
             palette.panel_ink,
         );
         let status = self.status.borrow();
         if !status.is_empty() {
-            text(&status, left, 99, right, 145, 13, 400, palette.accent);
+            text(&status, left, 100, right, 126, 13, 400, palette.accent);
         }
         text(
-            "Installed extensions",
+            "Installed",
             left,
-            149,
+            128,
             right - 90,
-            178,
-            16,
+            156,
+            14,
             600,
             palette.panel_ink,
         );
@@ -409,69 +428,103 @@ impl Panel {
             text(
                 "Search Mozilla Add-ons above to add an extension to SilentFox.",
                 left + 12,
-                187,
+                172,
                 right - 8,
-                233,
+                218,
                 14,
                 400,
                 crate::theme::mix(palette.panel, palette.panel_ink, 76),
             );
         }
+        let card_bg = crate::theme::mix(palette.panel, palette.panel_ink, 7);
+        let card_border = crate::theme::mix(palette.panel, palette.panel_ink, 14);
+        let dark = chrome::relative_luminance(palette.panel) < 0.3;
         for (i, e) in entries
             .iter()
             .skip(self.first.get())
             .take(self.amount.get())
             .enumerate()
         {
-            let y = 185 + i as i32 * ROW;
-            chrome::fill(
+            let y = 168 + i as i32 * ROW;
+            let card = rect(left, y, right, y + 64);
+            let cw = (card.right - card.left).max(1) as f32;
+            let ch = (card.bottom - card.top).max(1) as f32;
+            let rad = (20.0 * scale).round();
+            chrome::rounded_fill(
                 dc,
-                &rect(left, y, right, y + 59),
-                crate::theme::mix(palette.panel, palette.panel_ink, 8),
+                (card.left as f32, card.top as f32, cw, ch),
+                Some(rad),
+                card_bg,
+                255,
             );
-            text(
-                &e.name,
-                left + 14,
-                y + 3,
-                if narrow { right - 10 } else { right - 184 },
-                y + 31,
-                16,
-                600,
-                palette.panel_ink,
+            chrome::rounded_stroke(
+                dc,
+                (
+                    card.left as f32 + 0.5,
+                    card.top as f32 + 0.5,
+                    (cw - 1.0).max(1.0),
+                    (ch - 1.0).max(1.0),
+                ),
+                rad,
+                1.0,
+                card_border,
+                255,
             );
-            let state = if e.status.ends_with(" queued") {
-                "Pending"
-            } else if !e.enabled {
-                "Disabled"
-            } else if e.status.starts_with("Inactive:") {
-                "Inactive"
-            } else {
-                "Enabled"
-            };
-            text(
-                state,
-                right - 180,
-                if narrow { y + 24 } else { y + 13 },
-                right - 112,
-                if narrow { y + 56 } else { y + 45 },
-                13,
-                500,
-                match state {
-                    "Enabled" => 0x008cdda0,
-                    "Disabled" => 0x008080ff,
-                    _ => 0x007cc8ef,
+            let badge = rect(left + 16, y + 18, left + 44, y + 46);
+            chrome::rounded_fill(
+                dc,
+                (
+                    badge.left as f32,
+                    badge.top as f32,
+                    (badge.right - badge.left) as f32,
+                    (badge.bottom - badge.top) as f32,
+                ),
+                Some((12.0 * scale).round()),
+                if e.enabled {
+                    crate::theme::mix(card_bg, if dark { 0x00ff99b9 } else { palette.accent }, 24)
+                } else {
+                    crate::theme::mix(card_bg, palette.panel_ink, 8)
+                },
+                255,
+            );
+            Icon::Extensions.paint(
+                dc,
+                rect(left + 21, y + 23, left + 39, y + 41),
+                if e.enabled {
+                    if dark { 0x00ff99b9 } else { palette.accent }
+                } else {
+                    crate::theme::mix(card_bg, palette.panel_ink, 45)
                 },
             );
-            let detail = format!("{}   ·   {}", e.version, e.status);
+            let title = if e.enabled {
+                e.name.clone()
+            } else {
+                format!("{} (disabled)", e.name)
+            };
+            text(
+                &title,
+                left + 58,
+                y + 10,
+                if narrow { right - 108 } else { right - 114 },
+                y + 34,
+                15,
+                600,
+                if e.enabled {
+                    palette.panel_ink
+                } else {
+                    crate::theme::mix(card_bg, palette.panel_ink, 64)
+                },
+            );
+            let detail = format!("{}  ·  {}", e.version, e.status);
             text(
                 &detail,
-                left + 14,
-                y + 29,
-                if narrow { right - 182 } else { right - 180 },
-                y + 55,
+                left + 58,
+                y + 34,
+                right - 114,
+                y + 56,
                 12,
                 400,
-                crate::theme::mix(palette.panel, palette.panel_ink, 80),
+                crate::theme::mix(card_bg, palette.panel_ink, 56),
             );
         }
         RestoreDC(dc, saved);

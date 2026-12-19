@@ -4103,6 +4103,14 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     let palette = theme::current();
                     chrome::fill(dc, &rect, palette.panel);
                     chrome::capsule(dc, 0, 0, rect.right, rect.bottom, chrome::edit_background());
+                    chrome::rounded_stroke(
+                        dc,
+                        (0.5, 0.5, (rect.right - 1).max(1) as f32, (rect.bottom - 1).max(1) as f32),
+                        rect.bottom as f32,
+                        1.0,
+                        theme::outline(palette.panel),
+                        255,
+                    );
                     if msg == WM_PAINT {
                         EndPaint(hwnd, &paint);
                     }
@@ -4638,10 +4646,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 chrome::Face::Vpn(silentfox::proxy::enabled()),
                             ),
                             (&a.panel.add, chrome::Face::Action(&add_label)),
-                            (&a.panel.submit, chrome::Face::CenteredAction("Search")),
+                            (&a.panel.submit, if a.is_manager() { chrome::Face::Glyph("🔍") } else { chrome::Face::CenteredAction("Search") }),
                             (
                                 &a.panel.installed,
-                                chrome::Face::AddonCategory("My extensions", true),
+                                chrome::Face::AddonCategory("Extensions", true),
                             ),
                             (
                                 &a.panel.browse,

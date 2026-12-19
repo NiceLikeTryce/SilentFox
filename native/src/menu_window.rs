@@ -225,14 +225,6 @@ fn is_root_popup(menu: HMENU) -> bool {
     })
 }
 
-pub(crate) fn is_cascade_menu(menu: HMENU) -> bool {
-    ACTIVE.with(|active| {
-        active.borrow().as_ref().is_some_and(|style| {
-            style.menus.first() != Some(&menu) && style.menus.contains(&menu)
-        })
-    })
-}
-
 unsafe extern "system" fn find_menu(code: i32, w: usize, l: isize) -> isize {
     if code == HC_ACTION as i32 {
         let message = &*(l as *const CWPSTRUCT);

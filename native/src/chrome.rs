@@ -1452,32 +1452,47 @@ impl Drop for EditBackdrop {
 pub unsafe fn draw_switch(item: &DRAWITEMSTRUCT, position: f32) {
     let dc = item.hDC;
     let palette = crate::theme::current();
+    let dark = relative_luminance(palette.panel) < 0.3;
+    let card = crate::theme::mix(palette.panel, palette.panel_ink, 7);
     let saved = SaveDC(dc);
     let r = item.rcItem;
-    fill(
-        dc,
-        &r,
-        crate::theme::mix(palette.panel, palette.panel_ink, 8),
-    );
-    let height = (r.bottom - r.top) * 5 / 8;
+    fill(dc, &r, card);
+    let height = ((r.bottom - r.top) * 9 / 16).clamp(16, 20);
     let width = height * 2;
     let left = (r.right + r.left - width) / 2;
     let top = (r.top + r.bottom - height) / 2;
+    let on_color = if dark { 0x00ff99b9 } else { palette.accent };
+    let off_fill = crate::theme::mix(card, palette.panel_ink, 4);
     let track = crate::theme::mix(
-        0x00706864,
-        palette.accent,
+        off_fill,
+        on_color,
         (position * 100.0).round() as u32,
     );
-    let x = left + ((width - height) as f32 * position).round() as i32;
     capsule(dc, left, top, width, height, track);
-    let pad = (height / 8).max(2);
+    if position < 0.5 {
+        rounded_stroke(
+            dc,
+            (left as f32 + 0.5, top as f32 + 0.5, (width - 1) as f32, (height - 1) as f32),
+            height as f32,
+            1.25,
+            crate::theme::mix(card, palette.panel_ink, 42),
+            255,
+        );
+    }
+    let x = left + ((width - height) as f32 * position).round() as i32;
+    let pad = (height / 6).max(3);
+    let knob = if position >= 0.5 {
+        if dark { 0x001b1626 } else { 0x00ffffff }
+    } else {
+        crate::theme::mix(card, palette.panel_ink, 58)
+    };
     capsule(
         dc,
         x + pad,
         top + pad,
         height - 2 * pad,
         height - 2 * pad,
-        0x00f6f4f2,
+        knob,
     );
     RestoreDC(dc, saved);
 }
@@ -2236,9 +2251,9 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let field_glyph = matches!(face, Face::FieldGlyph(_));
     let light_field = field_glyph && relative_luminance(address_background()) > 0.179;
     let base = if matches!(face, Face::More) {
-        crate::theme::mix(palette.panel, palette.panel_ink, 8)
+        crate::theme::mix(palette.panel, palette.panel_ink, 7)
     } else if matches!(face, Face::AddonCategory(..)) {
-        crate::theme::mix(palette.panel, palette.panel_ink, 5)
+        palette.panel
     } else if matches!(
         face,
         Face::Action(_)
@@ -2368,21 +2383,31 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         drag == 0,
     );
     if matches!(face, Face::More) {
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        if hover || pressed {
+            let side = 26.0f32;
+            rounded_fill(
+                dc,
+                (
+                    ((r.left + r.right) as f32 - side) * 0.5,
+                    ((r.top + r.bottom) as f32 - side) * 0.5,
+                    side,
+                    side,
+                ),
+                Some(side),
+                crate::theme::mix(palette.panel, palette.panel_ink, if pressed { 18 } else { 13 }),
+                255,
+            );
+        }
         let x = (r.left + r.right) / 2 - 1;
         let y = (r.top + r.bottom) / 2 - 1;
+        let dot_ink = if hover {
+            palette.panel_ink
+        } else {
+            crate::theme::mix(palette.panel, palette.panel_ink, 68)
+        };
         for offset in [-5, 0, 5] {
-            capsule(
-                dc,
-                x,
-                y + offset,
-                3,
-                3,
-                if hover {
-                    palette.accent
-                } else {
-                    palette.panel_ink
-                },
-            );
+            capsule(dc, x + offset, y, 3, 3, dot_ink);
         }
         RestoreDC(dc, saved);
         return;
@@ -2575,25 +2600,24 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 artwork,
             );
         }
-    } else if matches!(face, Face::Category(..)) {
+    } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) {
+        let dark = relative_luminance(palette.panel) < 0.3;
+        let pill_bg = if dark { 0x00ff99b9 } else { palette.accent };
         let cr = (
             (r.left + 2) as f32,
             (r.top + 2) as f32,
             (r.right - r.left - 4).max(1) as f32,
             (r.bottom - r.top - 4).max(1) as f32,
         );
-        if selected || hover_fade != 0 || pressed {
-            let bg = if selected {
-                crate::theme::mix(palette.panel, palette.panel_ink, 11)
-            } else {
-                crate::theme::mix(palette.panel, palette.panel_ink, 7 * hover_fade / 100)
-            };
-            rounded_fill(dc, cr, Some(16.), bg, 255);
-        }
         if selected {
-            let ind_h = (cr.3 * 0.46).max(12.);
-            let ind_y = cr.1 + (cr.3 - ind_h) * 0.5;
-            rounded_fill(dc, (cr.0 + 3., ind_y, 3.0, ind_h), Some(3.0), palette.accent, 255);
+            rounded_fill(dc, cr, Some(cr.3), pill_bg, 255);
+        } else if hover_fade != 0 || pressed {
+            let bg = crate::theme::mix(
+                palette.panel,
+                palette.panel_ink,
+                if pressed { 12 } else { 8 * hover_fade / 100 },
+            );
+            rounded_fill(dc, cr, Some(cr.3), bg, 255);
         }
     } else if matches!(face, Face::Preference(_)) {
         if hover_fade != 0 || pressed {
@@ -2621,7 +2645,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
             },
             crate::theme::mix(palette.panel, palette.panel_ink, 10),
         );
-    } else if matches!(face, Face::SettingsAction(_) | Face::Action(_) | Face::CenteredAction(_) | Face::AddonCategory(..)) {
+    } else if matches!(face, Face::SettingsAction(_) | Face::Action(_) | Face::CenteredAction(_)) {
         let cr = (
             (r.left + 1) as f32,
             (r.top + 1) as f32,
@@ -2749,6 +2773,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         palette.tab_ink
     } else if let Some(ink) = field_ink {
         ink
+    } else if matches!(face, Face::Category(..) | Face::AddonCategory(..)) && selected {
+        if relative_luminance(palette.panel) < 0.3 {
+            0x001b1626
+        } else {
+            0x00ffffff
+        }
     } else if matches!(
         face,
         Face::Category(..) | Face::AddonCategory(..) | Face::Preference(_) | Face::Tile(..)
@@ -3039,7 +3069,7 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
     let settings = item.itemData == SETTINGS_MENU_TAG;
     let palette = if settings { settings_palette() } else { crate::theme::current() };
     let surface = if settings { palette.toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
-    let font = GetCurrentObject(item.hDC, OBJ_FONT as u32);
+    let font = cached_font(-14, 400);
     buffered(item.hDC, item.rcItem, |dc| {
         let saved = SaveDC(dc);
         fill(dc, &item.rcItem, surface);
@@ -3082,10 +3112,6 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
             r.left += if settings { 12 } else { 15 };
         }
         r.right -= 10;
-        if crate::menu_window::is_cascade_menu(item.hwndItem) {
-            r.top += 3;
-            r.bottom += 3;
-        }
         DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         RestoreDC(dc, saved);
     });
