@@ -340,6 +340,12 @@ impl Browser {
             .filter(|item| item.toolbar_folder() == Some(name))
             .cloned()
             .collect();
+        self.home_data.load_icons(
+            std::iter::empty(),
+            bookmarks.iter().map(|item| item.url.as_str()),
+            &self.addons.borrow(),
+            self.notice.sender(),
+        );
         let items: Vec<_> = bookmarks
             .iter()
             .enumerate()

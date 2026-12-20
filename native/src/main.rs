@@ -78,8 +78,8 @@ const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
 const TAB_SLEEP_TIMER: usize = 0xC07C;
 const TAB_SLEEP_CHECK_MS: u32 = 30_000;
-const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
-const WARM_TAB_LIFETIME_MS: u32 = 30_000;
+const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+const WARM_TAB_LIFETIME_MS: u32 = 15_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
 const WM_CONFIRM_HTTP: u32 = WM_APP + 0x34;
@@ -710,18 +710,9 @@ impl Browser {
             &self.prefs.borrow(),
             &tiles,
         );
-        let folder_urls: Vec<String> = self
-            .saved
-            .borrow()
-            .iter()
-            .filter(|item| item.toolbar_folder().is_some())
-            .map(|item| item.url.clone())
-            .collect();
         self.home_data.load_icons(
             tiles.iter().map(|tile| tile.url.as_str()),
-            visible_sites
-                .into_iter()
-                .chain(folder_urls.iter().map(String::as_str)),
+            visible_sites,
             &self.addons.borrow(),
             self.notice.sender(),
         );

@@ -810,19 +810,36 @@ impl PageData {
         if urls.is_empty() {
             return;
         }
-        let addons = addons.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let agent = client(2);
-            let public = public_icon_client();
-            for page in urls {
-                let icon = favicon(&agent, public.as_ref(), &page, &addons);
-                if tx.send(Event::Icon(page, icon)).is_err() {
-                    return;
+        let workers = urls.len().min(4);
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from(urls),
+        ));
+        for _ in 0..workers {
+            let queue = std::sync::Arc::clone(&queue);
+            let addons = addons.clone();
+            let tx = self.tx.clone();
+            let notice = notice.clone();
+            std::thread::spawn(move || {
+                let agent = client(2);
+                let public = public_icon_client();
+                loop {
+                    let page = {
+                        let Ok(mut guard) = queue.lock() else {
+                            break;
+                        };
+                        guard.pop_front()
+                    };
+                    let Some(page) = page else {
+                        break;
+                    };
+                    let icon = favicon(&agent, public.as_ref(), &page, &addons);
+                    if tx.send(Event::Icon(page, icon)).is_err() {
+                        break;
+                    }
+                    notice.notice();
                 }
-                notice.notice();
-            }
-        });
+            });
+        }
     }
     pub fn store_icon(&self, page: Url, bitmap: Option<Bitmap>) {
         let Some(site) = origin(page.as_str()) else {
