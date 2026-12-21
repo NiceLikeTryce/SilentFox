@@ -78,6 +78,7 @@ pub enum Event {
     FindMatches(u64, i32, i32),
     Download(DownloadInfo),
     RetryDownload(String),
+    ShowDownloads,
 }
 #[derive(Clone)]
 pub struct Events(

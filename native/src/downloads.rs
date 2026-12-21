@@ -4,17 +4,18 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Once,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::DwmSetWindowAttribute,
         Gdi::{
-            BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-            DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx,
-            RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS,
-            DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
-            PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+            BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateRoundRectRgn,
+            CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo,
+            MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+            DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
+            FW_SEMIBOLD, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
         },
     },
     UI::{
@@ -22,10 +23,10 @@ use windows_sys::Win32::{
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-            RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            GWLP_USERDATA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
-            WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-            WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
+            GetWindowRect, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, GWLP_USERDATA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
+            WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+            WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -88,11 +89,25 @@ pub fn format_progress(received: i64, total: i64, state: DownloadState, paused: 
     }
 }
 
+fn popup_position(anchor: RECT, bounds: RECT, width: i32, height: i32) -> (i32, i32) {
+    let min_x = bounds.left + 8;
+    let max_x = (bounds.right - width - 8).max(min_x);
+    let x = (anchor.right - width).clamp(min_x, max_x);
+    let min_y = bounds.top + 8;
+    let max_y = (bounds.bottom - height - 8).max(min_y);
+    let y = (anchor.bottom + 4).clamp(min_y, max_y);
+    (x, y)
+}
+
 pub struct Downloads {
     items: Rc<RefCell<Vec<DownloadInfo>>>,
     popup: Cell<HWND>,
     hover: Cell<Option<(usize, bool)>>, // (row_index, is_folder_or_cancel_btn)
     hover_clear: Cell<bool>,
+    scroll_offset: Cell<usize>,
+    in_menu: Cell<bool>,
+    closed_at: Cell<Option<Instant>>,
+    has_attention: Cell<bool>,
     has_session_download: Cell<bool>,
     events: RefCell<Option<Events>>,
 }
@@ -104,6 +119,10 @@ impl Downloads {
             popup: Cell::new(0),
             hover: Cell::new(None),
             hover_clear: Cell::new(false),
+            scroll_offset: Cell::new(0),
+            in_menu: Cell::new(false),
+            closed_at: Cell::new(None),
+            has_attention: Cell::new(false),
             has_session_download: Cell::new(false),
             events: RefCell::new(None),
         }
@@ -113,9 +132,23 @@ impl Downloads {
         self.events.replace(Some(events));
     }
 
+    pub fn items_snapshot(&self) -> Vec<DownloadInfo> {
+        self.items.borrow().clone()
+    }
+
+    pub fn has_attention(&self) -> bool {
+        self.has_attention.get()
+    }
+
     fn retry(&self, uri: &str) {
         if let Some(events) = self.events.borrow().as_ref() {
             events.post(Event::RetryDownload(uri.to_string()));
+        }
+    }
+
+    fn request_library(&self) {
+        if let Some(events) = self.events.borrow().as_ref() {
+            events.post(Event::ShowDownloads);
         }
     }
 
@@ -126,6 +159,11 @@ impl Downloads {
     pub fn upsert(&self, info: DownloadInfo) {
         self.has_session_download.set(true);
         let mut items = self.items.borrow_mut();
+        let was_completed = items
+            .iter()
+            .find(|item| item.id == info.id)
+            .is_some_and(|item| item.state == DownloadState::Completed);
+        let just_completed = !was_completed && info.state == DownloadState::Completed;
         if let Some(existing) = items.iter_mut().find(|item| item.id == info.id) {
             *existing = info;
         } else {
@@ -133,6 +171,9 @@ impl Downloads {
             items.truncate(MAX_ITEMS);
         }
         drop(items);
+        if just_completed && !self.is_open() {
+            self.has_attention.set(true);
+        }
         let hwnd = self.popup.get();
         if hwnd != 0 {
             unsafe {
@@ -167,11 +208,25 @@ impl Downloads {
             self.hide();
             return;
         }
+        if self
+            .closed_at
+            .get()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(220))
+        {
+            self.closed_at.set(None);
+            return;
+        }
+        self.has_attention.set(false);
+        self.scroll_offset.set(0);
         unsafe {
             let count = self.items.borrow().len().clamp(1, MAX_VISIBLE_ROWS);
             let h = HEADER_HEIGHT + (count as i32 * ROW_HEIGHT) + FOOTER_HEIGHT;
-            let x = (anchor.right - POPUP_WIDTH).max(8);
-            let y = anchor.bottom + 4;
+            let mut owner_rect: RECT = zeroed();
+            let (x, y) = if GetWindowRect(owner, &mut owner_rect) != 0 {
+                popup_position(anchor, owner_rect, POPUP_WIDTH, h)
+            } else {
+                (anchor.right - POPUP_WIDTH, anchor.bottom + 4)
+            };
             let state = Rc::into_raw(self.clone()) as isize;
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -205,10 +260,17 @@ impl Downloads {
         }
     }
 
-    fn clear_finished(&self) {
-        self.items
-            .borrow_mut()
-            .retain(|item| item.state == DownloadState::InProgress);
+    fn remove_item(&self, id: u64) {
+        self.items.borrow_mut().retain(|item| item.id != id);
+        let len = self.items.borrow().len();
+        let max_scroll = len.saturating_sub(MAX_VISIBLE_ROWS);
+        if self.scroll_offset.get() > max_scroll {
+            self.scroll_offset.set(max_scroll);
+        }
+        self.resize_popup();
+    }
+
+    fn resize_popup(&self) {
         let hwnd = self.popup.get();
         if hwnd != 0 {
             unsafe {
@@ -230,6 +292,14 @@ impl Downloads {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
         }
+    }
+
+    fn clear_finished(&self) {
+        self.items
+            .borrow_mut()
+            .retain(|item| item.state == DownloadState::InProgress);
+        self.scroll_offset.set(0);
+        self.resize_popup();
     }
 }
 
@@ -253,7 +323,7 @@ fn popup_class() -> *const u16 {
     CLASS_NAME.as_ptr()
 }
 
-unsafe fn open_path(path: &str, select_in_folder: bool) {
+pub unsafe fn open_path(path: &str, select_in_folder: bool) {
     if select_in_folder {
         let _ = std::process::Command::new("explorer.exe")
             .arg(format!("/select,{path}"))
@@ -265,7 +335,7 @@ unsafe fn open_path(path: &str, select_in_folder: bool) {
     }
 }
 
-fn downloads_folder() -> PathBuf {
+pub fn downloads_folder() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Downloads"))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -291,9 +361,115 @@ unsafe extern "system" fn popup_wndproc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
-            state.popup.set(0);
-            ShowWindow(hwnd, SW_HIDE);
-            DestroyWindow(hwnd);
+            if !state.in_menu.get() {
+                state.closed_at.set(Some(Instant::now()));
+                state.popup.set(0);
+                ShowWindow(hwnd, SW_HIDE);
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            let len = state.items.borrow().len();
+            let max_scroll = len.saturating_sub(MAX_VISIBLE_ROWS);
+            if max_scroll > 0 {
+                let cur = state.scroll_offset.get();
+                let next = if delta > 0 {
+                    cur.saturating_sub(1)
+                } else {
+                    (cur + 1).min(max_scroll)
+                };
+                if next != cur {
+                    state.scroll_offset.set(next);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let x = lparam as i16 as i32;
+            let y = (lparam >> 16) as i16 as i32;
+            let mut rect: RECT = zeroed();
+            GetClientRect(hwnd, &mut rect);
+            if y >= HEADER_HEIGHT && y < rect.bottom - FOOTER_HEIGHT {
+                let row = ((y - HEADER_HEIGHT) / ROW_HEIGHT) as usize + state.scroll_offset.get();
+                let item = state.items.borrow().get(row).cloned();
+                if let Some(item) = item {
+                    let mut pt = POINT { x, y };
+                    ClientToScreen(hwnd, &mut pt);
+                    let mut menu: Vec<(usize, String, bool)> = Vec::new();
+                    match item.state {
+                        DownloadState::Completed => {
+                            menu.push((1, "Open File".into(), true));
+                            menu.push((2, "Open Containing Folder".into(), true));
+                        }
+                        DownloadState::InProgress => {
+                            menu.push((
+                                3,
+                                if item.paused { "Resume" } else { "Pause" }.into(),
+                                item.operation.is_some(),
+                            ));
+                            menu.push((4, "Cancel".into(), item.operation.is_some()));
+                        }
+                        DownloadState::Interrupted => {
+                            menu.push((5, "Retry Download".into(), !item.uri.is_empty()));
+                        }
+                    }
+                    menu.push((0, String::new(), false));
+                    menu.push((6, "Copy Download Link".into(), !item.uri.is_empty()));
+                    menu.push((7, "Remove From History".into(), true));
+                    if item.state == DownloadState::Completed {
+                        menu.push((8, "Delete File".into(), true));
+                    }
+                    state.in_menu.set(true);
+                    let choice = chrome::context_menu(hwnd, &menu, (pt.x, pt.y));
+                    state.in_menu.set(false);
+                    match choice {
+                        1 => {
+                            open_path(&item.path, false);
+                            state.popup.set(0);
+                            DestroyWindow(hwnd);
+                        }
+                        2 => {
+                            open_path(&item.path, true);
+                            state.popup.set(0);
+                            DestroyWindow(hwnd);
+                        }
+                        3 => {
+                            if let Some(op) = &item.operation {
+                                if item.paused {
+                                    let _ = op.Resume();
+                                } else {
+                                    let _ = op.Pause();
+                                }
+                            }
+                        }
+                        4 => {
+                            if let Some(op) = &item.operation {
+                                let _ = op.Cancel();
+                            }
+                        }
+                        5 => {
+                            state.retry(&item.uri);
+                            state.popup.set(0);
+                            DestroyWindow(hwnd);
+                        }
+                        6 => {
+                            native_windows_gui::Clipboard::set_data_text(
+                                native_windows_gui::ControlHandle::Hwnd(hwnd as _),
+                                &item.uri,
+                            );
+                        }
+                        7 => state.remove_item(item.id),
+                        8 => {
+                            let _ = std::fs::remove_file(&item.path);
+                            state.remove_item(item.id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             0
         }
         WM_KEYDOWN if wparam == 0x1b => {
@@ -345,15 +521,14 @@ unsafe extern "system" fn popup_wndproc(
                 if x >= POPUP_WIDTH - 96 {
                     state.clear_finished();
                 } else {
-                    let folder = downloads_folder();
-                    open_path(&folder.to_string_lossy(), false);
                     state.popup.set(0);
                     DestroyWindow(hwnd);
+                    state.request_library();
                 }
                 return 0;
             }
             if y >= HEADER_HEIGHT {
-                let row = ((y - HEADER_HEIGHT) / ROW_HEIGHT) as usize;
+                let row = ((y - HEADER_HEIGHT) / ROW_HEIGHT) as usize + state.scroll_offset.get();
                 let item = state.items.borrow().get(row).cloned();
                 if let Some(item) = item {
                     let action_hit = x >= POPUP_WIDTH - 76;
@@ -449,7 +624,13 @@ unsafe extern "system" fn popup_wndproc(
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             } else {
-                for (i, item) in items.iter().take(MAX_VISIBLE_ROWS).enumerate() {
+                let offset = state.scroll_offset.get();
+                for (i, item) in items
+                    .iter()
+                    .skip(offset)
+                    .take(MAX_VISIBLE_ROWS)
+                    .enumerate()
+                {
                     let top = HEADER_HEIGHT + i as i32 * ROW_HEIGHT;
                     let row_rect = RECT {
                         left: 6,
@@ -514,6 +695,35 @@ unsafe extern "system" fn popup_wndproc(
                     );
 
                     if item.state == DownloadState::InProgress {
+                        let bar_left = 14;
+                        let bar_right = text_right.max(bar_left + 20);
+                        let bar_top = top + 48;
+                        let bar_bottom = top + 52;
+                        let track = CreateSolidBrush(palette.field);
+                        let track_rect = RECT {
+                            left: bar_left,
+                            top: bar_top,
+                            right: bar_right,
+                            bottom: bar_bottom,
+                        };
+                        FillRect(dc, &track_rect, track);
+                        DeleteObject(track as _);
+                        let frac = if item.total > 0 {
+                            (item.received as f64 / item.total as f64).clamp(0.05, 1.0)
+                        } else {
+                            0.35
+                        };
+                        let fill_w = ((bar_right - bar_left) as f64 * frac) as i32;
+                        let fill_brush = CreateSolidBrush(palette.accent);
+                        let fill_rect = RECT {
+                            left: bar_left,
+                            top: bar_top,
+                            right: bar_left + fill_w.max(4),
+                            bottom: bar_bottom,
+                        };
+                        FillRect(dc, &fill_rect, fill_brush);
+                        DeleteObject(fill_brush as _);
+
                         let pause_label = if item.paused { "Resume" } else { "Pause" };
                         let mut pause_rect = RECT {
                             left: rect.right - 138,
@@ -621,8 +831,30 @@ unsafe extern "system" fn popup_wndproc(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, format_progress};
+    use super::{format_bytes, format_progress, popup_position, POPUP_WIDTH};
     use crate::engine::DownloadState;
+    use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn popup_position_stays_inside_window_on_negative_left_monitor() {
+        let owner = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let anchor = RECT {
+            left: -96,
+            top: 40,
+            right: -64,
+            bottom: 72,
+        };
+        let (x, y) = popup_position(anchor, owner, POPUP_WIDTH, 200);
+        assert!(x >= owner.left + 8);
+        assert!(x + POPUP_WIDTH <= owner.right - 8);
+        assert_eq!(x, anchor.right - POPUP_WIDTH);
+        assert_eq!(y, anchor.bottom + 4);
+    }
 
     #[test]
     fn progress_formats_in_progress_completed_and_canceled() {

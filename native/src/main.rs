@@ -1141,6 +1141,10 @@ impl Browser {
             self.web_ready(token, result);
             return;
         }
+        if let Event::ShowDownloads = event {
+            self.show_downloads_library();
+            return;
+        }
         if let Event::Download(info) = event {
             let first_session_download = !self.downloads.has_session_download();
             let started = info.state == engine::DownloadState::InProgress
@@ -1175,7 +1179,8 @@ impl Browser {
             Event::Ready(..)
             | Event::ExtensionResult(..)
             | Event::Download(..)
-            | Event::RetryDownload(..) => unreachable!(),
+            | Event::RetryDownload(..)
+            | Event::ShowDownloads => unreachable!(),
             Event::DocumentReady(i)
             | Event::PageFocus(i)
             | Event::VideoFocus(i, _)
@@ -1567,6 +1572,28 @@ impl Browser {
             GetWindowRect(btn, &mut rect);
         }
         self.downloads.toggle(owner, rect);
+        unsafe {
+            InvalidateRect(btn as _, ptr::null(), 0);
+        }
+    }
+    fn show_downloads_library(&self) {
+        let snapshot = self.downloads.items_snapshot();
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(snapshot.len() + 1);
+        for item in &snapshot {
+            let status = downloads::format_progress(item.received, item.total, item.state, item.paused);
+            rows.push((format!("{}  ·  {}", item.filename, status), item.path.clone()));
+        }
+        let folder_path = downloads::downloads_folder().to_string_lossy().into_owned();
+        rows.push(("Open Downloads Folder in Explorer".into(), folder_path.clone()));
+        if let Ok(Some(selected)) = dialogs::library(&self.window, "Downloads", rows) {
+            unsafe {
+                if selected == folder_path {
+                    downloads::open_path(&selected, false);
+                } else {
+                    downloads::open_path(&selected, true);
+                }
+            }
+        }
     }
     fn request_install(&self, id: u64, listing: Url) {
         if private_window() {
@@ -3755,7 +3782,7 @@ impl Browser {
                 unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
             }
             31 => logins::show(self),
-            11 => self.toggle_downloads_popup(),
+            11 => self.show_downloads_library(),
             19 => self.open_find_bar(),
             12..=15 | 18 | 20..=21 => {
                 if let Some(w) = self.current_web() {
@@ -4713,7 +4740,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             (&a.home, "⌂"),
                             (
                                 &a.downloads_button,
-                                if a.downloads.active_count() > 0 {
+                                if a.downloads.active_count() > 0 || a.downloads.has_attention() {
                                     "⭳"
                                 } else {
                                     "↓"
