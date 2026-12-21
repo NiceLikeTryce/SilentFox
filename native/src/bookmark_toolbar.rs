@@ -1,6 +1,7 @@
 use crate::{bookmarks, chrome, dialogs, private_window, Browser, Shortcut};
 use native_windows_gui as nwg;
 use std::mem::zeroed;
+use std::rc::Rc;
 use url::Url;
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
@@ -28,7 +29,7 @@ impl Browser {
         }
         Some(row)
     }
-    pub(super) fn bookmark_toolbar_context(&self, target: isize, coords: isize) -> bool {
+    pub(super) fn bookmark_toolbar_context(self: &Rc<Self>, target: isize, coords: isize) -> bool {
         let owner = self.window.handle.hwnd().unwrap() as isize;
         let Some(row) = self.bookmark_toolbar_bounds() else {
             return false;

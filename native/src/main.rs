@@ -1839,7 +1839,7 @@ impl Browser {
         self.prefs.borrow().bookmarks_bar_visible(on_new_tab)
     }
 
-    pub(crate) fn open_customize_toolbar(&self) {
+    pub(crate) fn open_customize_toolbar(self: &Rc<Self>) {
         let current = {
             let p = self.prefs.borrow();
             dialogs::ToolbarConfig {
@@ -1849,19 +1849,24 @@ impl Browser {
                 bookmarks_mode: p.bookmarks_bar_mode,
             }
         };
-        if let Ok(Some(updated)) =
-            dialogs::customize_toolbar(&self.window, current, proxy_switch::available())
-        {
-            self.edit_pref(|p| {
-                p.show_home_button = updated.show_home;
-                p.show_extensions_button = updated.show_extensions;
-                p.show_vpn_button = updated.show_vpn;
-                p.set_bookmarks_bar_mode(updated.bookmarks_mode);
-            });
-        }
+        let app = Rc::clone(self);
+        let _ = dialogs::customize_toolbar(
+            &self.window,
+            current,
+            proxy_switch::available(),
+            move |updated| {
+                app.edit_pref(|p| {
+                    p.show_home_button = updated.show_home;
+                    p.show_extensions_button = updated.show_extensions;
+                    p.show_vpn_button = updated.show_vpn;
+                    p.set_bookmarks_bar_mode(updated.bookmarks_mode);
+                });
+                app.repaint_chrome();
+            },
+        );
     }
 
-    fn toolbar_context(&self, target: isize, coords: isize) -> bool {
+    fn toolbar_context(self: &Rc<Self>, target: isize, coords: isize) -> bool {
         let owner = self.window.handle.hwnd().unwrap() as isize;
         let addr_hwnd = self.address.handle.hwnd().unwrap() as isize;
         if target == addr_hwnd {

@@ -3693,7 +3693,8 @@ pub fn customize_toolbar(
     owner: &nwg::Window,
     current: ToolbarConfig,
     vpn_available: bool,
-) -> Result<Option<ToolbarConfig>, nwg::NwgError> {
+    on_change: impl Fn(ToolbarConfig) + 'static,
+) -> Result<ToolbarConfig, nwg::NwgError> {
     const WIDTH: u32 = 420;
     const HEIGHT: u32 = 340;
     let w = window(owner, "Customize Toolbar", (WIDTH as i32, HEIGHT as i32))?;
@@ -3731,7 +3732,6 @@ pub fn customize_toolbar(
     done_btn.set_size(98, 34);
 
     let done_flag = Rc::new(Cell::new(false));
-    let saved = Rc::new(Cell::new(false));
     let primary = done_btn.handle.hwnd().unwrap() as isize;
 
     let home_h = home_btn.handle;
@@ -3744,35 +3744,34 @@ pub fn customize_toolbar(
     let ext_hwnd = ext_h.hwnd().unwrap() as isize;
     let vpn_hwnd = vpn_h.hwnd().unwrap() as isize;
     let bm_hwnd = bm_h.hwnd().unwrap() as isize;
-    let win_h = w.handle;
     let st = state.clone();
     let df = done_flag.clone();
-    let sv = saved.clone();
     let set_label = |hwnd: isize, text: &str| unsafe {
         SetWindowTextW(hwnd, crate::chrome::wide(text).as_ptr());
         windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
     };
-    let handler = nwg::bind_event_handler(&w.handle, &w.handle, move |evt, _, control| {
+    let handler = nwg::full_bind_event_handler(&w.handle, move |evt, _, control| {
         match evt {
-            nwg::Event::OnWindowClose if control == win_h => df.set(true),
+            nwg::Event::OnWindowClose => df.set(true),
             nwg::Event::OnButtonClick => {
                 let mut cfg = st.get();
+                let mut changed = false;
                 if control == home_h {
                     cfg.show_home = !cfg.show_home;
-                    st.set(cfg);
                     set_label(home_hwnd, &toggle_label("Home button", cfg.show_home));
+                    changed = true;
                 } else if control == ext_h {
                     cfg.show_extensions = !cfg.show_extensions;
-                    st.set(cfg);
                     set_label(ext_hwnd, &toggle_label("Extensions button", cfg.show_extensions));
+                    changed = true;
                 } else if control == vpn_h {
                     cfg.show_vpn = !cfg.show_vpn;
-                    st.set(cfg);
                     set_label(vpn_hwnd, &toggle_label("VPN button", cfg.show_vpn));
+                    changed = true;
                 } else if control == bm_h {
                     cfg.bookmarks_mode = (cfg.bookmarks_mode + 1) % 3;
-                    st.set(cfg);
                     set_label(bm_hwnd, mode_label(cfg.bookmarks_mode));
+                    changed = true;
                 } else if control == reset_h {
                     cfg = ToolbarConfig {
                         show_home: true,
@@ -3780,14 +3779,17 @@ pub fn customize_toolbar(
                         show_vpn: true,
                         bookmarks_mode: 0,
                     };
-                    st.set(cfg);
                     set_label(home_hwnd, &toggle_label("Home button", cfg.show_home));
                     set_label(ext_hwnd, &toggle_label("Extensions button", cfg.show_extensions));
                     set_label(vpn_hwnd, &toggle_label("VPN button", cfg.show_vpn));
                     set_label(bm_hwnd, mode_label(cfg.bookmarks_mode));
+                    changed = true;
                 } else if control == done_h {
-                    sv.set(true);
                     df.set(true);
+                }
+                if changed {
+                    st.set(cfg);
+                    on_change(cfg);
                 }
             }
             _ => {}
@@ -3795,7 +3797,83 @@ pub fn customize_toolbar(
     });
     modal(owner, &w, &done_flag, primary);
     nwg::unbind_event_handler(&handler);
-    Ok(saved.get().then_some(state.get()))
+    Ok(state.get())
+}
+
+#[cfg(test)]
+#[test]
+fn customize_toolbar_applies_live_without_closing_and_done_exits_cleanly() {
+    let _guard = DIALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    thread_local! {
+        static CLICKED_HOME: Cell<bool> = const { Cell::new(false) };
+        static CLICKED_DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn step_click(_: isize, _: u32, timer: usize, _: u32) {
+        let dialog = GetActiveWindow();
+        let mut child = GetWindow(dialog, GW_CHILD);
+        let mut home_hwnd = 0isize;
+        let mut done_hwnd = 0isize;
+        while child != 0 {
+            let mut text = [0u16; 64];
+            let len = GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32) as usize;
+            let label = String::from_utf16_lossy(&text[..len]);
+            if label.starts_with("Home button:") {
+                home_hwnd = child;
+            } else if label == "Done" {
+                done_hwnd = child;
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        if !CLICKED_HOME.with(Cell::get) {
+            CLICKED_HOME.with(|c| c.set(true));
+            if home_hwnd != 0 {
+                SendMessageW(home_hwnd, BM_CLICK, 0, 0);
+            }
+            return;
+        }
+        KillTimer(0, timer);
+        CLICKED_DONE.with(|c| c.set(true));
+        if done_hwnd != 0 {
+            SendMessageW(done_hwnd, BM_CLICK, 0, 0);
+        }
+    }
+    let _ = nwg::init();
+    let mut owner = nwg::Window::default();
+    nwg::Window::builder()
+        .size((240, 160))
+        .flags(nwg::WindowFlags::WINDOW)
+        .build(&mut owner)
+        .unwrap();
+    CLICKED_HOME.with(|c| c.set(false));
+    CLICKED_DONE.with(|c| c.set(false));
+    let live_updates = Rc::new(RefCell::new(Vec::new()));
+    let live_ref = live_updates.clone();
+    let timer = unsafe { SetTimer(0, 0, 40, Some(step_click)) };
+    let final_cfg = customize_toolbar(
+        &owner,
+        ToolbarConfig {
+            show_home: true,
+            show_extensions: true,
+            show_vpn: false,
+            bookmarks_mode: 0,
+        },
+        true,
+        move |cfg| {
+            // Live update must fire BEFORE Done is clicked.
+            assert!(!CLICKED_DONE.with(Cell::get));
+            live_ref.borrow_mut().push(cfg);
+        },
+    )
+    .unwrap();
+    unsafe {
+        KillTimer(0, timer);
+    }
+    assert!(CLICKED_HOME.with(Cell::get));
+    assert!(CLICKED_DONE.with(Cell::get));
+    assert_eq!(live_updates.borrow().len(), 1);
+    assert!(!live_updates.borrow()[0].show_home);
+    assert!(!final_cfg.show_home);
 }
 
 #[cfg(test)]
