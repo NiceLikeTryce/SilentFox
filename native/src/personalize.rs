@@ -18,6 +18,9 @@ pub struct Prefs {
     pub address_titles: std::collections::BTreeMap<String, String>,
     pub shortcut_rows: usize,
     pub bookmarks_bar: bool,
+    pub bookmarks_bar_mode: usize, // 0 = Always Show, 1 = Never Show, 2 = Only Show on New Tab
+    pub show_home_button: bool,
+    pub show_extensions_button: bool,
     pub toolbar_folders: Vec<String>,
     pub search: usize,
     pub zoom: usize,
@@ -77,6 +80,9 @@ impl Default for Prefs {
             address_titles: Default::default(),
             shortcut_rows: 1,
             bookmarks_bar: true,
+            bookmarks_bar_mode: 0,
+            show_home_button: true,
+            show_extensions_button: true,
             toolbar_folders: Vec::new(),
             search: 0,
             zoom: 3,
@@ -130,6 +136,17 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
+    pub fn bookmarks_bar_visible(&self, on_new_tab: bool) -> bool {
+        match self.bookmarks_bar_mode {
+            1 => false,
+            2 => on_new_tab,
+            _ => self.bookmarks_bar,
+        }
+    }
+    pub fn set_bookmarks_bar_mode(&mut self, mode: usize) {
+        self.bookmarks_bar_mode = mode.min(2);
+        self.bookmarks_bar = self.bookmarks_bar_mode != 1;
+    }
     pub fn load(dir: &Path) -> io::Result<Self> {
         match fs::read(dir.join("silentfox-settings.json")) {
             Ok(bytes) => {

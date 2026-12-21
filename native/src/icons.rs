@@ -61,13 +61,19 @@ pub enum Icon {
 impl Icon {
     fn segments(self) -> &'static [Segment] {
         match self {
-            Self::Back => &[M(19., 12.), L(4., 12.), M(11., 5.), L(4., 12.), L(11., 19.)],
+            Self::Back => &[
+                M(19.5, 12.),
+                L(4.8, 12.),
+                M(11.3, 5.4),
+                L(4.8, 12.),
+                L(11.3, 18.6),
+            ],
             Self::Forward => &[
-                M(5., 12.),
-                L(20., 12.),
-                M(13., 5.),
-                L(20., 12.),
-                L(13., 19.),
+                M(4.5, 12.),
+                L(19.2, 12.),
+                M(12.7, 5.4),
+                L(19.2, 12.),
+                L(12.7, 18.6),
             ],
             Self::Search => &[
                 M(18., 10.), C(18., 14.4, 14.4, 18., 10., 18.),
@@ -99,30 +105,33 @@ impl Icon {
                 M(14.2, 16.8), L(20.4, 16.8),
             ],
             Self::Reload => &[
-                M(20., 10.),
-                C(19., 6., 16., 4., 12., 4.),
-                C(7.5, 4., 4., 7.5, 4., 12.),
-                C(4., 16.5, 7.5, 20., 12., 20.),
-                C(15.5, 20., 18.5, 18., 19.6, 15.),
-                M(20., 4.),
-                L(20., 10.),
-                L(14., 10.),
+                // True circular arc (center 12,12 radius 7.8) using cubic Bezier constant 0.5522847
+                M(19.3, 9.2),
+                C(18.1, 6.1, 15.3, 4.2, 12.0, 4.2),
+                C(7.69, 4.2, 4.2, 7.69, 4.2, 12.0),
+                C(4.2, 16.31, 7.69, 19.8, 12.0, 19.8),
+                C(15.2, 19.8, 18.0, 17.9, 19.2, 15.1),
+                M(19.8, 4.3),
+                L(19.8, 9.5),
+                L(14.6, 9.5),
             ],
             Self::Home => &[
-                M(2., 11.),
-                L(12., 2.8),
-                L(22., 11.),
-                M(5., 9.),
-                L(5., 19.),
-                C(5., 20., 5.5, 21., 7., 21.),
-                L(10., 21.),
-                L(10., 14.),
-                L(14., 14.),
-                L(14., 21.),
-                L(17., 21.),
-                C(18.5, 21., 19., 20., 19., 19.),
-                L(19., 9.),
-                M(16.8, 6.4), L(16.8, 3.8), L(19.3, 3.8), L(19.3, 8.5),
+                M(2.8, 11.2),
+                L(11.4, 3.6),
+                C(11.75, 3.3, 12.25, 3.3, 12.6, 3.6),
+                L(21.2, 11.2),
+                M(5.2, 9.4),
+                L(5.2, 18.6),
+                C(5.2, 19.7, 6.0, 20.5, 7.1, 20.5),
+                L(9.7, 20.5),
+                L(9.7, 14.5),
+                C(9.7, 13.7, 10.3, 13.2, 11.1, 13.2),
+                L(12.9, 13.2),
+                C(13.7, 13.2, 14.3, 13.7, 14.3, 14.5),
+                L(14.3, 20.5),
+                L(16.9, 20.5),
+                C(18.0, 20.5, 18.8, 19.7, 18.8, 18.6),
+                L(18.8, 9.4),
             ],
             Self::Folder => &[
                 M(3., 7.),
@@ -238,21 +247,60 @@ impl Icon {
     }
 
     unsafe fn paint_aligned(self, dc: HDC, r: RECT, color: u32, centered: bool) -> bool {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return false;
+        }
         let mut g = ptr::null_mut();
         if GdipCreateFromHDC(dc, &mut g) != 0 {
             return false;
         }
+        let ss: i32 = if w <= 128 && h <= 128 { 4 } else { 1 };
+        let ssf = ss as f32;
+        let mut surface_bmp: *mut GpBitmap = ptr::null_mut();
+        let mut target_g = g;
+        let mut ox = r.left as f32;
+        let mut oy = r.top as f32;
+        if ss > 1 {
+            const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+            if GdipCreateBitmapFromScan0(
+                w * ss,
+                h * ss,
+                0,
+                PIXEL_FORMAT_32BPP_PARGB,
+                ptr::null_mut(),
+                &mut surface_bmp,
+            ) == 0
+                && !surface_bmp.is_null()
+            {
+                let mut bg = ptr::null_mut();
+                if GdipGetImageGraphicsContext(surface_bmp.cast(), &mut bg) == 0 && !bg.is_null() {
+                    GdipGraphicsClear(bg, 0);
+                    target_g = bg;
+                    ox = 0.0;
+                    oy = 0.0;
+                } else {
+                    GdipDisposeImage(surface_bmp.cast());
+                    surface_bmp = ptr::null_mut();
+                }
+            }
+        }
+        let used_ss = !surface_bmp.is_null();
+        let draw_sf = if used_ss { ssf } else { 1.0 };
         let mut path = ptr::null_mut();
         let mut pen = ptr::null_mut();
         let argb = 0xff000000 | (color & 255) << 16 | color & 0xff00 | color >> 16;
         let leading = matches!(self, Self::Folder | Self::Globe);
-        let scale = (r.bottom - r.top) as f32
+        let scale = (h as f32 * draw_sf)
             / if leading {
                 30.
             } else if self == Self::Translate {
                 42.
             } else if matches!(self, Self::Star | Self::Saved | Self::Go) {
                 32.
+            } else if matches!(self, Self::Back | Self::Forward | Self::Reload | Self::Home) {
+                33.5
             } else if self == Self::Extensions {
                 37.2
             } else if self == Self::Close {
@@ -265,15 +313,21 @@ impl Icon {
                 36.
             };
         let x = if leading && !centered {
-            r.left as f32 + 6. * scale
+            ox + 6. * scale
         } else {
-            (r.left + r.right) as f32 / 2. - 12. * scale
+            ox + (w as f32 * draw_sf) / 2. - 12. * scale
         };
-        let y = (r.top + r.bottom) as f32 / 2. - 12. * scale;
+        let y = oy + (h as f32 * draw_sf) / 2. - 12. * scale;
+        let stroke_w = if matches!(self, Self::Back | Self::Forward | Self::Reload | Self::Home) {
+            1.85 * scale
+        } else {
+            1.8 * scale
+        };
         let ok = GdipCreatePath(FillModeAlternate, &mut path) == 0
-            && GdipCreatePen1(argb, 1.8 * scale, UnitPixel, &mut pen) == 0;
+            && GdipCreatePen1(argb, stroke_w, UnitPixel, &mut pen) == 0;
         if ok {
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetSmoothingMode(target_g, SmoothingModeAntiAlias);
+            GdipSetPixelOffsetMode(target_g, PixelOffsetModeHighQuality);
             GdipSetPenLineJoin(pen, LineJoinRound);
             GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
             let mut at = (0., 0.);
@@ -316,9 +370,9 @@ impl Icon {
                 let mut bounds: RectF = std::mem::zeroed();
                 if GdipGetPathWorldBounds(path, &mut bounds, ptr::null_mut(), pen) == 0 {
                     GdipTranslateWorldTransform(
-                        g,
-                        (r.left + r.right) as f32 / 2. - bounds.X - bounds.Width / 2.,
-                        (r.top + r.bottom) as f32 / 2. - bounds.Y - bounds.Height / 2.,
+                        target_g,
+                        ox + (w as f32 * draw_sf) / 2. - bounds.X - bounds.Width / 2.,
+                        oy + (h as f32 * draw_sf) / 2. - bounds.Y - bounds.Height / 2.,
                         MatrixOrderPrepend,
                     );
                 }
@@ -334,12 +388,12 @@ impl Icon {
                     &mut brush,
                 ) == 0
                 {
-                    GdipFillPath(g, brush.cast(), path);
+                    GdipFillPath(target_g, brush.cast(), path);
                     GdipDeleteBrush(brush.cast());
                 }
             }
             if self != Self::Go {
-                GdipDrawPath(g, pen, path);
+                GdipDrawPath(target_g, pen, path);
             }
         }
         if !pen.is_null() {
@@ -347,6 +401,35 @@ impl Icon {
         }
         if !path.is_null() {
             GdipDeletePath(path);
+        }
+        if used_ss {
+            GdipDeleteGraphics(target_g);
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+            let mut attrs = ptr::null_mut();
+            if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
+                GdipSetImageAttributesWrapMode(attrs, WrapModeTileFlipXY, 0, 0);
+                GdipDrawImageRectRectI(
+                    g,
+                    surface_bmp.cast(),
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w * ss,
+                    h * ss,
+                    UnitPixel,
+                    attrs,
+                    0,
+                    ptr::null_mut(),
+                );
+                GdipDisposeImageAttributes(attrs);
+            } else {
+                GdipDrawImageRectI(g, surface_bmp.cast(), r.left, r.top, w, h);
+            }
+            GdipDisposeImage(surface_bmp.cast());
         }
         GdipDeleteGraphics(g);
         ok

@@ -13,7 +13,7 @@ pub(super) const HEIGHT: u32 = 24;
 
 impl Browser {
     pub(super) fn bookmark_toolbar_bounds(&self) -> Option<RECT> {
-        if !self.prefs.borrow().bookmarks_bar {
+        if !self.bookmarks_bar_shown() {
             return None;
         }
         let owner = self.window.handle.hwnd().unwrap() as isize;
@@ -100,6 +100,14 @@ impl Browser {
                 (0, String::new(), false),
             ]);
         }
+        let bm_mode = self.prefs.borrow().bookmarks_bar_mode;
+        let mark_mode = |m: usize, label: &str| {
+            if bm_mode == m {
+                format!("✓  {label}")
+            } else {
+                label.to_owned()
+            }
+        };
         items.extend([
             (
                 1,
@@ -120,15 +128,23 @@ impl Browser {
             (0, String::new(), false),
             (4, "Manage Bookmarks…".into(), true),
             (5, "Import Bookmarks…".into(), true),
-            (6, "Hide Bookmarks Toolbar".into(), true),
+            (0, String::new(), false),
+            (901, mark_mode(0, "Always Show"), true),
+            (902, mark_mode(1, "Never Show"), true),
+            (903, mark_mode(2, "Only Show on New Tab"), true),
+            (0, String::new(), false),
+            (904, "Customize Toolbar…".into(), true),
         ]);
-        match unsafe { chrome::context_menu(owner, &items, (point.x, point.y)) } {
+        match unsafe { chrome::grouped_context_menu(owner, &items, (point.x, point.y)) } {
             1 => self.edit_toolbar_bookmark(None, folder.as_deref()),
             2 => self.add_toolbar_folder(),
             3 => self.toggle_bookmark(),
             4 => self.library(false),
             5 => self.import_bookmarks(),
-            6 => self.edit_pref(|prefs| prefs.bookmarks_bar = false),
+            901 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(0)),
+            902 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(1)),
+            903 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(2)),
+            904 => self.open_customize_toolbar(),
             17 => {
                 if let Some(name) = folder {
                     self.open_toolbar_folder_tabs(&name);

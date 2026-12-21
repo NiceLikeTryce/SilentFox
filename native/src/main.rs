@@ -588,22 +588,25 @@ impl Browser {
         let left = if narrow { 42 } else { 77 };
         self.reload.set_position(left, 44);
         self.reload.set_size(32, 32);
-        self.home.set_visible(!narrow);
+        let show_home = self.prefs.borrow().show_home_button && !narrow;
+        self.home.set_visible(show_home);
         let gutter = (w.saturating_sub(900) / 5).min(210) as i32;
         self.home.set_position(left + 36 + gutter / 2, 47);
         self.home.set_size(30, 30);
-        let address_x = if narrow {
-            left + 42
+        let address_x = if narrow || !show_home {
+            left + 42 + if narrow { 0 } else { gutter / 2 }
         } else {
             left + 77 + gutter / 2
         };
         let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
+        let show_ext = self.prefs.borrow().show_extensions_button;
         let has_downloads = self.downloads.has_session_download();
-        let vpn_offset = if has_downloads { 179 } else { 143 };
+        let right_btns = (if show_ext { 36 } else { 0 }) + (if has_downloads { 36 } else { 0 });
+        let vpn_offset = 107 + right_btns;
         let star_offset = 60;
         let star_width = 24;
         let right_inset =
-            (gutter + if has_downloads { 206 } else { 170 }).max(vpn_offset + star_offset + star_width + 12);
+            (gutter + 134 + right_btns).max(vpn_offset + star_offset + star_width + 12);
         let width = w.saturating_sub((address_x + right_inset) as u32).max(12);
         self.address_host.set_position(address_x, 50);
         self.address_host
@@ -622,17 +625,25 @@ impl Browser {
             .set_position(w as i32 - vpn_offset, toolbar_top + 3);
         self.proxy_button.set_size(61, 28);
         self.proxy_button.set_visible(proxy_visible);
-        self.downloads_button.set_visible(has_downloads);
-        self.downloads_button.set_position(w as i32 - 113, toolbar_top);
-        self.downloads_button.set_size(34, 34);
-        self.extensions.set_position(w as i32 - 77, toolbar_top);
-        self.extensions.set_size(36, 36);
-        self.menu.set_position(w as i32 - 41, toolbar_top);
+        let mut rx = w as i32 - 41;
+        self.menu.set_position(rx, toolbar_top);
         self.menu.set_size(33, 32);
+        self.extensions.set_visible(show_ext);
+        if show_ext {
+            rx -= 36;
+            self.extensions.set_position(rx, toolbar_top);
+            self.extensions.set_size(36, 36);
+        }
+        self.downloads_button.set_visible(has_downloads);
+        if has_downloads {
+            rx -= 36;
+            self.downloads_button.set_position(rx, toolbar_top);
+            self.downloads_button.set_size(34, 34);
+        }
         if let Some(completion) = &self.completion {
             completion.reposition();
         }
-        let show_bar = self.prefs.borrow().bookmarks_bar;
+        let show_bar = self.bookmarks_bar_shown();
         unsafe {
             theme::set_toolbar_edge(
                 self.window.handle.hwnd().unwrap() as _,
@@ -821,7 +832,7 @@ impl Browser {
                 pill_border,
                 255,
             );
-            let show_bar = self.prefs.borrow().bookmarks_bar;
+            let show_bar = self.bookmarks_bar_shown();
             let divider_y = self.client_y(if show_bar { 107 } else { 80 }) - 1;
             if divider_y >= clip.top && divider_y < clip.bottom {
                 chrome::fill(
@@ -1416,7 +1427,10 @@ impl Browser {
             }
             Bookmark => self.toggle_bookmark(),
             Bookmarks => self.library(false),
-            BookmarksToolbar => self.edit_pref(|p| p.bookmarks_bar = !p.bookmarks_bar),
+            BookmarksToolbar => self.edit_pref(|p| {
+                let next = if p.bookmarks_bar_mode == 1 { 0 } else { 1 };
+                p.set_bookmarks_bar_mode(next);
+            }),
             History => self.library(true),
             Extensions => self.open_extensions(),
             Back => self.history_step(-1),
@@ -1815,6 +1829,112 @@ impl Browser {
             self.open_extensions();
         }
     }
+    pub(crate) fn bookmarks_bar_shown(&self) -> bool {
+        let on_new_tab = self
+            .tabs
+            .try_borrow()
+            .ok()
+            .and_then(|tabs| tabs.get(self.active.get()).map(|t| t.screen == Screen::Home && !t.manager))
+            .unwrap_or(self.surface.screen.get() == Screen::Home);
+        self.prefs.borrow().bookmarks_bar_visible(on_new_tab)
+    }
+
+    pub(crate) fn open_customize_toolbar(&self) {
+        let current = {
+            let p = self.prefs.borrow();
+            dialogs::ToolbarConfig {
+                show_home: p.show_home_button,
+                show_extensions: p.show_extensions_button,
+                show_vpn: p.show_vpn_button,
+                bookmarks_mode: p.bookmarks_bar_mode,
+            }
+        };
+        if let Ok(Some(updated)) =
+            dialogs::customize_toolbar(&self.window, current, proxy_switch::available())
+        {
+            self.edit_pref(|p| {
+                p.show_home_button = updated.show_home;
+                p.show_extensions_button = updated.show_extensions;
+                p.show_vpn_button = updated.show_vpn;
+                p.set_bookmarks_bar_mode(updated.bookmarks_mode);
+            });
+        }
+    }
+
+    fn toolbar_context(&self, target: isize, coords: isize) -> bool {
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let addr_hwnd = self.address.handle.hwnd().unwrap() as isize;
+        if target == addr_hwnd {
+            return false;
+        }
+        let point = if coords == -1 {
+            let mut control: RECT = unsafe { zeroed() };
+            if unsafe { GetWindowRect(target, &mut control) } == 0 {
+                return false;
+            }
+            windows_sys::Win32::Foundation::POINT {
+                x: (control.left + control.right) / 2,
+                y: (control.top + control.bottom) / 2,
+            }
+        } else {
+            windows_sys::Win32::Foundation::POINT {
+                x: coords as i16 as i32,
+                y: (coords >> 16) as i16 as i32,
+            }
+        };
+        let mut client_pt = point;
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(owner, &mut client_pt);
+        }
+        let chrome_bottom = self.client_y(if self.bookmarks_bar_shown() { 107 } else { 80 });
+        if client_pt.y < 0 || client_pt.y > chrome_bottom {
+            return false;
+        }
+        let home_h = self.home.handle.hwnd().unwrap() as isize;
+        let ext_h = self.extensions.handle.hwnd().unwrap() as isize;
+        let vpn_h = self.proxy_button.handle.hwnd().unwrap() as isize;
+        let removable = if target == home_h {
+            Some(910usize)
+        } else if target == ext_h {
+            Some(911usize)
+        } else if target == vpn_h {
+            Some(912usize)
+        } else {
+            None
+        };
+        let bm_mode = self.prefs.borrow().bookmarks_bar_mode;
+        let mark_mode = |m: usize, label: &str| {
+            if bm_mode == m {
+                format!("✓  {label}")
+            } else {
+                label.to_owned()
+            }
+        };
+        let mut items: Vec<(usize, String, bool)> = Vec::new();
+        if let Some(id) = removable {
+            items.push((id, "Remove from Toolbar".into(), true));
+            items.push((0, String::new(), false));
+        }
+        items.extend([
+            (901, mark_mode(0, "Always Show"), true),
+            (902, mark_mode(1, "Never Show"), true),
+            (903, mark_mode(2, "Only Show on New Tab"), true),
+            (0, String::new(), false),
+            (904, "Customize Toolbar…".into(), true),
+        ]);
+        match unsafe { chrome::grouped_context_menu(owner, &items, (point.x, point.y)) } {
+            910 => self.edit_pref(|p| p.show_home_button = false),
+            911 => self.edit_pref(|p| p.show_extensions_button = false),
+            912 => self.edit_pref(|p| p.show_vpn_button = false),
+            901 => self.edit_pref(|p| p.set_bookmarks_bar_mode(0)),
+            902 => self.edit_pref(|p| p.set_bookmarks_bar_mode(1)),
+            903 => self.edit_pref(|p| p.set_bookmarks_bar_mode(2)),
+            904 => self.open_customize_toolbar(),
+            _ => {}
+        }
+        true
+    }
+
     fn open_suggestion_menu(&self) {
         let Some(req) = self.completion.as_ref().and_then(|c| c.take_row_menu()) else {
             return;
@@ -4454,7 +4574,8 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     }
                     WM_CONTEXTMENU
                         if a.tab_context(w as isize, l)
-                            || a.bookmark_toolbar_context(w as isize, l) =>
+                            || a.bookmark_toolbar_context(w as isize, l)
+                            || a.toolbar_context(w as isize, l) =>
                     {
                         Some(0)
                     }

@@ -3014,11 +3014,12 @@ type MenuIconEntry = (usize, Option<std::rc::Rc<crate::home_page::Bitmap>>);
 thread_local! {
     static MENU_ICONS: std::cell::RefCell<Vec<MenuIconEntry>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-const MENU_GROUPS: [(&str, &[usize]); 4] = [
+const MENU_GROUPS: [(&str, &[usize]); 5] = [
     ("Bookmarks", &[9, 10]),
     ("Extensions", &[3, 5, 6]),
     ("Zoom", &[12, 13, 14]),
     ("More tools", &[4, 20, 21, 26]),
+    ("Bookmarks Toolbar", &[901, 902, 903]),
 ];
 
 fn themed_menu_item(kind: u32, tag: usize) -> bool {
@@ -3161,6 +3162,13 @@ pub unsafe fn context_menu(
     point: (i32, i32),
 ) -> usize {
     popup(owner, 0, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false)
+}
+pub unsafe fn grouped_context_menu(
+    owner: isize,
+    items: &[(usize, String, bool)],
+    point: (i32, i32),
+) -> usize {
+    popup(owner, 0, items, true, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false)
 }
 unsafe fn popup(
     owner: isize,

@@ -3681,6 +3681,155 @@ pub fn clear_browsing_data(
     Ok(value)
 }
 
+#[derive(Clone, Copy)]
+pub struct ToolbarConfig {
+    pub show_home: bool,
+    pub show_extensions: bool,
+    pub show_vpn: bool,
+    pub bookmarks_mode: usize,
+}
+
+pub fn customize_toolbar(
+    owner: &nwg::Window,
+    current: ToolbarConfig,
+    vpn_available: bool,
+) -> Result<Option<ToolbarConfig>, nwg::NwgError> {
+    const WIDTH: i32 = 420;
+    const HEIGHT: i32 = 340;
+    let w = window(owner, "Customize Toolbar", (WIDTH, HEIGHT))?;
+    let state = Rc::new(Cell::new(current));
+    let mode_label = |m: usize| match m {
+        1 => "Bookmarks Toolbar: Never Show",
+        2 => "Bookmarks Toolbar: Only Show on New Tab",
+        _ => "Bookmarks Toolbar: Always Show",
+    };
+    let toggle_label = |name: &str, on: bool| {
+        format!("{name}: {}", if on { "Shown" } else { "Hidden" })
+    };
+
+    let home_btn = button(&w, &toggle_label("Home button", current.show_home), 24, 24)?;
+    home_btn.set_size(372, 38);
+    let ext_btn = button(&w, &toggle_label("Extensions button", current.show_extensions), 24, 72)?;
+    ext_btn.set_size(372, 38);
+    let vpn_btn = button(&w, &toggle_label("VPN button", current.show_vpn), 24, 120)?;
+    vpn_btn.set_size(372, 38);
+    vpn_btn.set_visible(vpn_available);
+    let bm_y = if vpn_available { 168 } else { 120 };
+    let bm_btn = button(&w, mode_label(current.bookmarks_mode), 24, bm_y)?;
+    bm_btn.set_size(372, 38);
+
+    let reset_btn = button(&w, "Restore Defaults", 24, HEIGHT - 82)?;
+    reset_btn.set_size(146, 34);
+    let done_btn = button(&w, "Done", WIDTH - 122, HEIGHT - 82)?;
+    done_btn.set_size(98, 34);
+
+    let done_flag = Rc::new(Cell::new(false));
+    let saved = Rc::new(Cell::new(false));
+
+    let primary = done_btn.handle.hwnd().unwrap() as isize;
+    let _chrome = themed_popup(&w, primary)?;
+    let paint_buttons = [
+        home_btn.handle.hwnd().unwrap() as isize,
+        ext_btn.handle.hwnd().unwrap() as isize,
+        vpn_btn.handle.hwnd().unwrap() as isize,
+        bm_btn.handle.hwnd().unwrap() as isize,
+        reset_btn.handle.hwnd().unwrap() as isize,
+        done_btn.handle.hwnd().unwrap() as isize,
+    ];
+    let paint_labels: Vec<nwg::ControlHandle> = vec![
+        home_btn.handle,
+        ext_btn.handle,
+        vpn_btn.handle,
+        bm_btn.handle,
+        reset_btn.handle,
+        done_btn.handle,
+    ];
+    let btn_refs = [
+        &home_btn,
+        &ext_btn,
+        &vpn_btn,
+        &bm_btn,
+        &reset_btn,
+        &done_btn,
+    ];
+    let _ = &paint_labels;
+    let paint_handler = nwg::bind_raw_event_handler(&w.handle, 0x3501, move |_, msg, _, l| unsafe {
+        if msg == WM_DRAWITEM {
+            let item = &*(l as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+            if let Some(pos) = paint_buttons.iter().position(|&h| h == item.hwndItem) {
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                let text = String::from_utf16_lossy(&buf[..len]);
+                let face = if pos == 5 {
+                    crate::chrome::Face::CenteredAction(&text)
+                } else {
+                    crate::chrome::Face::SettingsAction(&text)
+                };
+                crate::chrome::draw(item, face);
+                return Some(1);
+            }
+        }
+        None
+    })?;
+
+    let home_h = home_btn.handle;
+    let ext_h = ext_btn.handle;
+    let vpn_h = vpn_btn.handle;
+    let bm_h = bm_btn.handle;
+    let reset_h = reset_btn.handle;
+    let done_h = done_btn.handle;
+    let win_h = w.handle;
+    let st = state.clone();
+    let df = done_flag.clone();
+    let sv = saved.clone();
+    let _ = btn_refs;
+    let handler = nwg::bind_event_handler(&w.handle, &w.handle, move |evt, _, control| {
+        match evt {
+            nwg::Event::OnWindowClose if control == win_h => df.set(true),
+            nwg::Event::OnButtonClick => {
+                let mut cfg = st.get();
+                if control == home_h {
+                    cfg.show_home = !cfg.show_home;
+                    st.set(cfg);
+                    home_btn.set_text(&toggle_label("Home button", cfg.show_home));
+                } else if control == ext_h {
+                    cfg.show_extensions = !cfg.show_extensions;
+                    st.set(cfg);
+                    ext_btn.set_text(&toggle_label("Extensions button", cfg.show_extensions));
+                } else if control == vpn_h {
+                    cfg.show_vpn = !cfg.show_vpn;
+                    st.set(cfg);
+                    vpn_btn.set_text(&toggle_label("VPN button", cfg.show_vpn));
+                } else if control == bm_h {
+                    cfg.bookmarks_mode = (cfg.bookmarks_mode + 1) % 3;
+                    st.set(cfg);
+                    bm_btn.set_text(mode_label(cfg.bookmarks_mode));
+                } else if control == reset_h {
+                    cfg = ToolbarConfig {
+                        show_home: true,
+                        show_extensions: true,
+                        show_vpn: true,
+                        bookmarks_mode: 0,
+                    };
+                    st.set(cfg);
+                    home_btn.set_text(&toggle_label("Home button", cfg.show_home));
+                    ext_btn.set_text(&toggle_label("Extensions button", cfg.show_extensions));
+                    vpn_btn.set_text(&toggle_label("VPN button", cfg.show_vpn));
+                    bm_btn.set_text(mode_label(cfg.bookmarks_mode));
+                } else if control == done_h {
+                    sv.set(true);
+                    df.set(true);
+                }
+            }
+            _ => {}
+        }
+    });
+    modal(owner, &w, &done_flag, primary);
+    nwg::unbind_event_handler(&handler);
+    let _ = nwg::unbind_raw_event_handler(&paint_handler);
+    Ok(saved.get().then_some(state.get()))
+}
+
 #[cfg(test)]
 #[test]
 fn clear_browsing_data_dialog_uses_rounded_modern_cards_without_search_or_listbox() {
