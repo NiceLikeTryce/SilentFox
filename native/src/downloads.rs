@@ -13,7 +13,7 @@ use windows_sys::Win32::{
         Gdi::{
             BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateRoundRectRgn,
             CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo,
-            MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+            MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_CENTER,
             DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
             FW_SEMIBOLD, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
         },
@@ -99,11 +99,24 @@ fn popup_position(anchor: RECT, bounds: RECT, width: i32, height: i32) -> (i32, 
     (x, y)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowHoverPart {
+    Row,
+    Pause,
+    Action,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FooterHover {
+    ShowAll,
+    Clear,
+}
+
 pub struct Downloads {
     items: Rc<RefCell<Vec<DownloadInfo>>>,
     popup: Cell<HWND>,
-    hover: Cell<Option<(usize, bool)>>, // (row_index, is_folder_or_cancel_btn)
-    hover_clear: Cell<bool>,
+    hover: Cell<Option<(usize, RowHoverPart)>>,
+    hover_footer: Cell<Option<FooterHover>>,
     scroll_offset: Cell<usize>,
     in_menu: Cell<bool>,
     closed_at: Cell<Option<Instant>>,
@@ -118,7 +131,7 @@ impl Downloads {
             items: Rc::new(RefCell::new(Vec::new())),
             popup: Cell::new(0),
             hover: Cell::new(None),
-            hover_clear: Cell::new(false),
+            hover_footer: Cell::new(None),
             scroll_offset: Cell::new(0),
             in_menu: Cell::new(false),
             closed_at: Cell::new(None),
@@ -493,22 +506,42 @@ unsafe extern "system" fn popup_wndproc(
             let next_hover = if y >= HEADER_HEIGHT && y < HEADER_HEIGHT + items_len as i32 * ROW_HEIGHT
             {
                 let row = ((y - HEADER_HEIGHT) / ROW_HEIGHT) as usize;
-                let action_hit = x >= POPUP_WIDTH - 76;
-                Some((row, action_hit))
+                let item_idx = row + state.scroll_offset.get();
+                let in_progress = state
+                    .items
+                    .borrow()
+                    .get(item_idx)
+                    .is_some_and(|item| item.state == DownloadState::InProgress);
+                let part = if x >= POPUP_WIDTH - 76 {
+                    RowHoverPart::Action
+                } else if in_progress && (POPUP_WIDTH - 140..POPUP_WIDTH - 76).contains(&x) {
+                    RowHoverPart::Pause
+                } else {
+                    RowHoverPart::Row
+                };
+                Some((row, part))
             } else {
                 None
             };
-            let next_clear = y >= rect.bottom - FOOTER_HEIGHT && x >= POPUP_WIDTH - 96;
-            if next_hover != state.hover.get() || next_clear != state.hover_clear.get() {
+            let next_footer = if y >= rect.bottom - FOOTER_HEIGHT {
+                if x >= POPUP_WIDTH - 96 {
+                    Some(FooterHover::Clear)
+                } else {
+                    Some(FooterHover::ShowAll)
+                }
+            } else {
+                None
+            };
+            if next_hover != state.hover.get() || next_footer != state.hover_footer.get() {
                 state.hover.set(next_hover);
-                state.hover_clear.set(next_clear);
+                state.hover_footer.set(next_footer);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
         WM_MOUSELEAVE => {
             state.hover.set(None);
-            state.hover_clear.set(false);
+            state.hover_footer.set(None);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
@@ -638,7 +671,11 @@ unsafe extern "system" fn popup_wndproc(
                         right: rect.right - 6,
                         bottom: top + ROW_HEIGHT - 3,
                     };
-                    if state.hover.get().is_some_and(|(r, _)| r == i) {
+                    let row_hover = state
+                        .hover
+                        .get()
+                        .and_then(|(r, part)| (r == i).then_some(part));
+                    if row_hover.is_some() {
                         let hover_bg = CreateSolidBrush(palette.field);
                         let old_b = SelectObject(dc, hover_bg as _);
                         RoundRect(
@@ -731,13 +768,31 @@ unsafe extern "system" fn popup_wndproc(
                             right: rect.right - 78,
                             bottom: top + 42,
                         };
+                        if row_hover == Some(RowHoverPart::Pause) {
+                            let pill_bg = CreateSolidBrush(theme::outline(palette.field));
+                            let old_b = SelectObject(dc, pill_bg as _);
+                            RoundRect(
+                                dc,
+                                pause_rect.left,
+                                pause_rect.top,
+                                pause_rect.right,
+                                pause_rect.bottom,
+                                8,
+                                8,
+                            );
+                            SelectObject(dc, old_b);
+                            DeleteObject(pill_bg as _);
+                            SetTextColor(dc, palette.panel_ink);
+                        } else {
+                            SetTextColor(dc, palette.ink);
+                        }
                         let mut pause_w = chrome::wide(pause_label);
                         DrawTextW(
                             dc,
                             pause_w.as_mut_ptr(),
                             -1,
                             &mut pause_rect,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
                     }
 
@@ -749,16 +804,34 @@ unsafe extern "system" fn popup_wndproc(
                     let mut act_rect = RECT {
                         left: rect.right - 74,
                         top: top + 14,
-                        right: rect.right - 14,
+                        right: rect.right - 12,
                         bottom: top + 42,
                     };
+                    if row_hover == Some(RowHoverPart::Action) {
+                        let pill_bg = CreateSolidBrush(theme::outline(palette.field));
+                        let old_b = SelectObject(dc, pill_bg as _);
+                        RoundRect(
+                            dc,
+                            act_rect.left,
+                            act_rect.top,
+                            act_rect.right,
+                            act_rect.bottom,
+                            8,
+                            8,
+                        );
+                        SelectObject(dc, old_b);
+                        DeleteObject(pill_bg as _);
+                        SetTextColor(dc, palette.panel_ink);
+                    } else {
+                        SetTextColor(dc, palette.ink);
+                    }
                     let mut act_w = chrome::wide(action_label);
                     DrawTextW(
                         dc,
                         act_w.as_mut_ptr(),
                         -1,
                         &mut act_rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
                 }
             }
@@ -768,6 +841,22 @@ unsafe extern "system" fn popup_wndproc(
             MoveToEx(dc, 0, footer_top, std::ptr::null_mut());
             LineTo(dc, rect.right, footer_top);
             SelectObject(dc, body_font as _);
+            let footer_hover = state.hover_footer.get();
+            if footer_hover == Some(FooterHover::ShowAll) {
+                let pill_bg = CreateSolidBrush(palette.field);
+                let old_b = SelectObject(dc, pill_bg as _);
+                RoundRect(
+                    dc,
+                    6,
+                    footer_top + 4,
+                    rect.right - 98,
+                    rect.bottom - 5,
+                    8,
+                    8,
+                );
+                SelectObject(dc, old_b);
+                DeleteObject(pill_bg as _);
+            }
             SetTextColor(dc, palette.panel_ink);
             let mut open_folder_r = RECT {
                 left: 14,
@@ -783,10 +872,26 @@ unsafe extern "system" fn popup_wndproc(
                 &mut open_folder_r,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            if footer_hover == Some(FooterHover::Clear) {
+                let pill_bg = CreateSolidBrush(palette.field);
+                let old_b = SelectObject(dc, pill_bg as _);
+                RoundRect(
+                    dc,
+                    rect.right - 92,
+                    footer_top + 4,
+                    rect.right - 8,
+                    rect.bottom - 5,
+                    8,
+                    8,
+                );
+                SelectObject(dc, old_b);
+                DeleteObject(pill_bg as _);
+            }
+            SetTextColor(dc, palette.panel_ink);
             let mut clear_r = RECT {
-                left: rect.right - 88,
+                left: rect.right - 92,
                 top: footer_top,
-                right: rect.right - 14,
+                right: rect.right - 8,
                 bottom: rect.bottom,
             };
             let mut clear_w = chrome::wide("Clear");
@@ -795,7 +900,7 @@ unsafe extern "system" fn popup_wndproc(
                 clear_w.as_mut_ptr(),
                 -1,
                 &mut clear_r,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             chrome::rounded_stroke(
