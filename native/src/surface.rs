@@ -144,6 +144,14 @@ impl Surface {
             .flags(nwg::ExternCanvasFlags::NONE)
             .ex_flags(WS_EX_CONTROLPARENT)
             .build(&mut native_page)?;
+        unsafe {
+            let np = native_page.handle.hwnd().unwrap() as isize;
+            SetWindowLongW(
+                np,
+                GWL_STYLE,
+                GetWindowLongW(np, GWL_STYLE) | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as i32,
+            );
+        }
         let parent = native_page.handle;
         let search_clip = chrome::SearchClip::new(parent, false)?;
         let mut filter = Default::default();
@@ -191,8 +199,22 @@ impl Surface {
         let home = screen == Screen::Home;
         let settings = screen == Screen::Settings;
         if screen == Screen::Web && previous != Screen::Web {
-            self.native_page.set_visible(false);
             let hwnd = self.native_page.handle.hwnd().unwrap() as isize;
+            unsafe {
+                // Overwrite the New Tab pixels in the top-level GDI redirection bitmap before
+                // hiding native_page so they can never bleed through a WebView2 surface.
+                if IsWindowVisible(hwnd) != 0 {
+                    let dc = GetDC(hwnd);
+                    if dc != 0 {
+                        let mut rect: RECT = std::mem::zeroed();
+                        if GetClientRect(hwnd, &mut rect) != 0 {
+                            chrome::fill(dc, &rect, crate::theme::current().panel);
+                        }
+                        ReleaseDC(hwnd, dc);
+                    }
+                }
+            }
+            self.native_page.set_visible(false);
             unsafe {
                 let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
                 if style & WS_EX_LAYERED as i32 != 0 {

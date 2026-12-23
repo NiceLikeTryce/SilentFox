@@ -340,13 +340,8 @@ impl SavedWindow {
             })
     }
 
-    pub fn restore(self, app: &Browser) {
-        if !self
-            .placement
-            .is_some_and(|state| state.show(app.window.handle.hwnd().unwrap() as isize))
-        {
-            app.window.set_visible(true);
-        }
+    pub fn restore(self, app: &Browser) -> Option<crate::window_state::WindowState> {
+        let placement = self.placement;
         let pinned_flags = self.pinned;
         let has_pinned = pinned_flags.iter().any(|&p| p);
         for (index, url) in self.tabs.into_iter().enumerate() {
@@ -391,5 +386,6 @@ impl SavedWindow {
         if has_pinned {
             app.refresh_tab_strip();
         }
+        placement
     }
 }

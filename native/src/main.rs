@@ -278,6 +278,14 @@ impl Browser {
         nwg::ExternCanvas::builder()
             .parent(Some(&window))
             .build(&mut canvas)?;
+        unsafe {
+            let ch = canvas.handle.hwnd().unwrap() as isize;
+            SetWindowLongW(
+                ch,
+                GWL_STYLE,
+                GetWindowLongW(ch, GWL_STYLE) | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as i32,
+            );
+        }
         let mut web_staging = Default::default();
         nwg::ExternCanvas::builder()
             .parent(Some(&window))
@@ -945,6 +953,26 @@ impl Browser {
     fn show_loading(&self) {
         self.view.borrow_mut().replace(Page::loading());
         self.redraw();
+    }
+    fn loading_host(&self) -> Option<String> {
+        let candidate = self
+            .tabs
+            .try_borrow()
+            .ok()
+            .and_then(|tabs| {
+                let tab = tabs.get(self.active.get())?;
+                if let Some((_, Destination::Address(url))) = &tab.pending {
+                    return Some(url.clone());
+                }
+                if let Some(url) = &tab.restore_url {
+                    return Some(url.clone());
+                }
+                None
+            })
+            .or_else(|| Url::parse(self.address.text().trim()).ok());
+        let host = candidate?.host_str()?.to_owned();
+        let trimmed = host.strip_prefix("www.").unwrap_or(&host);
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
     fn displays_loader(&self) -> bool {
         self.surface.screen.get() == Screen::Web
@@ -5036,34 +5064,45 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                     return Some(0);
                 }
                 if a.has_presented_web() {
+                    let palette = theme::current();
                     unsafe {
                         scrollbar::set_enabled(hwnd, false);
-                        windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, ptr::null());
+                        let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = zeroed();
+                        let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                        if dc != 0 {
+                            chrome::fill(dc, &ps.rcPaint, palette.panel);
+                            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                        }
                     }
                     return Some(0);
                 }
                 let loading = a.displays_loader();
                 unsafe { scrollbar::set_enabled(hwnd, false); }
                 if let Ok(mut v) = a.view.try_borrow_mut() {
-                    let step = if loading {
+                    let elapsed_ms = if loading {
                         let since = loading_since.get().unwrap_or_else(|| {
                             let now = Instant::now();
-                            unsafe {
-                                if SetTimer(hwnd, LOADING_TIMER, view::LOADING_STEP_MS, None) != 0 {
-                                    loading_since.set(Some(now));
+                            if motion::enabled() {
+                                unsafe {
+                                    if SetTimer(hwnd, LOADING_TIMER, view::LOADING_STEP_MS, None) != 0 {
+                                        loading_since.set(Some(now));
+                                    }
                                 }
+                            } else {
+                                loading_since.set(Some(now));
                             }
                             now
                         });
-                        (since.elapsed().as_millis() / u128::from(view::LOADING_STEP_MS)) as usize
+                        since.elapsed().as_millis() as u64
                     } else {
                         0
                     };
                     let palette = theme::current();
+                    let target_host = loading.then(|| a.loading_host()).flatten();
                     unsafe {
                         let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = zeroed();
                         let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                        v.paint(hwnd, dc, palette.panel, palette.panel_ink, step);
+                        v.paint(hwnd, dc, ps.rcPaint, palette, elapsed_ms, target_host.as_deref());
                         windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
                     }
                     return Some(0);
@@ -5072,7 +5111,7 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             }
             WM_TIMER if w == LOADING_TIMER => {
                 unsafe {
-                    if a.displays_loader() {
+                    if a.displays_loader() && motion::enabled() {
                         InvalidateRect(hwnd, &view::loading_area(hwnd), 0);
                     } else {
                         KillTimer(hwnd, LOADING_TIMER);
@@ -5323,26 +5362,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
-    // A detached window is shown at its drop position after its tab is attached.
-    if source.is_none() {
-        let state = app.prefs.borrow().window_state;
-        let hwnd = app.window.handle.hwnd().unwrap() as isize;
-        if !state.is_some_and(|state| state.show(hwnd)) {
-            app.window.set_visible(true);
-        }
-        app.address.set_focus();
-    }
+    // Keep the newly created window hidden until startup/session restore finishes
+    // so reveal_window_cleanly() can show it in a single flicker-free frame.
+    let _ = source;
     unsafe {
-        use windows_sys::Win32::Graphics::Gdi::*;
         theme::arm_animation(app.window.handle.hwnd().unwrap() as _);
-        RedrawWindow(
-            app.window.handle.hwnd().unwrap() as _,
-            ptr::null(),
-            0,
-            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-        );
+        scrollbar::install(app.canvas.handle.hwnd().unwrap() as isize, theme::current().panel);
     }
-    unsafe { scrollbar::install(app.canvas.handle.hwnd().unwrap() as isize, theme::current().panel); }
     if private_window() {
         app.window.set_text(&format!("Private window — {}", browser_name()));
     }
@@ -5357,6 +5383,44 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
         addon_search_clip,
         drop_registration,
     })
+}
+
+fn reveal_window_cleanly(app: &Browser, placement: Option<window_state::WindowState>) {
+    use windows_sys::Win32::Graphics::{
+        Dwm::{DwmFlush, DwmSetWindowAttribute},
+        Gdi::*,
+    };
+    const DWMWA_CLOAK: u32 = 13;
+    let hwnd = app.window.handle.hwnd().unwrap() as isize;
+    unsafe {
+        let cloak: i32 = 1;
+        let cloaked = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&cloak as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) == 0;
+        if !placement.is_some_and(|state| state.show(hwnd)) {
+            app.window.set_visible(true);
+        }
+        app.resize();
+        RedrawWindow(
+            hwnd,
+            ptr::null(),
+            0,
+            RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        if cloaked {
+            let _ = DwmFlush();
+            let uncloak: i32 = 0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&uncloak as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 }
 unsafe fn paint_edit(dc: isize) -> isize {
     use windows_sys::Win32::Graphics::Gdi::*;
@@ -5429,11 +5493,13 @@ fn run() -> Result<(), nwg::NwgError> {
         Vec::new()
     });
     let restored = !saved.is_empty();
+    let mut restored_placements: Vec<Option<window_state::WindowState>> = Vec::new();
     for (index, saved) in saved.into_iter().enumerate() {
         if index != 0 {
             windows.push(create_window(Some(&windows[0].app))?);
         }
-        saved.restore(&windows[index].app);
+        let placement = saved.restore(&windows[index].app);
+        restored_placements.push(placement);
     }
     if ordinary {
         if let Some(arg) = std::env::args().skip(1)
@@ -5446,6 +5512,17 @@ fn run() -> Result<(), nwg::NwgError> {
             app.address.set_text(&arg);
             app.enter(false);
         }
+    }
+    for (index, window) in windows.iter().enumerate() {
+        let placement = restored_placements
+            .get(index)
+            .copied()
+            .flatten()
+            .or_else(|| (index == 0).then(|| window.app.prefs.borrow().window_state).flatten());
+        reveal_window_cleanly(&window.app, placement);
+    }
+    if let Some(first) = windows.first() {
+        first.app.address.set_focus();
     }
     recovery::changed();
     startup_timing::mark("message_loop");
@@ -5486,7 +5563,7 @@ fn run() -> Result<(), nwg::NwgError> {
             }) {
                 match create_window(Some(&app)) {
                     Ok(window) => {
-                        window.app.window.set_visible(true);
+                        reveal_window_cleanly(&window.app, None);
                         window.app.address.set_focus();
                         windows.push(window);
                     }

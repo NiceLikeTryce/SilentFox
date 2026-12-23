@@ -760,7 +760,8 @@ const PRIVACY_BROWSER_ARGUMENTS: &str = concat!(
     " --no-pings",
     " --disable-speech-api",
     " --disable-breakpad",
-    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback,LensStandalone,Translate",
+    " --disable-direct-composition",
+    " --disable-features=msSmartScreenProtection,OptimizationHints,AutofillServerCommunication,MediaRouter,EdgeFeedback,LensStandalone,Translate,DirectCompositionLetterboxVideoOptimization,DirectCompositionSoftwareOverlays,DirectCompositionUnlimitedOverlays,DelegatedCompositing",
 );
 
 fn build_browser_arguments(
@@ -2494,6 +2495,8 @@ mod tests {
         assert!(args.contains("--disable-domain-reliability"));
         assert!(args.contains("msSmartScreenProtection"));
         assert!(args.contains("--no-pings"));
+        assert!(args.contains("--disable-direct-composition"));
+        assert!(args.contains("DelegatedCompositing"));
         assert!(args.contains("--enable-smooth-scrolling"));
         assert!(args.contains("ForceThirdPartyCookieBlocking"));
     }
