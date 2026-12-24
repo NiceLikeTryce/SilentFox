@@ -360,6 +360,278 @@ fn load_layers(archive: &mut zip::ZipArchive<File>, theme: &Value) -> Vec<Layer>
     layers
 }
 
+#[derive(Clone, Serialize)]
+pub struct PreviewLayer {
+    pub css_image: String,
+    pub position: String,
+    pub repeat: String,
+    pub size: String,
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn is_animated_bytes(format: image::ImageFormat, bytes: &[u8]) -> bool {
+    use std::io::Cursor;
+    match format {
+        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+            .ok()
+            .and_then(|d| {
+                use image::AnimationDecoder;
+                let mut frames = d.into_frames();
+                let _ = frames.next()?;
+                Some(frames.next().is_some())
+            })
+            .unwrap_or(false),
+        image::ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+            .ok()
+            .and_then(|d| d.is_apng().ok())
+            .unwrap_or(false),
+        image::ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            .ok()
+            .map(|d| d.has_animation())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn encode_preview_asset(
+    archive: &mut zip::ZipArchive<File>,
+    asset: &Value,
+    alignment: &str,
+    tiling: &str,
+    explicit_size: &str,
+) -> Option<PreviewLayer> {
+    if let Some(obj) = asset.as_object() {
+        let (kind, val) = obj.iter().next()?;
+        let body = val.as_str()?;
+        let allowed = matches!(
+            kind.as_str(),
+            "linear-gradient"
+                | "radial-gradient"
+                | "conic-gradient"
+                | "repeating-linear-gradient"
+                | "repeating-radial-gradient"
+                | "repeating-conic-gradient"
+        );
+        if !allowed || body.len() > 2048 || body.contains([';', '"', '\'', '<', '>']) {
+            return None;
+        }
+        return Some(PreviewLayer {
+            css_image: format!("{kind}({body})"),
+            position: alignment.into(),
+            repeat: tiling.into(),
+            size: if explicit_size == "auto" {
+                "100% 100%".into()
+            } else {
+                explicit_size.into()
+            },
+        });
+    }
+
+    let path = asset.as_str()?;
+    let entry = archive.by_name(path.trim_start_matches('/')).ok()?;
+    const MAX_PREVIEW_ASSET: u64 = 4 << 20;
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_PREVIEW_ASSET + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PREVIEW_ASSET {
+        return None;
+    }
+
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        if bytes.len() > 512 << 10 {
+            return None;
+        }
+        let b64 = base64_encode(&bytes);
+        return Some(PreviewLayer {
+            css_image: format!("url('data:image/svg+xml;base64,{b64}')"),
+            position: alignment.into(),
+            repeat: tiling.into(),
+            size: if explicit_size == "auto" {
+                "auto 100%".into()
+            } else {
+                explicit_size.into()
+            },
+        });
+    }
+
+    let format = image::guess_format(&bytes).ok()?;
+    let animated = is_animated_bytes(format, &bytes);
+    let (mut w, mut h) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .into_dimensions()
+        .unwrap_or((0, 0));
+
+    let (mime, final_bytes): (&str, Vec<u8>) = if animated {
+        if bytes.len() > (2 << 20) {
+            return None;
+        }
+        let mime = match format {
+            image::ImageFormat::Gif => "image/gif",
+            image::ImageFormat::WebP => "image/webp",
+            _ => "image/png",
+        };
+        (mime, bytes)
+    } else if h > 220 || w > 1800 || bytes.len() > 180_000 {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+        let mut lim = image::Limits::default();
+        lim.max_image_width = Some(10000);
+        lim.max_image_height = Some(4096);
+        lim.max_alloc = Some(64 << 20);
+        reader.limits(lim);
+        let img = reader.decode().ok()?;
+        let scale = (200.0_f32 / img.height().max(1) as f32)
+            .min(1600.0_f32 / img.width().max(1) as f32)
+            .min(1.0);
+        let nw = ((img.width() as f32 * scale).round() as u32).max(1);
+        let nh = ((img.height() as f32 * scale).round() as u32).max(1);
+        let resized = if nw < img.width() || nh < img.height() {
+            img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        w = resized.width();
+        h = resized.height();
+        let mut out = Vec::new();
+        if format == image::ImageFormat::Jpeg {
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+            enc.encode_image(&resized.to_rgb8()).ok()?;
+            ("image/jpeg", out)
+        } else {
+            resized
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .ok()?;
+            ("image/png", out)
+        }
+    } else {
+        let mime = match format {
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::Gif => "image/gif",
+            image::ImageFormat::WebP => "image/webp",
+            _ => "image/png",
+        };
+        (mime, bytes)
+    };
+
+    let size = if explicit_size != "auto" {
+        explicit_size.to_owned()
+    } else if h > 104 {
+        "auto 100%".to_owned()
+    } else if w > 0 {
+        "auto".to_owned()
+    } else {
+        "auto 100%".to_owned()
+    };
+
+    let b64 = base64_encode(&final_bytes);
+    Some(PreviewLayer {
+        css_image: format!("url('data:{mime};base64,{b64}')"),
+        position: alignment.into(),
+        repeat: tiling.into(),
+        size,
+    })
+}
+
+pub fn preview_layers(archive_key: &str, dark: bool) -> Vec<PreviewLayer> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    if archive_key.len() != 64 || !archive_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Vec<PreviewLayer>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = (archive_key.to_owned(), dark);
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let layers = (|| -> Option<Vec<PreviewLayer>> {
+        let dir = theme_directory().ok()?;
+        let file = File::open(dir.join(format!("{archive_key}.xpi"))).ok()?;
+        let mut archive = zip::ZipArchive::new(file).ok()?;
+        let manifest = read_manifest(&mut archive).ok()?;
+        let theme = if dark && manifest["dark_theme"].is_object() {
+            &manifest["dark_theme"]
+        } else {
+            &manifest["theme"]
+        };
+        let images = &theme["images"];
+        let properties = &theme["properties"];
+        let mut out = Vec::new();
+
+        // CSS stacks first background on top, matching Firefox where theme_frame sits above additional_backgrounds.
+        let frame_asset = if !images["theme_frame"].is_null() {
+            Some(&images["theme_frame"])
+        } else if !images["headerURL"].is_null() {
+            Some(&images["headerURL"])
+        } else {
+            None
+        };
+        if let Some(asset) = frame_asset {
+            if let Some(layer) =
+                encode_preview_asset(&mut archive, asset, "right top", "no-repeat", "auto")
+            {
+                out.push(layer);
+            }
+        }
+        if let Some(backgrounds) = images["additional_backgrounds"].as_array() {
+            let prop = |key: &str, index: usize, default: &'static str| {
+                properties[key]
+                    .as_array()
+                    .filter(|values| !values.is_empty())
+                    .and_then(|values| values[index % values.len()].as_str())
+                    .unwrap_or(default)
+            };
+            for (index, asset) in backgrounds.iter().take(6).enumerate() {
+                if let Some(layer) = encode_preview_asset(
+                    &mut archive,
+                    asset,
+                    prop("additional_backgrounds_alignment", index, "right top"),
+                    prop("additional_backgrounds_tiling", index, "no-repeat"),
+                    prop("additional_backgrounds_size", index, "auto"),
+                ) {
+                    out.push(layer);
+                }
+            }
+        }
+        Some(out)
+    })()
+    .unwrap_or_default();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, layers.clone());
+    }
+    layers
+}
+
 pub const ARTWORK_TIMER: usize = 0xC072;
 const TOOLBAR_BOTTOM: windows_sys::core::PCWSTR = windows_sys::w!("SilentFoxThemeToolbarBottom");
 

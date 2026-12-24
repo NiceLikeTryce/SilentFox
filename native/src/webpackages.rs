@@ -156,40 +156,36 @@ impl OptionsPage {
         .then_some(url)
     }
 }
-pub fn options_page(row: &Entry) -> Option<OptionsPage> {
+fn extension_dir_and_id(row: &Entry) -> Option<(PathBuf, Option<String>)> {
+    let store = store().ok()?;
+    if row.key == "web:ubo" {
+        return Some((store.with_file_name("uBlock0.chromium"), None));
+    }
+    let id = row.key.strip_prefix("engine:").filter(|s| id_ok(s))?;
+    let r: Installed =
+        serde_json::from_reader(File::open(store.join(format!("{id}.json"))).ok()?).ok()?;
+    if r.id != id
+        || !r.folder.starts_with("addon-")
+        || !r
+            .folder
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some((store.join(r.folder), Some(id.to_owned())))
+}
+
+fn resolve_manifest_page(row: &Entry, keys: &[&str]) -> Option<OptionsPage> {
     if !row.enabled {
         return None;
     }
-    let store = store().ok()?;
-    let (dir, runtime_id) = if row.key == "web:ubo" {
-        (store.with_file_name("uBlock0.chromium"), None)
-    } else {
-        let id = row.key.strip_prefix("engine:").filter(|s| id_ok(s))?;
-        let r: Installed =
-            serde_json::from_reader(File::open(store.join(format!("{id}.json"))).ok()?).ok()?;
-        if r.id != id
-            || !r.enabled
-            || !r.folder.starts_with("addon-")
-            || !r
-                .folder
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return None;
-        }
-        (store.join(r.folder), Some(id.to_owned()))
-    };
+    let (dir, runtime_id) = extension_dir_and_id(row)?;
     let manifest: Value =
         serde_json::from_reader(File::open(dir.join("manifest.json")).ok()?).ok()?;
     let base = Url::from_directory_path(&dir).ok()?;
     let root = dir.canonicalize().ok()?;
-    for key in [
-        "/options_ui/page",
-        "/options_page",
-        "/action/default_popup",
-        "/browser_action/default_popup",
-        "/page_action/default_popup",
-    ] {
+    for key in keys {
         let Some(res) = manifest.pointer(key).and_then(Value::as_str) else {
             continue;
         };
@@ -211,6 +207,124 @@ pub fn options_page(row: &Entry) -> Option<OptionsPage> {
         }
     }
     None
+}
+
+pub fn options_page(row: &Entry) -> Option<OptionsPage> {
+    resolve_manifest_page(
+        row,
+        &[
+            "/options_ui/page",
+            "/options_page",
+            "/action/default_popup",
+            "/browser_action/default_popup",
+            "/page_action/default_popup",
+        ],
+    )
+}
+
+pub fn popup_page(row: &Entry) -> Option<OptionsPage> {
+    resolve_manifest_page(
+        row,
+        &[
+            "/action/default_popup",
+            "/browser_action/default_popup",
+            "/page_action/default_popup",
+            "/options_ui/page",
+            "/options_page",
+        ],
+    )
+}
+
+pub fn icon_bitmap(row: &Entry) -> Option<crate::home_page::Bitmap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<crate::home_page::Bitmap>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&row.key) {
+            return hit.clone();
+        }
+    }
+
+    let decoded = (|| -> Option<crate::home_page::Bitmap> {
+        let (dir, _) = extension_dir_and_id(row)?;
+        let manifest: Value =
+            serde_json::from_reader(File::open(dir.join("manifest.json")).ok()?).ok()?;
+        let root = dir.canonicalize().ok()?;
+        let base = Url::from_directory_path(&dir).ok()?;
+
+        let mut candidates: Vec<(u32, String)> = Vec::new();
+        for ptr in [
+            "/action/default_icon",
+            "/browser_action/default_icon",
+            "/page_action/default_icon",
+            "/icons",
+        ] {
+            let Some(val) = manifest.pointer(ptr) else {
+                continue;
+            };
+            if let Some(s) = val.as_str() {
+                candidates.push((48, s.to_owned()));
+            } else if let Some(map) = val.as_object() {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        let sz = k.parse::<u32>().unwrap_or(32);
+                        candidates.push((sz, s.to_owned()));
+                    }
+                }
+            }
+        }
+        // Prefer 48/64/32/128 icons closest to 48px
+        candidates.sort_by_key(|(sz, _)| {
+            if *sz >= 32 && *sz <= 128 {
+                (*sz as i32 - 48).abs()
+            } else {
+                1000 + (*sz as i32 - 48).abs()
+            }
+        });
+
+        for (_, raw_path) in candidates {
+            let rel = raw_path.strip_prefix('/').unwrap_or(&raw_path);
+            if rel.is_empty() || rel.contains([':', '\\']) {
+                continue;
+            }
+            let Some(path) = base
+                .join(rel)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .and_then(|p| p.canonicalize().ok())
+                .filter(|p| p.starts_with(&root) && p.is_file())
+            else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.len() > 2 << 20 {
+                continue;
+            }
+            if rel.to_ascii_lowercase().ends_with(".svg") {
+                if let Some(rgba) = crate::theme_artwork::svg_icon(&bytes, 48) {
+                    return Some(crate::home_page::Bitmap::from_rgba(rgba));
+                }
+            } else if let Ok(img) = image::load_from_memory(&bytes) {
+                let img = if img.width().max(img.height()) > 64 {
+                    img.resize(64, 64, image::imageops::FilterType::Lanczos3)
+                } else {
+                    img
+                };
+                return Some(crate::home_page::Bitmap::from_rgba(img.into_rgba8()));
+            }
+        }
+        None
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(row.key.clone(), decoded.clone());
+    }
+    decoded
 }
 pub const UBO: &str = "uBlock0@raymondhill.net";
 const HIDE_SHORTS: &str = "{88ebde3a-4581-4c6b-8019-2a05a9e3e938}";

@@ -21,6 +21,8 @@ pub struct Prefs {
     pub bookmarks_bar_mode: usize, // 0 = Always Show, 1 = Never Show, 2 = Only Show on New Tab
     pub show_home_button: bool,
     pub show_extensions_button: bool,
+    pub auto_hide_downloads_button: bool,
+    pub always_open_downloads_panel: bool,
     pub toolbar_folders: Vec<String>,
     pub search: usize,
     pub zoom: usize,
@@ -60,7 +62,21 @@ pub struct Prefs {
     pub clear_on_close_cache: bool,
     pub clear_on_close_downloads: bool,
     pub history_retention: usize, // 0 = Forever, 1 = 30d, 2 = 90d, 3 = 180d, 4 = 1y
+    // Sleeping Tabs, Updates, Downloads & Firefox-parity preferences
+    pub sleep_tabs: bool,
+    pub sleep_tabs_minutes: u32,
+    pub auto_check_updates: bool,
+    pub downloads_dir: Option<String>,
+    pub ask_download_location: bool,
+    pub smooth_scroll: bool,
+    pub warn_close_multiple_tabs: bool,
+    pub open_links_in_tabs: bool,
+    pub send_dnt: bool,
+    pub private_addons: Vec<String>,
+    pub pinned_extensions: Vec<String>,
+    pub extension_order: Vec<String>,
 }
+pub const MAX_PINNED_EXTENSIONS: usize = 3;
 pub const ZOOMS: [u32; 9] = [67, 80, 90, 100, 110, 125, 150, 175, 200];
 // Positions are stored in silentfox-settings.json. Append new providers to preserve saved choices.
 const ENGINES: [(&str, &str, &str); 4] = [
@@ -83,6 +99,8 @@ impl Default for Prefs {
             bookmarks_bar_mode: 0,
             show_home_button: true,
             show_extensions_button: true,
+            auto_hide_downloads_button: true,
+            always_open_downloads_panel: true,
             toolbar_folders: Vec::new(),
             search: 0,
             zoom: 3,
@@ -120,6 +138,18 @@ impl Default for Prefs {
             clear_on_close_cache: true,
             clear_on_close_downloads: false,
             history_retention: 0,
+            sleep_tabs: true,
+            sleep_tabs_minutes: 15,
+            auto_check_updates: true,
+            downloads_dir: None,
+            ask_download_location: false,
+            smooth_scroll: true,
+            warn_close_multiple_tabs: false,
+            open_links_in_tabs: true,
+            send_dnt: true,
+            private_addons: vec!["web:ubo".into()],
+            pinned_extensions: Vec::new(),
+            extension_order: Vec::new(),
             shortcuts: [
                 ("YouTube", "https://www.youtube.com/"),
                 ("Mozilla", "https://www.mozilla.org/"),
@@ -146,6 +176,66 @@ impl Prefs {
     pub fn set_bookmarks_bar_mode(&mut self, mode: usize) {
         self.bookmarks_bar_mode = mode.min(2);
         self.bookmarks_bar = self.bookmarks_bar_mode != 1;
+    }
+    pub fn is_extension_pinned(&self, key: &str) -> bool {
+        self.pinned_extensions.iter().any(|k| k == key)
+    }
+    pub fn toggle_pin_extension(&mut self, key: &str) -> Result<bool, &'static str> {
+        if let Some(pos) = self.pinned_extensions.iter().position(|k| k == key) {
+            self.pinned_extensions.remove(pos);
+            return Ok(false);
+        }
+        if self.pinned_extensions.len() >= MAX_PINNED_EXTENSIONS {
+            return Err("You can pin up to 3 extensions to the toolbar.");
+        }
+        self.pinned_extensions.push(key.to_owned());
+        Ok(true)
+    }
+    pub fn move_extension_up(&mut self, key: &str, visible_keys: &[String]) {
+        for k in visible_keys {
+            if !self.extension_order.iter().any(|x| x == k) {
+                self.extension_order.push(k.clone());
+            }
+        }
+        if let Some(vis_pos) = visible_keys.iter().position(|k| k == key) {
+            if vis_pos == 0 {
+                return;
+            }
+            let prev_key = &visible_keys[vis_pos - 1];
+            let a = self.extension_order.iter().position(|k| k == key);
+            let b = self.extension_order.iter().position(|k| k == prev_key);
+            if let (Some(ai), Some(bi)) = (a, b) {
+                self.extension_order.swap(ai, bi);
+            }
+        }
+    }
+    pub fn move_extension_down(&mut self, key: &str, visible_keys: &[String]) {
+        for k in visible_keys {
+            if !self.extension_order.iter().any(|x| x == k) {
+                self.extension_order.push(k.clone());
+            }
+        }
+        if let Some(vis_pos) = visible_keys.iter().position(|k| k == key) {
+            if vis_pos + 1 >= visible_keys.len() {
+                return;
+            }
+            let next_key = &visible_keys[vis_pos + 1];
+            let a = self.extension_order.iter().position(|k| k == key);
+            let b = self.extension_order.iter().position(|k| k == next_key);
+            if let (Some(ai), Some(bi)) = (a, b) {
+                self.extension_order.swap(ai, bi);
+            }
+        }
+    }
+    pub fn ordered_extension_indices(&self, rows: &[crate::packages::Entry]) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..rows.len()).collect();
+        indices.sort_by_key(|&i| {
+            self.extension_order
+                .iter()
+                .position(|k| k == &rows[i].key)
+                .unwrap_or(usize::MAX)
+        });
+        indices
     }
     pub fn load(dir: &Path) -> io::Result<Self> {
         match fs::read(dir.join("silentfox-settings.json")) {

@@ -35,3 +35,6 @@
 /session.lock
 /start.html
 /*.exe
+/*.exe.prev
+/silentfox-privacy-stats.json
+/NUL

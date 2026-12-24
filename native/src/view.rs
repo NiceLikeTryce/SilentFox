@@ -28,6 +28,57 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[inline]
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+struct LoadingLayout {
+    logo: RECT,
+    bar_x: f32,
+    bar_y: f32,
+    bar_w: f32,
+    bar_h: f32,
+}
+
+impl LoadingLayout {
+    fn compute(client: RECT, scale: f32) -> Self {
+        let cx = client.right as f32 * 0.5;
+        let cy = client.bottom as f32 * 0.5;
+        let logo_side = (52.0 * scale).round() as i32;
+        let gap = 24.0 * scale;
+        let bar_w = 168.0 * scale;
+        let bar_h = 4.0 * scale;
+        let total_h = logo_side as f32 + gap + bar_h;
+        let top = (cy - total_h * 0.5 - 4.0 * scale).round() as i32;
+        let left = (cx - logo_side as f32 * 0.5).round() as i32;
+        Self {
+            logo: RECT {
+                left,
+                top,
+                right: left + logo_side,
+                bottom: top + logo_side,
+            },
+            bar_x: cx - bar_w * 0.5,
+            bar_y: (top + logo_side) as f32 + gap,
+            bar_w,
+            bar_h,
+        }
+    }
+
+    fn bar_bounds(&self, client: RECT, scale: f32) -> RECT {
+        let pad = (6.0 * scale).ceil() as i32;
+        let max_x = client.right.max(0);
+        let max_y = client.bottom.max(0);
+        RECT {
+            left: (self.bar_x.floor() as i32 - pad).clamp(0, max_x),
+            top: (self.bar_y.floor() as i32 - pad).clamp(0, max_y),
+            right: ((self.bar_x + self.bar_w).ceil() as i32 + pad).clamp(0, max_x),
+            bottom: ((self.bar_y + self.bar_h).ceil() as i32 + pad).clamp(0, max_y),
+        }
+    }
+}
+
 unsafe fn create_pill_path(x: f32, y: f32, width: f32, height: f32) -> *mut GpPath {
     let d = height.min(width);
     let mut path = ptr::null_mut();
@@ -40,103 +91,17 @@ unsafe fn create_pill_path(x: f32, y: f32, width: f32, height: f32) -> *mut GpPa
     path
 }
 
-unsafe fn fill_circle(graphics: *mut GpGraphics, cx: f32, cy: f32, radius: f32, color: u32, alpha: u8) {
-    if radius <= 0.0 || alpha == 0 {
-        return;
-    }
-    let mut brush = ptr::null_mut();
-    if GdipCreateSolidFill(argb(color, alpha), &mut brush) == 0 {
-        GdipFillEllipse(
-            graphics,
-            brush.cast(),
-            cx - radius,
-            cy - radius,
-            radius * 2.0,
-            radius * 2.0,
-        );
-        GdipDeleteBrush(brush.cast());
-    }
-}
-
-unsafe fn stroke_arc(
-    graphics: *mut GpGraphics,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    stroke_width: f32,
-    start_deg: f32,
-    sweep_deg: f32,
-    color: u32,
-    alpha: u8,
-) {
-    if radius <= 0.0 || alpha == 0 {
-        return;
-    }
-    let mut pen = ptr::null_mut();
-    if GdipCreatePen1(argb(color, alpha), stroke_width, UnitPixel, &mut pen) == 0 {
-        GdipSetPenStartCap(pen, LineCapRound);
-        GdipSetPenEndCap(pen, LineCapRound);
-        GdipDrawArc(
-            graphics,
-            pen,
-            cx - radius,
-            cy - radius,
-            radius * 2.0,
-            radius * 2.0,
-            start_deg,
-            sweep_deg,
-        );
-        GdipDeletePen(pen);
-    }
-}
-
-unsafe fn stroke_circle(
-    graphics: *mut GpGraphics,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    stroke_width: f32,
-    color: u32,
-    alpha: u8,
-) {
-    if radius <= 0.0 || alpha == 0 {
-        return;
-    }
-    let mut pen = ptr::null_mut();
-    if GdipCreatePen1(argb(color, alpha), stroke_width, UnitPixel, &mut pen) == 0 {
-        GdipDrawEllipse(
-            graphics,
-            pen,
-            cx - radius,
-            cy - radius,
-            radius * 2.0,
-            radius * 2.0,
-        );
-        GdipDeletePen(pen);
-    }
-}
-
 pub unsafe fn loading_area(hwnd: HWND) -> RECT {
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
     let scale = scale_for_window();
-    let half_w = (220.0 * scale).round() as i32;
-    let half_h = (165.0 * scale).round() as i32;
-    let cx = client.right / 2;
-    let cy = client.bottom / 2;
-    RECT {
-        left: (cx - half_w).max(0),
-        top: (cy - half_h).max(0),
-        right: (cx + half_w).min(client.right),
-        bottom: (cy + half_h).min(client.bottom),
-    }
+    LoadingLayout::compute(client, scale).bar_bounds(client, scale)
 }
 
 pub struct View {
     pub page: Page,
     pub offset: i32,
     regular: HFONT,
-    title_font: HFONT,
     logo: Option<Bitmap>,
 }
 
@@ -169,7 +134,6 @@ impl View {
             page: Page::message("Enter an HTTPS address to browse."),
             offset: 0,
             regular: create_ui_font((-17.0 * scale).round() as i32, 400),
-            title_font: create_ui_font((-16.5 * scale).round() as i32, 600),
             logo: Bitmap::silentfox_logo(),
         }
     }
@@ -190,7 +154,6 @@ impl View {
         dirty: RECT,
         palette: theme::Palette,
         elapsed_ms: u64,
-        target_host: Option<&str>,
     ) {
         unsafe {
             let mut client: RECT = zeroed();
@@ -203,7 +166,7 @@ impl View {
             chrome::buffered(dc, paint_rect, |buf| {
                 chrome::fill(buf, &paint_rect, palette.panel);
                 if self.page.loading {
-                    self.paint_loading_scene(buf, client, palette, elapsed_ms, target_host);
+                    self.paint_loading_scene(buf, client, paint_rect, palette, elapsed_ms);
                 } else if !self.page.message.is_empty() {
                     SetBkMode(buf, TRANSPARENT as i32);
                     let old = SelectObject(buf, self.regular);
@@ -232,218 +195,59 @@ impl View {
         &self,
         dc: HDC,
         client: RECT,
+        paint_rect: RECT,
         palette: theme::Palette,
         elapsed_ms: u64,
-        target_host: Option<&str>,
     ) {
         let scale = scale_for_window();
-        let animated = crate::motion::enabled();
-        let t = if animated {
-            elapsed_ms as f32 / 1000.0
-        } else {
-            0.85
-        };
+        let layout = LoadingLayout::compute(client, scale);
 
-        let cx = client.right as f32 * 0.5;
-        let cy = client.bottom as f32 * 0.5;
-        let ring_cy = cy - 34.0 * scale;
-        let ring_r = 42.0 * scale;
-
-        let accent = palette.accent;
-        let bright_accent = theme::mix(accent, 0x00ff_ffff, 52);
-        let medallion_fill = theme::mix(palette.panel, palette.panel_ink, 5);
-
-        let mut graphics = ptr::null_mut();
-        if GdipCreateFromHDC(dc, &mut graphics) == 0 {
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
-
-            // 1. Soft ambient breathing aura behind the emblem
-            let breath = 0.76 + 0.24 * (t * 2.1).sin();
-            for (radius_mul, base_alpha) in [
-                (2.25_f32, 6.0_f32),
-                (1.82, 10.0),
-                (1.45, 14.0),
-                (1.16, 19.0),
-                (0.92, 24.0),
-            ] {
-                let alpha = (base_alpha * breath).round().clamp(1.0, 255.0) as u8;
-                fill_circle(graphics, cx, ring_cy, ring_r * radius_mul, accent, alpha);
+        if rects_intersect(paint_rect, layout.logo) {
+            if let Some(logo) = &self.logo {
+                logo.paint(dc, layout.logo, false);
             }
-
-            // 2. Subtle elevated medallion cushion behind the SilentFox emblem
-            fill_circle(graphics, cx, ring_cy, ring_r - 5.5 * scale, medallion_fill, 245);
-            stroke_circle(
-                graphics,
-                cx,
-                ring_cy,
-                ring_r - 5.5 * scale,
-                1.0 * scale,
-                palette.panel_ink,
-                22,
-            );
-
-            // 3. Hairline precision track circle
-            stroke_circle(graphics, cx, ring_cy, ring_r, 1.5 * scale, palette.panel_ink, 24);
-
-            // 4. Smooth variable-sweep orbital accent arc with luminous glow trail & bright tip
-            let wave = 0.5 - 0.5 * (t * 2.45).cos();
-            let sweep = 52.0 + 168.0 * wave;
-            let start = (t * 230.0 - sweep * 0.32) % 360.0;
-
-            stroke_arc(
-                graphics,
-                cx,
-                ring_cy,
-                ring_r,
-                7.0 * scale,
-                start,
-                sweep,
-                accent,
-                42,
-            );
-            stroke_arc(
-                graphics,
-                cx,
-                ring_cy,
-                ring_r,
-                2.7 * scale,
-                start,
-                sweep,
-                accent,
-                245,
-            );
-            let tip_sweep = (sweep * 0.22).clamp(14.0, 34.0);
-            let tip_start = (start + sweep - tip_sweep) % 360.0;
-            stroke_arc(
-                graphics,
-                cx,
-                ring_cy,
-                ring_r,
-                2.7 * scale,
-                tip_start,
-                tip_sweep,
-                bright_accent,
-                235,
-            );
-
-            GdipDeleteGraphics(graphics);
         }
 
-        // 5. Crisp centered SilentFox fox emblem inside the orbital ring
-        if let Some(logo) = &self.logo {
-            let side = (38.0 * scale).round() as i32;
-            let left = (cx - side as f32 * 0.5).round() as i32;
-            let top = (ring_cy - side as f32 * 0.5).round() as i32;
-            logo.paint(
-                dc,
-                RECT {
-                    left,
-                    top,
-                    right: left + side,
-                    bottom: top + side,
-                },
-                false,
-            );
+        if !rects_intersect(paint_rect, layout.bar_bounds(client, scale)) {
+            return;
         }
 
-        // 6. Clean site title (e.g., "youtube.com" or "SilentFox")
-        let headline = target_host
-            .map(str::trim)
-            .filter(|host| !host.is_empty())
-            .unwrap_or("SilentFox");
-        let title_y = (ring_cy + ring_r + 22.0 * scale).round() as i32;
-        SetBkMode(dc, TRANSPARENT as i32);
-        let old_font = SelectObject(dc, self.title_font);
-        SetTextColor(dc, palette.panel_ink);
-        let mut title_wide: Vec<u16> = headline.encode_utf16().collect();
-        let mut title_rect = RECT {
-            left: (cx - 190.0 * scale).round() as i32,
-            top: title_y,
-            right: (cx + 190.0 * scale).round() as i32,
-            bottom: title_y + (26.0 * scale).round() as i32,
-        };
-        DrawTextW(
-            dc,
-            title_wide.as_mut_ptr(),
-            title_wide.len() as i32,
-            &mut title_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        SelectObject(dc, old_font);
-
-        // 7. Sleek indeterminate shimmer progress pill bar + three centered wave-pulsing dots
-        let bar_w = 164.0 * scale;
-        let bar_h = 3.6 * scale;
-        let bar_x = cx - bar_w * 0.5;
-        let bar_y = title_y as f32 + 34.0 * scale;
-        let dot_gap = 8.5 * scale;
-        let dot_r = 2.2 * scale;
-        let dots_base_x = cx - dot_gap;
-        let dots_cy = bar_y + 20.0 * scale;
-
+        let animated = crate::motion::enabled();
         let mut graphics = ptr::null_mut();
         if GdipCreateFromHDC(dc, &mut graphics) == 0 {
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
 
-            let track = create_pill_path(bar_x, bar_y, bar_w, bar_h);
+            let track = create_pill_path(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h);
             if !track.is_null() {
                 let mut track_brush = ptr::null_mut();
-                if GdipCreateSolidFill(argb(palette.panel_ink, 24), &mut track_brush) == 0 {
+                if GdipCreateSolidFill(argb(palette.panel_ink, 22), &mut track_brush) == 0 {
                     GdipFillPath(graphics, track_brush.cast(), track);
                     GdipDeleteBrush(track_brush.cast());
                 }
 
-                // Clip glowing comet pill strictly inside the rounded track
                 if GdipSetClipPath(graphics, track, CombineModeReplace) == 0 {
-                    let phase = if animated { (t / 1.45) % 1.0 } else { 0.42 };
-                    let eased = smoothstep(0.0, 1.0, phase);
-                    let comet_w = 58.0 * scale;
-                    let comet_x = bar_x - comet_w + (bar_w + comet_w) * eased;
-                    let comet = create_pill_path(comet_x, bar_y, comet_w, bar_h);
-                    if !comet.is_null() {
-                        let mut comet_brush = ptr::null_mut();
-                        if GdipCreateSolidFill(argb(accent, 235), &mut comet_brush) == 0 {
-                            GdipFillPath(graphics, comet_brush.cast(), comet);
-                            GdipDeleteBrush(comet_brush.cast());
+                    let pill_w = 56.0 * scale;
+                    let pill_x = if animated {
+                        let t = elapsed_ms as f32 / 1000.0;
+                        let phase = ((t / 1.55) + 0.14) % 1.0;
+                        let eased = smoothstep(0.0, 1.0, phase);
+                        layout.bar_x - pill_w + (layout.bar_w + pill_w) * eased
+                    } else {
+                        layout.bar_x + (layout.bar_w - pill_w) * 0.5
+                    };
+                    let pill = create_pill_path(pill_x, layout.bar_y, pill_w, layout.bar_h);
+                    if !pill.is_null() {
+                        let mut pill_brush = ptr::null_mut();
+                        if GdipCreateSolidFill(argb(palette.accent, 225), &mut pill_brush) == 0 {
+                            GdipFillPath(graphics, pill_brush.cast(), pill);
+                            GdipDeleteBrush(pill_brush.cast());
                         }
-                        GdipDeletePath(comet);
-                    }
-                    let core_w = 24.0 * scale;
-                    let core_x = comet_x + (comet_w - core_w) * 0.62;
-                    let core = create_pill_path(core_x, bar_y, core_w, bar_h);
-                    if !core.is_null() {
-                        let mut core_brush = ptr::null_mut();
-                        if GdipCreateSolidFill(argb(bright_accent, 195), &mut core_brush) == 0 {
-                            GdipFillPath(graphics, core_brush.cast(), core);
-                            GdipDeleteBrush(core_brush.cast());
-                        }
-                        GdipDeletePath(core);
+                        GdipDeletePath(pill);
                     }
                     GdipResetClip(graphics);
                 }
                 GdipDeletePath(track);
-            }
-
-            for i in 0..3 {
-                let pulse = if animated {
-                    0.5 + 0.5 * (t * 4.4 - i as f32 * 0.95).sin()
-                } else {
-                    0.6
-                };
-                let dot_color = theme::mix(palette.tab_ink, bright_accent, (pulse * 72.0).round() as u32);
-                let dot_alpha = (70.0 + 170.0 * pulse).round().clamp(1.0, 255.0) as u8;
-                let dot_scale = 0.85 + 0.25 * pulse;
-                fill_circle(
-                    graphics,
-                    dots_base_x + i as f32 * dot_gap,
-                    dots_cy,
-                    dot_r * dot_scale,
-                    dot_color,
-                    dot_alpha,
-                );
             }
 
             GdipDeleteGraphics(graphics);
@@ -454,10 +258,8 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.regular, self.title_font] {
-                if font != 0 {
-                    DeleteObject(font);
-                }
+            if self.regular != 0 {
+                DeleteObject(self.regular);
             }
         }
     }

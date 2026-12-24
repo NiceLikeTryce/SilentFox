@@ -82,22 +82,31 @@ impl Browser {
                 (11, "Open in New Tab".into(), !self.busy.get()),
                 (12, "Open in New Window".into(), true),
                 (16, "Open in New Private Window".into(), true),
-                (13, "Copy Link".into(), true),
+                (0, String::new(), false),
                 (14, "Edit Bookmark…".into(), true),
                 (15, "Delete Bookmark".into(), true),
+                (0, String::new(), false),
+                (13, "Copy".into(), true),
                 (0, String::new(), false),
             ]);
         }
         if let Some(ref fname) = folder {
-            let has_items = self
+            let folder_count = self
                 .saved
                 .borrow()
                 .iter()
-                .any(|item| item.toolbar_folder() == Some(fname.as_str()));
+                .filter(|item| item.toolbar_folder() == Some(fname.as_str()))
+                .count();
             items.extend([
-                (17, "Open All in Tabs".into(), !self.busy.get() && has_items),
-                (18, "Rename Folder…".into(), true),
+                (
+                    17,
+                    "Open All Bookmarks".into(),
+                    !self.busy.get() && folder_count > 0,
+                ),
+                (0, String::new(), false),
+                (18, "Edit Folder…".into(), true),
                 (19, "Delete Folder".into(), true),
+                (20, "Sort By Name".into(), folder_count > 1),
                 (0, String::new(), false),
             ]);
         }
@@ -110,29 +119,18 @@ impl Browser {
             }
         };
         items.extend([
-            (
-                1,
-                if folder.is_some() {
-                    "Add Bookmark Here…"
-                } else {
-                    "Add Bookmark…"
-                }
-                .into(),
-                true,
-            ),
+            (1, "Add Bookmark…".into(), true),
             (2, "Add Folder…".into(), true),
             (
                 3,
-                "Bookmark This Tab…".into(),
+                "Bookmark Current Tab…".into(),
                 !self.history.borrow().is_empty(),
             ),
-            (0, String::new(), false),
-            (4, "Manage Bookmarks…".into(), true),
-            (5, "Import Bookmarks…".into(), true),
             (0, String::new(), false),
             (901, mark_mode(0, "Always Show"), true),
             (902, mark_mode(1, "Never Show"), true),
             (903, mark_mode(2, "Only Show on New Tab"), true),
+            (4, "Manage Bookmarks".into(), true),
             (0, String::new(), false),
             (904, "Customize Toolbar…".into(), true),
         ]);
@@ -141,7 +139,6 @@ impl Browser {
             2 => self.add_toolbar_folder(),
             3 => self.toggle_bookmark(),
             4 => self.library(false),
-            5 => self.import_bookmarks(),
             901 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(0)),
             902 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(1)),
             903 => self.edit_pref(|prefs| prefs.set_bookmarks_bar_mode(2)),
@@ -159,6 +156,11 @@ impl Browser {
             19 => {
                 if let Some(name) = folder {
                     self.delete_toolbar_folder(&name);
+                }
+            }
+            20 => {
+                if let Some(name) = folder {
+                    self.sort_toolbar_folder(&name);
                 }
             }
             choice => {
@@ -374,13 +376,14 @@ impl Browser {
             .map(|(index, item)| (index + 2, self.home_data.cached_icon(&item.url)))
             .collect();
         let mut menu_items = items;
-        if !menu_items.is_empty() {
-            menu_items.push((0, String::new(), false));
+        if menu_items.is_empty() {
+            menu_items.push((9999, "(Empty)".into(), false));
         }
-        if bookmarks.len() > 1 {
+        menu_items.push((0, String::new(), false));
+        if !bookmarks.is_empty() {
             menu_items.push((10000, "Open All in Tabs".into(), !self.busy.get()));
         }
-        menu_items.push((1, "Add Bookmark Here…".into(), true));
+        menu_items.push((1, "Add Bookmark…".into(), true));
         let (choice, middle) = unsafe {
             chrome::menu_with_icons(
                 anchor,
@@ -474,6 +477,15 @@ impl Browser {
             }
             Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
             _ => {}
+        }
+    }
+
+    fn sort_toolbar_folder(&self, name: &str) {
+        match std::env::current_exe()
+            .and_then(|exe| bookmarks::sort_toolbar_folder(exe.parent().unwrap(), name))
+        {
+            Ok(saved) => self.refresh_toolbar_bookmarks(saved),
+            Err(error) => dialogs::info(&self.window, "Bookmarks", &error.to_string()),
         }
     }
 

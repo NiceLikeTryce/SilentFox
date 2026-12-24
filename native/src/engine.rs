@@ -73,12 +73,14 @@ pub enum Event {
     ),
     OpenLink(u64, Url, bool),
     WaitForUbo(u64, Url),
+    ExtensionPopup(crate::extensions_popup::ExtPopupAction),
     OpenImage(u64, Url),
     Key(u64, crate::shortcuts::Action),
     FindMatches(u64, i32, i32),
     Download(DownloadInfo),
     RetryDownload(String),
     ShowDownloads,
+    InternalMessage(u64, String),
 }
 #[derive(Clone)]
 pub struct Events(
@@ -115,6 +117,8 @@ pub struct Tab {
     pub full_ubo: bool,
     youtube_startup_check: bool,
     pub extension_id: Option<String>,
+    internal_mode: Rc<Cell<bool>>,
+    internal_nonce: RefCell<String>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
@@ -521,6 +525,8 @@ impl Opening {
                         full_ubo: false,
                         youtube_startup_check: false,
                         extension_id: None,
+                        internal_mode: Rc::new(Cell::new(false)),
+                        internal_nonce: RefCell::new(String::new()),
                     };
                     request.finish_extension(tab, loaded)
                 })();
@@ -714,15 +720,17 @@ impl Opening {
         let middle_script = include_str!("middle-click.js").replace("__NONCE__", &nonce);
         let document_script = if tab.full_ubo {
             format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 include_str!("youtube-ubo.js"),
                 include_str!("scrollbar.js"),
+                include_str!("extension-center.js"),
             )
         } else {
             format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 include_str!("youtube-adblock.js"),
                 include_str!("scrollbar.js"),
+                include_str!("extension-center.js"),
             )
         };
         let ready = tab.clone();
@@ -891,14 +899,37 @@ impl Tab {
             let _ = s.SetIsReputationCheckingRequired(false);
         }
         let mut token = 0;
+        self.internal_nonce.replace(nonce.to_string());
         let middle_click: MiddleClickState = Rc::new(Cell::new((false, None)));
         {
             let nonce_msg = nonce.clone();
             let state_msg = middle_click.clone();
+            let internal_flag = self.internal_mode.clone();
+            let internal_events = events.clone();
             let _ = core.add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                &WebMessageReceivedEventHandler::create(Box::new(move |view, args| {
                     if let Some(args) = args {
                         let message = text(|p| args.TryGetWebMessageAsString(p));
+                        if internal_flag.get()
+                            && view.as_ref().is_some_and(|v| {
+                                let src = text(|p| v.Source(p));
+                                src.is_empty()
+                                    || src == "about:blank"
+                                    || src.starts_with("data:text/html")
+                            })
+                            && message.starts_with('{')
+                        {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) {
+                                if v["sf_internal"].as_bool() == Some(true)
+                                    && v["nonce"].as_str() == Some(nonce_msg.as_ref())
+                                {
+                                    internal_events
+                                        .borrow()
+                                        .post(Event::InternalMessage(id, message));
+                                    return Ok(());
+                                }
+                            }
+                        }
                         handle_middle_click_message(&message, &nonce_msg, &state_msg);
                     }
                     Ok(())
@@ -955,10 +986,12 @@ impl Tab {
         let present = {
             let events = events.clone();
             let startup = self.ubo_start.clone();
+            let internal_flag = self.internal_mode.clone();
             move |v: &ICoreWebView2| {
                 if first.get()
                     && startup.borrow().is_none()
-                    && !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank")
+                    && (internal_flag.get()
+                        || !matches!(text(|p| v.Source(p)).as_str(), "" | "about:blank"))
                 {
                     first.set(false);
                     events.borrow().post(Event::DocumentReady(id));
@@ -1104,6 +1137,7 @@ impl Tab {
         let last_clean_yt: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let http_navigation = self.http.clone();
         let loading = self.loading.clone();
+        let internal_starting = self.internal_mode.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let action_events = events.clone();
@@ -1111,10 +1145,15 @@ impl Tab {
                     if let Some(a) = a {
                         let mut navigation_id = 0;
                         a.NavigationId(&mut navigation_id)?;
+                        let s = text(|p| a.Uri(p));
+                        if internal_starting.get()
+                            && (s == "about:blank" || s.starts_with("data:text/html"))
+                        {
+                            return Ok(());
+                        }
                         if loading.replace(Some(navigation_id)) != Some(navigation_id) {
                             action_events.borrow().post(Event::Loading(id));
                         }
-                        let s = text(|p| a.Uri(p));
                         if startup
                             .borrow()
                             .as_ref()
@@ -1204,10 +1243,19 @@ impl Tab {
                             return Ok(());
                         }
                         if s != "about:blank"
-                            && !options_url
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|u| s.split('#').next() == Some(u.as_str()))
+                            && !options_url.borrow().as_ref().is_some_and(|u| {
+                                if s.split('#').next() == Some(u.as_str()) {
+                                    return true;
+                                }
+                                // Allow same-extension sub-pages (e.g. uBO dashboard tabs, logger, settings)
+                                if let Some(rest) = u.strip_prefix("chrome-extension://") {
+                                    if let Some(ext_id) = rest.split('/').next() {
+                                        let prefix = format!("chrome-extension://{ext_id}/");
+                                        return s.starts_with(&prefix);
+                                    }
+                                }
+                                false
+                            })
                             && dashboard
                                 .as_ref()
                                 .is_none_or(|u| s.split('#').next() != Some(u.as_str()))
@@ -1477,16 +1525,25 @@ impl Tab {
                             return Ok(());
                         }
                     }
+                    let mut blocked_host: Option<(String, bool)> = None;
                     let blocked = native_filtering
                         && address.is_some_and(|u| {
                             if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
                                 && u.host_str()
                                     .is_some_and(silentfox::tracker_block::is_blocked)
                             {
+                                blocked_host = Some((
+                                    u.host_str().unwrap_or_default().to_owned(),
+                                    true,
+                                ));
                                 return true;
                             }
                             let f = addons.borrow();
                             if f.host_blocked(&u) {
+                                blocked_host = Some((
+                                    u.host_str().unwrap_or_default().to_owned(),
+                                    false,
+                                ));
                                 return true;
                             }
                             let source = committed_source.borrow();
@@ -1508,9 +1565,20 @@ impl Tab {
                                 | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
                                 _ => "other",
                             };
-                            f.network_blocked(&u, src, kind)
+                            if f.network_blocked(&u, src, kind) {
+                                blocked_host = Some((
+                                    u.host_str().unwrap_or_default().to_owned(),
+                                    false,
+                                ));
+                                true
+                            } else {
+                                false
+                            }
                         });
                     if blocked {
+                        if let Some((host, is_tracker)) = blocked_host {
+                            crate::privacy_stats::record_block(&host, is_tracker);
+                        }
                         let denied = env.CreateWebResourceResponse(
                             None,
                             403,
@@ -1589,14 +1657,48 @@ impl Tab {
         let url = page
             .url(self.extension_id.as_deref())
             .ok_or("Extension settings unavailable.")?;
+        self.open_extension_url(&url)
+    }
+    pub fn open_extension_url(&self, url: &Url) -> Result<(), String> {
+        if url.scheme() != "chrome-extension" {
+            return Err("Invalid extension URL.".into());
+        }
+        let Some(host) = url.host_str() else {
+            return Err("Invalid extension URL.".into());
+        };
+        if host.len() != 32 || !host.bytes().all(|c| (b'a'..=b'p').contains(&c)) {
+            return Err("Invalid extension URL.".into());
+        }
         let mut allowed = url.clone();
         allowed.set_fragment(None);
         self.options_url.replace(Some(allowed.into()));
-        self.navigate(&url)
+        self.navigate(url)
+    }
+    pub fn internal_nonce(&self) -> String {
+        self.internal_nonce.borrow().clone()
+    }
+    pub fn load_internal_html(&self, html: &str, show: bool) -> Result<(), String> {
+        self.wake();
+        self.internal_mode.set(true);
+        self.http.borrow_mut().step = None;
+        self.ubo_start.borrow_mut().take();
+        self.from_popup.set(false);
+        self.presentable.set(true);
+        let outcome = result(unsafe { self.core.NavigateToString(&HSTRING::from(html)) });
+        if outcome.is_ok() {
+            self.visible(show);
+        }
+        outcome
+    }
+    pub fn post_internal_state(&self, json: &str) {
+        if self.internal_mode.get() {
+            let _ = unsafe { self.core.PostWebMessageAsString(&HSTRING::from(json)) };
+        }
     }
     pub fn navigate(&self, url: &Url) -> Result<(), String> {
         let url = canonicalize_youtube_url(url);
         self.wake();
+        self.internal_mode.set(false);
         self.http.borrow_mut().step = None;
         self.ubo_start.borrow_mut().take();
         self.from_popup.set(false);
@@ -2251,6 +2353,14 @@ impl Tab {
     }
     pub fn find_stop(&self) -> windows::core::Result<()> {
         unsafe { self.core.cast::<ICoreWebView2_28>()?.Find()?.Stop() }
+    }
+    pub fn zoom_percent(&self) -> u32 {
+        let mut factor = 1.0;
+        if unsafe { self.controller.ZoomFactor(&mut factor) }.is_ok() && factor > 0.0 {
+            (factor * 100.0).round() as u32
+        } else {
+            100
+        }
     }
     pub fn menu_action(&self, action: usize) -> windows::core::Result<()> {
         unsafe {

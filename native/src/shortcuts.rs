@@ -41,9 +41,10 @@ pub enum Action {
     HardReload,
     Home,
     DevTools,
+    Exit,
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 30] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 31] = [
     (Action::Address, "Focus the address bar", &["Ctrl+L", "Alt+D", "F6"]),
     (Action::NewTab, "New tab", &["Ctrl+T"]),
     (Action::CloseTab, "Close tab", &["Ctrl+W"]),
@@ -90,6 +91,7 @@ pub const ACTIONS: [(Action, &str, &[&str]); 30] = [
     ),
     (Action::Home, "Go to home page", &["Alt+Home"]),
     (Action::DevTools, "Web developer tools", &["F12", "Ctrl+Shift+I"]),
+    (Action::Exit, "Exit SilentFox", &["Ctrl+Shift+Q"]),
 ];
 
 const CTRL: u8 = 1;

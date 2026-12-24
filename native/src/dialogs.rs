@@ -3686,6 +3686,7 @@ pub struct ToolbarConfig {
     pub show_home: bool,
     pub show_extensions: bool,
     pub show_vpn: bool,
+    pub auto_hide_downloads: bool,
     pub bookmarks_mode: usize,
 }
 
@@ -3696,7 +3697,7 @@ pub fn customize_toolbar(
     on_change: impl Fn(ToolbarConfig) + 'static,
 ) -> Result<ToolbarConfig, nwg::NwgError> {
     const WIDTH: u32 = 420;
-    const HEIGHT: u32 = 340;
+    const HEIGHT: u32 = 388;
     let w = window(owner, "Customize Toolbar", (WIDTH as i32, HEIGHT as i32))?;
     w.set_size(WIDTH, HEIGHT);
     round_window(&w);
@@ -3711,6 +3712,13 @@ pub fn customize_toolbar(
     let toggle_label = |name: &str, on: bool| {
         format!("{name}: {}", if on { "Shown" } else { "Hidden" })
     };
+    let dl_label = |auto_hide: bool| {
+        if auto_hide {
+            "Downloads button: Hide When Empty"
+        } else {
+            "Downloads button: Always Show"
+        }
+    };
 
     let (client_w, client_h) = w.size();
     let btn_w = (client_w as i32 - 48).max(200) as u32;
@@ -3718,10 +3726,12 @@ pub fn customize_toolbar(
     home_btn.set_size(btn_w, 38);
     let ext_btn = button(&w, &toggle_label("Extensions button", current.show_extensions), 24, 72)?;
     ext_btn.set_size(btn_w, 38);
-    let vpn_btn = button(&w, &toggle_label("VPN button", current.show_vpn), 24, 120)?;
+    let dl_btn = button(&w, dl_label(current.auto_hide_downloads), 24, 120)?;
+    dl_btn.set_size(btn_w, 38);
+    let vpn_btn = button(&w, &toggle_label("VPN button", current.show_vpn), 24, 168)?;
     vpn_btn.set_size(btn_w, 38);
     vpn_btn.set_visible(vpn_available);
-    let bm_y = if vpn_available { 168 } else { 120 };
+    let bm_y = if vpn_available { 216 } else { 168 };
     let bm_btn = button(&w, mode_label(current.bookmarks_mode), 24, bm_y)?;
     bm_btn.set_size(btn_w, 38);
 
@@ -3736,12 +3746,14 @@ pub fn customize_toolbar(
 
     let home_h = home_btn.handle;
     let ext_h = ext_btn.handle;
+    let dl_h = dl_btn.handle;
     let vpn_h = vpn_btn.handle;
     let bm_h = bm_btn.handle;
     let reset_h = reset_btn.handle;
     let done_h = done_btn.handle;
     let home_hwnd = home_h.hwnd().unwrap() as isize;
     let ext_hwnd = ext_h.hwnd().unwrap() as isize;
+    let dl_hwnd = dl_h.hwnd().unwrap() as isize;
     let vpn_hwnd = vpn_h.hwnd().unwrap() as isize;
     let bm_hwnd = bm_h.hwnd().unwrap() as isize;
     let st = state.clone();
@@ -3764,6 +3776,10 @@ pub fn customize_toolbar(
                     cfg.show_extensions = !cfg.show_extensions;
                     set_label(ext_hwnd, &toggle_label("Extensions button", cfg.show_extensions));
                     changed = true;
+                } else if control == dl_h {
+                    cfg.auto_hide_downloads = !cfg.auto_hide_downloads;
+                    set_label(dl_hwnd, dl_label(cfg.auto_hide_downloads));
+                    changed = true;
                 } else if control == vpn_h {
                     cfg.show_vpn = !cfg.show_vpn;
                     set_label(vpn_hwnd, &toggle_label("VPN button", cfg.show_vpn));
@@ -3777,10 +3793,12 @@ pub fn customize_toolbar(
                         show_home: true,
                         show_extensions: true,
                         show_vpn: true,
+                        auto_hide_downloads: true,
                         bookmarks_mode: 0,
                     };
                     set_label(home_hwnd, &toggle_label("Home button", cfg.show_home));
                     set_label(ext_hwnd, &toggle_label("Extensions button", cfg.show_extensions));
+                    set_label(dl_hwnd, dl_label(cfg.auto_hide_downloads));
                     set_label(vpn_hwnd, &toggle_label("VPN button", cfg.show_vpn));
                     set_label(bm_hwnd, mode_label(cfg.bookmarks_mode));
                     changed = true;
@@ -3856,6 +3874,7 @@ fn customize_toolbar_applies_live_without_closing_and_done_exits_cleanly() {
             show_home: true,
             show_extensions: true,
             show_vpn: false,
+            auto_hide_downloads: true,
             bookmarks_mode: 0,
         },
         true,

@@ -1,0 +1,2019 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Settings</title>
+<style>
+  :root {
+    --sf-canvas: __SF_CANVAS__;
+    --sf-sidebar: __SF_SIDEBAR__;
+    --sf-box: __SF_BOX__;
+    --sf-box-hover: __SF_BOX_HOVER__;
+    --sf-field: __SF_FIELD__;
+    --sf-border: __SF_BORDER__;
+    --sf-border-strong: __SF_BORDER_STRONG__;
+    --sf-text: __SF_TEXT__;
+    --sf-muted: __SF_MUTED__;
+    --sf-accent: __SF_ACCENT__;
+    --sf-accent-hover: __SF_ACCENT_HOVER__;
+    --sf-accent-ink: __SF_ACCENT_INK__;
+    --sf-accent-soft: __SF_ACCENT_SOFT__;
+    --sf-btn-bg: __SF_BTN_BG__;
+    --sf-btn-hover: __SF_BTN_HOVER__;
+    --sf-btn-active: __SF_BTN_ACTIVE__;
+    --sf-card-shadow: __SF_CARD_SHADOW__;
+    --sf-scheme: __SF_SCHEME__;
+    color-scheme: var(--sf-scheme);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--sf-canvas);
+    color: var(--sf-text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 240px minmax(0, 1fr);
+    min-height: 100vh;
+  }
+  /* Left Navigation Rail (Exact Vanilla Firefox about:preferences Sidebar) */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    background: var(--sf-sidebar);
+    padding: 70px 12px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .cat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .cat-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 400;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 44px;
+    padding: 0 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease;
+    position: relative;
+  }
+  .cat-btn:hover {
+    background: var(--sf-box-hover);
+  }
+  .cat-btn.active {
+    color: var(--sf-accent);
+    font-weight: 500;
+    background: var(--sf-accent-soft);
+  }
+  .cat-btn svg {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    opacity: 0.9;
+  }
+  .sidebar-spacer { flex: 1; }
+  .sidebar-links {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-top: 16px;
+    margin-top: 16px;
+    border-top: 1px solid var(--sf-border);
+  }
+  .sidebar-link {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-muted);
+    font: inherit;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .sidebar-link:hover {
+    background: var(--sf-box-hover);
+    color: var(--sf-text);
+  }
+  .sidebar-link svg {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+  }
+  .sidebar-link.update-ready {
+    color: var(--sf-accent);
+    background: var(--sf-accent-soft);
+    font-weight: 600;
+  }
+  .sidebar-link.update-ready:hover {
+    filter: brightness(1.06);
+  }
+  .sidebar-update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sf-accent);
+    margin-left: auto;
+    display: none;
+    box-shadow: 0 0 0 3px var(--sf-accent-soft);
+  }
+  .sidebar-link.update-ready .sidebar-update-dot {
+    display: inline-block;
+    animation: sf-pulse-dot 1.8s ease-in-out infinite;
+  }
+  @keyframes sf-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes sf-pulse-dot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.25); opacity: 0.7; }
+  }
+  @keyframes sf-shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(260%); }
+  }
+  .sf-spinning {
+    animation: sf-spin 0.85s linear infinite;
+  }
+
+  /* Main Scrollable Column */
+  .main-wrap {
+    padding: 0 36px 72px 44px;
+    min-width: 0;
+  }
+  .main-inner {
+    max-width: 664px;
+    width: 100%;
+  }
+
+  /* Sticky Search Header (Exact Firefox #search-container) */
+  .search-sticky {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: var(--sf-canvas);
+    padding: 20px 0 12px 0;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .search-box {
+    position: relative;
+    width: 100%;
+    max-width: 300px;
+  }
+  .search-box svg.search-ico {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 15px;
+    height: 15px;
+    color: var(--sf-muted);
+    pointer-events: none;
+  }
+  .search-input {
+    width: 100%;
+    height: 34px;
+    padding: 0 30px 0 34px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border-strong);
+    background: var(--sf-field);
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .search-input:focus {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 2px var(--sf-accent-soft);
+  }
+  .search-clear {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--sf-muted);
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .search-clear.visible { display: flex; }
+  .search-clear:hover { background: var(--sf-box-hover); color: var(--sf-text); }
+
+  /* Headings */
+  h1.page-title {
+    margin: 4px 0 24px 0;
+    font-size: 24px;
+    font-weight: 300;
+    letter-spacing: -0.2px;
+    color: var(--sf-text);
+  }
+  .section {
+    margin-bottom: 32px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--sf-border);
+  }
+  .section:last-child { border-bottom: none; }
+  .section h2 {
+    margin: 0 0 12px 0;
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--sf-text);
+  }
+  .section h3 {
+    margin: 16px 0 8px 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--sf-text);
+  }
+  .desc {
+    margin: 0 0 12px 0;
+    color: var(--sf-muted);
+    font-size: 13.5px;
+  }
+  .desc-sm {
+    margin: 4px 0 0 24px;
+    color: var(--sf-muted);
+    font-size: 12.5px;
+  }
+
+  /* Controls: Rows, Checkboxes, Radios, Buttons, Selects */
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin: 10px 0;
+    flex-wrap: wrap;
+  }
+  .row-start {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 0;
+    flex-wrap: wrap;
+  }
+  .indent {
+    margin-left: 26px;
+    margin-top: 8px;
+  }
+  label.check-row, label.radio-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 8px 0;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  label.check-row input[type="checkbox"],
+  label.radio-row input[type="radio"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    margin: 3px 0 0 0;
+    flex-shrink: 0;
+    border: 1.5px solid var(--sf-border-strong);
+    background: var(--sf-field);
+    cursor: pointer;
+    position: relative;
+    transition: background-color 110ms ease, border-color 110ms ease;
+  }
+  label.check-row input[type="checkbox"] { border-radius: 3px; }
+  label.radio-row input[type="radio"] { border-radius: 50%; }
+  label.check-row input[type="checkbox"]:hover,
+  label.radio-row input[type="radio"]:hover {
+    border-color: var(--sf-accent);
+  }
+  label.check-row input[type="checkbox"]:checked,
+  label.radio-row input[type="radio"]:checked {
+    background: var(--sf-accent);
+    border-color: var(--sf-accent);
+  }
+  label.check-row input[type="checkbox"]:checked::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1px;
+    width: 5px;
+    height: 9px;
+    border: solid var(--sf-accent-ink);
+    border-width: 0 2px 2px 0;
+    transform: rotate(42deg);
+  }
+  label.radio-row input[type="radio"]:checked::after {
+    content: "";
+    position: absolute;
+    left: 3.5px;
+    top: 3.5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sf-accent-ink);
+  }
+  .btn {
+    appearance: none;
+    min-height: 32px;
+    padding: 6px 14px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border);
+    background: var(--sf-btn-bg);
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: background-color 100ms ease, border-color 100ms ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--sf-btn-hover); }
+  .btn:active:not(:disabled) { background: var(--sf-btn-active); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.primary {
+    background: var(--sf-accent);
+    border-color: var(--sf-accent);
+    color: var(--sf-accent-ink);
+  }
+  .btn.primary:hover:not(:disabled) {
+    background: var(--sf-accent-hover);
+    border-color: var(--sf-accent-hover);
+  }
+  select.ff-select {
+    appearance: none;
+    -webkit-appearance: none;
+    min-height: 32px;
+    min-width: 170px;
+    max-width: 320px;
+    padding: 5px 34px 5px 12px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border-strong);
+    background-color: var(--sf-btn-bg);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238892a6' d='M2.2 4.2 6 8l3.8-3.8' stroke='%238892a6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill-opacity='0'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 11px center;
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    outline: none;
+  }
+  select.ff-select:hover { background-color: var(--sf-btn-hover); }
+  select.ff-select:focus {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 2px var(--sf-accent-soft);
+  }
+  select.ff-select option {
+    background: var(--sf-canvas);
+    color: var(--sf-text);
+  }
+  input.ff-text {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border-strong);
+    background: var(--sf-field);
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+  }
+  input.ff-text:focus {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 2px var(--sf-accent-soft);
+  }
+
+  /* Website Appearance 3 Visual Cards (Exact Firefox Look) */
+  .appearance-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 148px));
+    gap: 12px;
+    margin: 12px 0 18px 0;
+  }
+  .appear-card {
+    border: 1.5px solid var(--sf-border-strong);
+    border-radius: 8px;
+    background: var(--sf-box);
+    padding: 10px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+  .appear-card:hover { background: var(--sf-box-hover); }
+  .appear-card.selected {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 1px var(--sf-accent);
+  }
+  .appear-thumb {
+    height: 54px;
+    border-radius: 5px;
+    overflow: hidden;
+    border: 1px solid var(--sf-border);
+    display: flex;
+  }
+  .appear-thumb.auto .half-l { flex: 1; background: #f2f4f8; position: relative; }
+  .appear-thumb.auto .half-r { flex: 1; background: #1c1b22; position: relative; }
+  .appear-thumb.light { background: #f2f4f8; position: relative; }
+  .appear-thumb.dark { background: #1c1b22; position: relative; }
+  .mini-bar {
+    position: absolute; top: 0; left: 0; right: 0; height: 14px;
+    background: rgba(128,128,140,0.22);
+  }
+  .mini-lines {
+    position: absolute; top: 22px; left: 8px; right: 8px; height: 6px;
+    border-radius: 3px; background: rgba(128,128,140,0.34);
+  }
+  .mini-lines.two { top: 34px; width: 60%; }
+  .appear-label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .appear-dot {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 1.5px solid var(--sf-border-strong);
+    position: relative; flex-shrink: 0;
+  }
+  .appear-card.selected .appear-dot {
+    border-color: var(--sf-accent);
+    background: var(--sf-accent);
+  }
+  .appear-card.selected .appear-dot::after {
+    content: "";
+    position: absolute; left: 3px; top: 3px; width: 5px; height: 5px;
+    border-radius: 50%; background: var(--sf-accent-ink);
+  }
+
+  /* Firefox Info / Update / Card Boxes */
+  .ff-card {
+    background: var(--sf-box);
+    border: 1px solid var(--sf-border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    margin: 12px 0;
+    box-shadow: var(--sf-card-shadow);
+  }
+  .ff-card-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  /* Polished Update Card */
+  .update-card {
+    background: var(--sf-box);
+    border: 1.5px solid var(--sf-border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin: 12px 0 16px 0;
+    box-shadow: var(--sf-card-shadow);
+    transition: border-color 180ms ease, box-shadow 220ms ease, background-color 180ms ease;
+  }
+  .update-card.is-available {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 3px var(--sf-accent-soft), var(--sf-card-shadow);
+  }
+  .update-card.is-flash {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 4px var(--sf-accent-soft);
+  }
+  .update-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .update-identity {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+  .update-emblem {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: var(--sf-accent-soft);
+    color: var(--sf-accent);
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+  .update-emblem.is-ok {
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
+  }
+  .update-emblem.is-err {
+    background: rgba(245, 158, 11, 0.15);
+    color: #f59e0b;
+  }
+  .update-emblem svg {
+    width: 20px;
+    height: 20px;
+  }
+  .update-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .update-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--sf-text);
+  }
+  .update-ver-tag {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: var(--sf-canvas);
+    border: 1px solid var(--sf-border);
+    color: var(--sf-muted);
+  }
+  .update-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--sf-accent-soft);
+    color: var(--sf-accent);
+  }
+  .update-pill.is-ok {
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
+  }
+  .update-pill.is-err {
+    background: rgba(245, 158, 11, 0.15);
+    color: #f59e0b;
+  }
+  .update-sub {
+    margin: 3px 0 0 0;
+    font-size: 13px;
+    color: var(--sf-muted);
+  }
+  .update-meta {
+    margin: 2px 0 0 0;
+    font-size: 12px;
+    color: var(--sf-muted);
+    opacity: 0.78;
+  }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn.update-btn {
+    min-height: 34px;
+    padding: 6px 15px;
+    border-radius: 6px;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 90ms ease, box-shadow 140ms ease;
+  }
+  .btn.update-btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .btn.update-btn.primary {
+    box-shadow: 0 2px 10px var(--sf-accent-soft);
+  }
+  .btn.update-btn svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+  }
+  .update-progress-wrap {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--sf-border);
+  }
+  .update-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    color: var(--sf-muted);
+    margin-bottom: 6px;
+  }
+  .update-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--sf-border);
+    overflow: hidden;
+    position: relative;
+  }
+  .update-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--sf-accent);
+    width: 0%;
+    transition: width 140ms ease;
+  }
+  .update-progress-fill.indeterminate {
+    width: 38% !important;
+    animation: sf-shimmer 1.3s ease-in-out infinite;
+  }
+  .update-notes-box {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: 6px;
+    background: var(--sf-canvas);
+    border: 1px solid var(--sf-border);
+  }
+  .update-notes-title {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--sf-muted);
+    margin-bottom: 6px;
+  }
+  .update-notes-body {
+    font-size: 13px;
+    color: var(--sf-text);
+    white-space: pre-line;
+    max-height: 150px;
+    overflow-y: auto;
+    line-height: 1.5;
+  }
+  .update-footer-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+  .link-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-accent);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 4px 2px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-radius: 4px;
+  }
+  .link-btn:hover {
+    text-decoration: underline;
+  }
+
+  /* Enhanced Tracking Protection Expandable Cards (1-to-1 Vanilla Firefox) */
+  .etp-card {
+    background: var(--sf-box);
+    border: 1.5px solid var(--sf-border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin: 10px 0;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+  .etp-card:hover { background: var(--sf-box-hover); }
+  .etp-card.selected {
+    border-color: var(--sf-accent);
+    background: var(--sf-box);
+  }
+  .etp-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .etp-title { font-weight: 600; font-size: 14.5px; }
+  .etp-desc { color: var(--sf-muted); font-size: 13px; margin-top: 2px; }
+  .etp-list {
+    margin: 10px 0 2px 26px;
+    padding-left: 16px;
+    color: var(--sf-muted);
+    font-size: 12.5px;
+    display: none;
+  }
+  .etp-card.selected .etp-list { display: block; }
+  .etp-list li { margin: 3px 0; }
+
+  /* Permissions & Search Shortcuts Tables */
+  .ff-table {
+    width: 100%;
+    border-collapse: collapse;
+    border: 1px solid var(--sf-border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--sf-box);
+    margin: 10px 0;
+  }
+  .ff-table th, .ff-table td {
+    padding: 10px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--sf-border);
+    font-size: 13.5px;
+  }
+  .ff-table tr:last-child td { border-bottom: none; }
+  .ff-table th {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--sf-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .perm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--sf-border);
+    gap: 12px;
+  }
+  .perm-row:last-child { border-bottom: none; }
+  .perm-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 500;
+  }
+  .perm-left svg { width: 16px; height: 16px; color: var(--sf-muted); }
+
+  /* Deep Privacy Protection Stats Card (Tucked Deep Inside Privacy & Security) */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    margin: 14px 0;
+  }
+  .stat-tile {
+    background: var(--sf-canvas);
+    border: 1px solid var(--sf-border);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .stat-num {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--sf-accent);
+    line-height: 1.2;
+  }
+  .stat-lbl {
+    font-size: 12px;
+    color: var(--sf-muted);
+    margin-top: 2px;
+  }
+  .split-bar {
+    height: 8px;
+    border-radius: 99px;
+    background: var(--sf-border);
+    overflow: hidden;
+    display: flex;
+    margin: 10px 0 6px 0;
+  }
+  .split-trackers { background: var(--sf-accent); height: 100%; transition: width 220ms ease; }
+  .split-ads { background: #22c55e; height: 100%; transition: width 220ms ease; }
+  .legend {
+    display: flex; gap: 18px; font-size: 12.5px; color: var(--sf-muted); margin-bottom: 10px;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .domain-list {
+    margin-top: 10px;
+    border-top: 1px solid var(--sf-border);
+    padding-top: 8px;
+  }
+  .domain-item {
+    display: flex; justify-content: space-between; font-size: 12.5px;
+    padding: 4px 0; color: var(--sf-muted);
+  }
+  .domain-item strong { color: var(--sf-text); font-weight: 500; }
+
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--sf-accent-soft);
+    color: var(--sf-accent);
+  }
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    background: var(--sf-box);
+    border: 1px solid var(--sf-accent);
+    color: var(--sf-text);
+    padding: 10px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+    z-index: 40;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .hidden-pane { display: none !important; }
+  .empty-search {
+    text-align: center;
+    padding: 64px 20px;
+    color: var(--sf-muted);
+  }
+  .empty-search svg { width: 48px; height: 48px; opacity: 0.45; margin-bottom: 12px; }
+  .empty-search h2 { color: var(--sf-text); font-weight: 500; margin: 0 0 6px 0; font-size: 17px; }
+
+  @media (max-width: 830px) {
+    .layout { grid-template-columns: 68px minmax(0, 1fr); }
+    .sidebar { padding: 70px 8px 20px 8px; align-items: center; }
+    .cat-btn span, .sidebar-link span { display: none; }
+    .cat-btn, .sidebar-link { justify-content: center; width: 44px; padding: 0; }
+    .main-wrap { padding: 0 18px 56px 18px; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <nav class="cat-list" id="nav-cats">
+      <button class="cat-btn active" data-cat="general" title="General">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+        <span>General</span>
+      </button>
+      <button class="cat-btn" data-cat="home" title="Home">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 9.5 10 3.5l7 6V16a1 1 0 0 1-1 1h-4v-4.5H8V17H4a1 1 0 0 1-1-1V9.5z"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="cat-btn" data-cat="search" title="Search">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+        <span>Search</span>
+      </button>
+      <button class="cat-btn" data-cat="privacy" title="Privacy &amp; Security">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="4" y="9" width="12" height="8" rx="1.5"/><path d="M6.8 9V6.6a3.2 3.2 0 0 1 6.4 0V9"/></svg>
+        <span>Privacy &amp; Security</span>
+      </button>
+      <button class="cat-btn" data-cat="backup" title="Backup &amp; Sync">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 7a6.5 6.5 0 0 0-11.2-1.8M4 3.5V6h2.5"/><path d="M4 13a6.5 6.5 0 0 0 11.2 1.8M16 16.5V14h-2.5"/></svg>
+        <span>Backup &amp; Sync</span>
+      </button>
+    </nav>
+    <div class="sidebar-spacer"></div>
+    <div class="sidebar-links">
+      <button class="sidebar-link" id="btn-sidebar-update" title="Check for SilentFox Updates">
+        <svg id="sidebar-update-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.4 3.8v3.4H13"/></svg>
+        <span id="sidebar-update-lbl">Check for Updates</span>
+        <span class="sidebar-update-dot" aria-hidden="true"></span>
+      </button>
+      <button class="sidebar-link" id="link-addons" title="Extensions &amp; Themes">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.5 3.5a1.8 1.8 0 0 1 3.6 0V5H15a1 1 0 0 1 1 1v2.8h-1.2a1.8 1.8 0 0 0 0 3.6H16V15a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3h1.2a1.8 1.8 0 0 0 0-3.6H4V6a1 1 0 0 1 1-1h3.5V3.5z"/></svg>
+        <span>Extensions &amp; Themes</span>
+      </button>
+      <button class="sidebar-link" id="link-shortcuts" title="Keyboard Shortcuts">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="5" width="15" height="10" rx="1.8"/><path d="M5.5 8.5h1M8.5 8.5h1M11.5 8.5h1M14.5 8.5h0M6.5 12h7"/></svg>
+        <span>Keyboard Shortcuts</span>
+      </button>
+      <button class="sidebar-link" id="link-about" title="SilentFox Support">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7.2"/><path d="M8 7.8a2.2 2.2 0 1 1 3 2c-.7.4-1 .8-1 1.7" stroke-linecap="round"/><circle cx="10" cy="14.2" r="0.8" fill="currentColor" stroke="none"/></svg>
+        <span>SilentFox Support</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main-wrap">
+    <div class="main-inner">
+      <div class="search-sticky">
+        <div class="search-box">
+          <svg class="search-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+          <input id="search-input" class="search-input" type="text" placeholder="Find in Settings" autocomplete="off"/>
+          <button id="search-clear" class="search-clear" title="Clear search">&times;</button>
+        </div>
+      </div>
+
+      <h1 class="page-title" id="pane-heading">General</h1>
+      <div id="empty-search" class="empty-search hidden-pane">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4 4" stroke-linecap="round"/></svg>
+        <h2 id="empty-search-title">No results found</h2>
+        <p>Try searching for another keyword like zoom, tabs, theme, downloads, cookies, DNS, or backup.</p>
+      </div>
+
+      <!-- ==================== GENERAL ==================== -->
+      <div class="pane" data-pane="general">
+        <section class="section" data-keywords="startup restore previous windows tabs session toolbar customize shortcuts">
+          <h2>Startup</h2>
+          <label class="check-row">
+            <input type="checkbox" id="pref-restore-sessions"/>
+            <span>Open previous windows and tabs</span>
+          </label>
+          <div class="row" style="margin-top:14px">
+            <span class="desc" style="margin:0">Personalize your toolbar buttons and custom keyboard bindings.</span>
+            <div class="row-start" style="margin:0">
+              <button class="btn" id="btn-customize-toolbar">Customize Toolbar…</button>
+              <button class="btn" id="btn-keyboard-shortcuts">Keyboard Shortcuts…</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="import browser data firefox chrome bookmarks history logins">
+          <h2>Import Browser Data</h2>
+          <div class="row">
+            <span class="desc" style="margin:0">Import bookmarks, history, and other data from Firefox or Chrome.</span>
+            <button class="btn" id="btn-import-browser">Import Data…</button>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="tabs sleeping sleep memory idle background close links bookmarks bar toolbar">
+          <h2>Tabs</h2>
+          <label class="check-row">
+            <input type="checkbox" id="pref-open-links-tabs"/>
+            <span>Open links in tabs instead of new windows</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-warn-close-tabs"/>
+            <span>Confirm before closing multiple tabs</span>
+          </label>
+          <div class="row" style="margin-top:12px">
+            <span>Bookmarks Toolbar visibility</span>
+            <select class="ff-select" id="pref-bookmarks-bar-mode">
+              <option value="0">Always Show</option>
+              <option value="2">Only Show on New Tab</option>
+              <option value="1">Never Show</option>
+            </select>
+          </div>
+          <div class="ff-card" style="margin-top:16px">
+            <div class="ff-card-row">
+              <label class="check-row" style="margin:0; font-weight:600">
+                <input type="checkbox" id="pref-sleep-tabs"/>
+                <span>Put inactive background tabs to sleep to save memory</span>
+              </label>
+              <span class="pill-badge" id="sleep-count-badge">0 sleeping</span>
+            </div>
+            <p class="desc-sm">Automatically pauses tabs you have not used in a while. Active tabs, pinned tabs, and tabs playing audio never sleep.</p>
+            <div class="indent row" id="sleep-options-row">
+              <div class="row-start" style="margin:0">
+                <span>Put tabs to sleep after</span>
+                <select class="ff-select" id="pref-sleep-minutes" style="min-width:136px">
+                  <option value="5">5 minutes</option>
+                  <option value="15">15 minutes</option>
+                  <option value="30">30 minutes</option>
+                  <option value="60">1 hour</option>
+                  <option value="120">2 hours</option>
+                </select>
+              </div>
+              <button class="btn" id="btn-sleep-now">Sleep inactive tabs now</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="language appearance website dark light automatic theme zoom banner colors">
+          <h2>Language and Appearance</h2>
+          <h3>Website appearance</h3>
+          <p class="desc">Some websites adapt their color scheme based on your preferences. Choose which color scheme you'd like to use for those sites.</p>
+          <div class="appearance-grid" id="appearance-cards">
+            <div class="appear-card" data-val="0">
+              <div class="appear-thumb auto">
+                <div class="half-l"><div class="mini-bar"></div><div class="mini-lines"></div><div class="mini-lines two"></div></div>
+                <div class="half-r"><div class="mini-bar"></div><div class="mini-lines"></div><div class="mini-lines two"></div></div>
+              </div>
+              <div class="appear-label"><span class="appear-dot"></span>Automatic</div>
+            </div>
+            <div class="appear-card" data-val="1">
+              <div class="appear-thumb light"><div class="mini-bar"></div><div class="mini-lines"></div><div class="mini-lines two"></div></div>
+              <div class="appear-label"><span class="appear-dot"></span>Light</div>
+            </div>
+            <div class="appear-card" data-val="2">
+              <div class="appear-thumb dark"><div class="mini-bar"></div><div class="mini-lines"></div><div class="mini-lines two"></div></div>
+              <div class="appear-label"><span class="appear-dot"></span>Dark</div>
+            </div>
+          </div>
+
+          <h3>Browser Theme</h3>
+          <div class="row">
+            <select class="ff-select" id="pref-theme"></select>
+            <div class="row-start" style="margin:0">
+              <button class="btn" id="btn-manage-themes">Manage Themes…</button>
+              <button class="btn" id="btn-import-theme">Import Theme…</button>
+            </div>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="pref-theme-banners"/>
+            <span>Show animated theme banners on the toolbar</span>
+          </label>
+
+          <h3>Zoom</h3>
+          <div class="row">
+            <span>Default zoom</span>
+            <select class="ff-select" id="pref-zoom" style="min-width:120px">
+              <option value="0">67%</option>
+              <option value="1">80%</option>
+              <option value="2">90%</option>
+              <option value="3">100%</option>
+              <option value="4">110%</option>
+              <option value="5">125%</option>
+              <option value="6">150%</option>
+              <option value="7">175%</option>
+              <option value="8">200%</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="files applications downloads folder save ask browse">
+          <h2>Files and Applications</h2>
+          <h3>Downloads</h3>
+          <label class="radio-row">
+            <input type="radio" name="dl-mode" id="pref-dl-save" value="0"/>
+            <div style="flex:1">
+              <div>Save files to</div>
+              <div class="row-start" style="margin-top:8px">
+                <input class="ff-text" id="pref-dl-dir" type="text" readonly style="flex:1; min-width:220px"/>
+                <button class="btn" id="btn-dl-browse">Browse…</button>
+                <button class="btn" id="btn-dl-open">Open Folder</button>
+              </div>
+            </div>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="dl-mode" id="pref-dl-ask" value="1"/>
+            <span>Always ask you where to save files</span>
+          </label>
+        </section>
+
+        <section class="section" id="section-updates" data-keywords="silentfox updates version check download install release auto upgrade latest">
+          <h2>SilentFox Updates</h2>
+          <div class="update-card" id="update-card">
+            <div class="update-header">
+              <div class="update-identity">
+                <div class="update-emblem is-ok" id="update-emblem">
+                  <svg id="update-emblem-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5"/><path d="m6.8 10.2 2.2 2.2 4.4-4.6"/></svg>
+                </div>
+                <div style="min-width:0">
+                  <div class="update-title-row">
+                    <span class="update-title">SilentFox</span>
+                    <span class="update-ver-tag" id="update-version-line">v0.2.0</span>
+                    <span class="update-pill is-ok" id="update-pill">Up to date</span>
+                  </div>
+                  <div class="update-sub" id="update-status-msg">You are running the latest version of SilentFox.</div>
+                  <div class="update-meta hidden-pane" id="update-checked-at"></div>
+                </div>
+              </div>
+              <div class="update-actions">
+                <button class="btn update-btn primary hidden-pane" id="btn-install-update">
+                  <svg id="install-btn-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5v9.2"/><path d="m6.2 9.4 3.8 3.8 3.8-3.8"/><path d="M4 16h12"/></svg>
+                  <span id="install-btn-lbl">Update Now</span>
+                </button>
+                <button class="btn update-btn" id="btn-check-updates">
+                  <svg id="check-btn-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.4 3.8v3.4H13"/></svg>
+                  <span id="check-btn-lbl">Check for Updates</span>
+                </button>
+              </div>
+            </div>
+            <div class="update-progress-wrap hidden-pane" id="update-progress-wrap">
+              <div class="update-progress-head">
+                <span id="update-progress-label">Downloading update…</span>
+                <span id="update-progress-pct">0%</span>
+              </div>
+              <div class="update-progress-track">
+                <div class="update-progress-fill" id="update-progress-fill"></div>
+              </div>
+            </div>
+            <div class="update-notes-box hidden-pane" id="update-notes-box">
+              <div class="update-notes-title" id="update-notes-title">What’s New</div>
+              <div class="update-notes-body" id="update-notes"></div>
+            </div>
+          </div>
+          <div class="update-footer-row">
+            <div>
+              <h3 style="margin-top:4px">Allow SilentFox to</h3>
+              <label class="radio-row">
+                <input type="radio" name="upd-mode" id="pref-upd-auto" value="1"/>
+                <span>Automatically check for updates (recommended)</span>
+              </label>
+              <label class="radio-row">
+                <input type="radio" name="upd-mode" id="pref-upd-manual" value="0"/>
+                <span>Check for updates manually</span>
+              </label>
+            </div>
+            <button class="link-btn" id="btn-open-releases" style="margin-top:8px">
+              <span>View Releases on GitHub</span>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5H3.5v9h9V10"/><path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/></svg>
+            </button>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="performance browsing smooth scroll pinch zoom swipe navigation rivatuner rtss">
+          <h2>Browsing &amp; Performance</h2>
+          <label class="check-row">
+            <input type="checkbox" id="pref-smooth-scroll"/>
+            <span>Use smooth scrolling</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-pinch-zoom"/>
+            <span>Allow pinch to zoom gestures</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-swipe-nav"/>
+            <span>Swipe left or right to navigate back and forward</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-rivatuner"/>
+            <span>Allow RivaTuner (RTSS) compatibility overlay</span>
+          </label>
+          <p class="desc-sm">Restart all SilentFox windows after changing RivaTuner compatibility.</p>
+        </section>
+      </div>
+
+      <!-- ==================== HOME ==================== -->
+      <div class="pane hidden-pane" data-pane="home">
+        <section class="section" data-keywords="home homepage new windows tabs custom url restore defaults">
+          <h2>New Windows and Tabs</h2>
+          <div class="row">
+            <span>Homepage and new windows</span>
+            <select class="ff-select" id="pref-home-mode">
+              <option value="default">SilentFox Home (Default)</option>
+              <option value="custom">Custom URL…</option>
+            </select>
+          </div>
+          <div id="home-custom-wrap" class="indent row-start hidden-pane">
+            <input class="ff-text" id="pref-home-url" type="url" placeholder="https://example.com" style="flex:1; min-width:260px"/>
+            <button class="btn primary" id="btn-home-save">Save</button>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="home content shortcuts recent sites weather widget wallpaper new tab">
+          <h2>SilentFox Home Content</h2>
+          <p class="desc">Choose what content you want on your SilentFox Home screen.</p>
+          <label class="check-row">
+            <input type="checkbox" id="pref-show-shortcuts"/>
+            <span><strong>Shortcuts</strong> — Sites you save or visit frequently</span>
+          </label>
+          <div class="indent">
+            <label class="check-row">
+              <input type="checkbox" id="pref-recent-tiles"/>
+              <span>Include recent sites in shortcuts</span>
+            </label>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="pref-show-weather"/>
+            <span><strong>Weather</strong> — Show the weather widget on New Tab</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-show-wallpaper"/>
+            <span><strong>New Tab Wallpaper</strong> — Show your chosen background image</span>
+          </label>
+        </section>
+      </div>
+
+      <!-- ==================== SEARCH ==================== -->
+      <div class="pane hidden-pane" data-pane="search">
+        <section class="section" data-keywords="default search engine duckduckgo google bing yahoo address bar">
+          <h2>Default Search Engine</h2>
+          <p class="desc">This is your default search engine in the address bar and search bar. You can switch it at any time.</p>
+          <select class="ff-select" id="pref-search-engine">
+            <option value="0">DuckDuckGo</option>
+            <option value="1">Google</option>
+            <option value="2">Bing</option>
+            <option value="3">Yahoo</option>
+          </select>
+        </section>
+
+        <section class="section" data-keywords="search suggestions suggest autocomplete inline address bar">
+          <h2>Search Suggestions</h2>
+          <label class="check-row">
+            <input type="checkbox" id="pref-suggestions"/>
+            <span>Provide search suggestions (SilentFox Suggest)</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="pref-inline-completion"/>
+            <span>Show inline address bar autocomplete</span>
+          </label>
+        </section>
+
+        <section class="section" data-keywords="search shortcuts keywords engines">
+          <h2>Search Shortcuts</h2>
+          <p class="desc">Choose the alternative search engines available in your browser.</p>
+          <table class="ff-table">
+            <thead>
+              <tr><th>Search Engine</th><th>Keyword</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>DuckDuckGo</td><td><code>@ddg</code></td></tr>
+              <tr><td>Google</td><td><code>@google</code></td></tr>
+              <tr><td>Bing</td><td><code>@bing</code></td></tr>
+              <tr><td>Yahoo</td><td><code>@yahoo</code></td></tr>
+            </tbody>
+          </table>
+        </section>
+      </div>
+
+      <!-- ==================== PRIVACY & SECURITY ==================== -->
+      <div class="pane hidden-pane" data-pane="privacy">
+        <section class="section" data-keywords="enhanced tracking protection standard balanced strict trackers ads block gpc dnt">
+          <h2>Browser Privacy</h2>
+          <h3>Enhanced Tracking Protection</h3>
+          <p class="desc">Trackers follow you around online to collect information about your browsing habits and interests. SilentFox blocks many of these trackers and other malicious scripts.</p>
+
+          <div class="etp-card" data-etp="0">
+            <div class="etp-head">
+              <input type="radio" name="etp" value="0" style="margin-top:4px"/>
+              <div>
+                <div class="etp-title">Standard</div>
+                <div class="etp-desc">Balanced for protection and performance. Pages will load normally.</div>
+              </div>
+            </div>
+            <ul class="etp-list">
+              <li>Known social media and analytics trackers in sub-resources</li>
+              <li>Cryptominers and known ad-network scripts</li>
+            </ul>
+          </div>
+
+          <div class="etp-card" data-etp="1">
+            <div class="etp-head">
+              <input type="radio" name="etp" value="1" style="margin-top:4px"/>
+              <div>
+                <div class="etp-title">Balanced <span class="pill-badge" style="margin-left:6px">Recommended</span></div>
+                <div class="etp-desc">Stronger tracking protection against ad networks, analytics, and cross-site trackers.</div>
+              </div>
+            </div>
+            <ul class="etp-list">
+              <li>All Standard protections plus expanded community ad &amp; tracker filter lists</li>
+              <li>Safe sub-resource filtering that preserves video playback and logins</li>
+            </ul>
+          </div>
+
+          <div class="etp-card" data-etp="2">
+            <div class="etp-head">
+              <input type="radio" name="etp" value="2" style="margin-top:4px"/>
+              <div>
+                <div class="etp-title">Strict</div>
+                <div class="etp-desc">Stronger protection, but may cause some sites or content to break.</div>
+              </div>
+            </div>
+            <ul class="etp-list">
+              <li>Aggressive blocking of all known trackers across all windows</li>
+              <li>Maximum ad and telemetry filtering</li>
+            </ul>
+          </div>
+
+          <label class="check-row" style="margin-top:14px">
+            <input type="checkbox" id="pref-send-dnt"/>
+            <span>Tell websites not to sell or share my data (Global Privacy Control)</span>
+          </label>
+        </section>
+
+        <section class="section" data-keywords="cookies site data clear cache manage isolate third party">
+          <h2>Cookies and Site Data</h2>
+          <div class="row">
+            <span class="desc" style="margin:0; max-width:400px">Your stored cookies, site data, and cache can be inspected or cleared at any time.</span>
+            <div class="row-start" style="margin:0">
+              <button class="btn" id="btn-clear-data">Clear Data…</button>
+              <button class="btn" id="btn-manage-data">Manage Data…</button>
+            </div>
+          </div>
+          <label class="check-row" style="margin-top:10px">
+            <input type="checkbox" id="pref-isolate-sites"/>
+            <span>Block third-party cookies &amp; isolate site storage (requires restart)</span>
+          </label>
+        </section>
+
+        <section class="section" data-keywords="passwords logins autofill forms saved">
+          <h2>Passwords &amp; Autofill</h2>
+          <div class="row">
+            <label class="check-row" style="margin:0">
+              <input type="checkbox" id="pref-passwords"/>
+              <span>Ask to save passwords</span>
+            </label>
+            <button class="btn" id="btn-saved-logins">Saved Passwords…</button>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="pref-autofill"/>
+            <span>Autofill addresses and forms</span>
+          </label>
+        </section>
+
+        <section class="section" data-keywords="history remember never custom retention clear close">
+          <h2>History</h2>
+          <div class="row">
+            <div class="row-start" style="margin:0">
+              <span>SilentFox will</span>
+              <select class="ff-select" id="pref-history-mode">
+                <option value="0">Remember history</option>
+                <option value="1">Never remember history</option>
+                <option value="2">Use custom settings for history</option>
+              </select>
+            </div>
+            <button class="btn" id="btn-clear-history">Clear History…</button>
+          </div>
+          <div class="indent">
+            <div class="row">
+              <span>Keep browsing history for</span>
+              <select class="ff-select" id="pref-history-retention" style="min-width:140px">
+                <option value="0">Forever</option>
+                <option value="1">30 days</option>
+                <option value="2">90 days</option>
+                <option value="3">180 days</option>
+                <option value="4">1 year</option>
+              </select>
+            </div>
+            <div class="row">
+              <span id="clear-close-summary">Clear history when SilentFox closes</span>
+              <button class="btn" id="btn-clear-on-close">Settings…</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="permissions location camera microphone notifications block">
+          <h2>Permissions</h2>
+          <div class="perm-row">
+            <div class="perm-left">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 17s5.5-4.7 5.5-9a5.5 5.5 0 1 0-11 0c0 4.3 5.5 9 5.5 9z"/><circle cx="10" cy="8" r="1.8"/></svg>
+              <span>Location</span>
+            </div>
+            <select class="ff-select perm-select" data-perm="0">
+              <option value="0">Ask (Use site permissions)</option>
+              <option value="1">Block new requests</option>
+            </select>
+          </div>
+          <div class="perm-row">
+            <div class="perm-left">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="5.5" width="10.5" height="9" rx="1.6"/><path d="m13 8.5 4.5-2.5v8L13 11.5z"/></svg>
+              <span>Camera</span>
+            </div>
+            <select class="ff-select perm-select" data-perm="1">
+              <option value="0">Ask (Use site permissions)</option>
+              <option value="1">Block new requests</option>
+            </select>
+          </div>
+          <div class="perm-row">
+            <div class="perm-left">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="7" y="2.8" width="6" height="9.2" rx="3"/><path d="M4.5 9.8a5.5 5.5 0 0 0 11 0M10 15.3v2.5"/></svg>
+              <span>Microphone</span>
+            </div>
+            <select class="ff-select perm-select" data-perm="2">
+              <option value="0">Ask (Use site permissions)</option>
+              <option value="1">Block new requests</option>
+            </select>
+          </div>
+          <div class="perm-row">
+            <div class="perm-left">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M10 3a4.5 4.5 0 0 0-4.5 4.5v3.2L4 13.5h12l-1.5-2.8V7.5A4.5 4.5 0 0 0 10 3z"/><path d="M8.4 15.6a1.8 1.8 0 0 0 3.2 0"/></svg>
+              <span>Notifications</span>
+            </div>
+            <select class="ff-select perm-select" data-perm="3">
+              <option value="0">Ask (Use site permissions)</option>
+              <option value="1">Block new requests</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="section" data-keywords="security https only mode encrypted connections">
+          <h2>HTTPS-Only Mode</h2>
+          <p class="desc">HTTPS provides a secure, encrypted connection between SilentFox and the websites you visit.</p>
+          <label class="radio-row">
+            <input type="radio" name="https-only" id="pref-https-on" value="1"/>
+            <span>Enable HTTPS-Only Mode in all windows</span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="https-only" id="pref-https-off" value="0"/>
+            <span>Don't enable HTTPS-Only Mode</span>
+          </label>
+        </section>
+
+        <section class="section" data-keywords="dns over https secure doh adguard cloudflare google quad9 opendns">
+          <h2>DNS over HTTPS</h2>
+          <p class="desc">DNS over HTTPS encrypts your domain lookups so eavesdroppers cannot see which websites you visit. Restart SilentFox to apply changes to web tabs.</p>
+          <div class="row">
+            <span>Secure DNS provider</span>
+            <select class="ff-select" id="pref-dns">
+              <option value="0">Off</option>
+              <option value="3">Increased Protection — AdGuard (Default)</option>
+              <option value="1">Increased Protection — Cloudflare</option>
+              <option value="2">Increased Protection — Google</option>
+              <option value="4">Increased Protection — Quad9</option>
+              <option value="5">Increased Protection — OpenDNS</option>
+            </select>
+          </div>
+          <div id="vpn-row" class="row hidden-pane" style="margin-top:12px">
+            <label class="check-row" style="margin:0">
+              <input type="checkbox" id="pref-show-vpn"/>
+              <span>Show 1-Click VPN button on the toolbar</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- TUCKED DEEP INSIDE PRIVACY & SECURITY: LIVE PRIVACY COUNTER & REPORT -->
+        <section class="section" data-keywords="privacy counter blocked stats trackers ads report activity">
+          <h2>Privacy Protection Activity</h2>
+          <p class="desc">Live record of ad networks and tracking scripts quietly blocked by SilentFox.</p>
+          <div class="ff-card">
+            <div class="ff-card-row">
+              <strong style="font-size:14.5px">Protection Summary</strong>
+              <button class="btn" id="btn-reset-stats">Reset Stats</button>
+            </div>
+            <div class="stats-grid">
+              <div class="stat-tile">
+                <div class="stat-num" id="stat-today">0</div>
+                <div class="stat-lbl">Blocked today</div>
+              </div>
+              <div class="stat-tile">
+                <div class="stat-num" id="stat-session">0</div>
+                <div class="stat-lbl">This session</div>
+              </div>
+              <div class="stat-tile">
+                <div class="stat-num" id="stat-total">0</div>
+                <div class="stat-lbl">All time total</div>
+              </div>
+            </div>
+            <div class="split-bar">
+              <div class="split-trackers" id="bar-trackers" style="width:50%"></div>
+              <div class="split-ads" id="bar-ads" style="width:50%"></div>
+            </div>
+            <div class="legend">
+              <span><i class="dot" style="background:var(--sf-accent)"></i> Trackers: <strong id="stat-trackers">0</strong></span>
+              <span><i class="dot" style="background:#22c55e"></i> Ads &amp; Filters: <strong id="stat-ads">0</strong></span>
+            </div>
+            <div class="domain-list" id="top-domains"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== BACKUP & SYNC ==================== -->
+      <div class="pane hidden-pane" data-pane="backup">
+        <section class="section" data-keywords="backup sync export import bookmarks settings json restore transfer pc">
+          <h2>Backup &amp; Restore</h2>
+          <p class="desc">Save all of your SilentFox bookmarks, folders, and browser settings into one portable file, or restore a saved backup on any PC in seconds.</p>
+          <div class="ff-card">
+            <div class="ff-card-row">
+              <div>
+                <div style="font-weight:600; font-size:15px">SilentFox Portable Backup</div>
+                <div class="desc" style="margin:4px 0 0 0">Includes every bookmark, toolbar folder, theme choice, and privacy setting.</div>
+              </div>
+              <div class="row-start" style="margin:0">
+                <button class="btn primary" id="btn-backup-export">Export Backup…</button>
+                <button class="btn" id="btn-backup-import">Import Backup…</button>
+              </div>
+            </div>
+          </div>
+
+          <h3 style="margin-top:24px">Import From Another Browser</h3>
+          <div class="ff-card">
+            <div class="ff-card-row">
+              <span class="desc" style="margin:0">Bring your bookmarks and history over from Firefox or Google Chrome.</span>
+              <button class="btn" id="btn-backup-import-browser">Import Browser Data…</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const NONCE = "__SF_NONCE__";
+let STATE = __SF_INITIAL_STATE__;
+let activeCat = STATE.initial_category || "general";
+let searchQuery = "";
+let toastTimer = null;
+let prevUpdateState = (STATE && STATE.update && STATE.update.state) || "idle";
+
+function send(action, payload) {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify({
+      sf_internal: true,
+      nonce: NONCE,
+      action: action,
+      payload: payload === undefined ? null : payload
+    }));
+  }
+}
+
+function showToast(msg) {
+  if (!msg) return;
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+function applyPalette(p) {
+  if (!p) return;
+  const root = document.documentElement.style;
+  for (const [k, v] of Object.entries(p)) {
+    root.setProperty(k, v);
+  }
+}
+
+const CAT_TITLES = {
+  general: "General",
+  home: "Home",
+  search: "Search",
+  privacy: "Privacy & Security",
+  backup: "Backup & Sync"
+};
+
+function renderNavigation() {
+  const q = searchQuery.trim().toLowerCase();
+  document.querySelectorAll(".cat-btn").forEach(btn => {
+    btn.classList.toggle("active", !q && btn.dataset.cat === activeCat);
+  });
+  const emptyEl = document.getElementById("empty-search");
+  if (!q) {
+    document.getElementById("pane-heading").textContent = CAT_TITLES[activeCat] || "General";
+    emptyEl.classList.add("hidden-pane");
+    document.querySelectorAll(".pane").forEach(pane => {
+      const show = pane.dataset.pane === activeCat;
+      pane.classList.toggle("hidden-pane", !show);
+      pane.querySelectorAll(".section").forEach(s => s.classList.remove("hidden-pane"));
+    });
+    return;
+  }
+  document.getElementById("pane-heading").textContent = "Search Results";
+  let hits = 0;
+  document.querySelectorAll(".pane").forEach(pane => {
+    let paneHits = 0;
+    pane.querySelectorAll(".section").forEach(sec => {
+      const hay = ((sec.dataset.keywords || "") + " " + sec.textContent).toLowerCase();
+      const match = hay.includes(q);
+      sec.classList.toggle("hidden-pane", !match);
+      if (match) { paneHits++; hits++; }
+    });
+    pane.classList.toggle("hidden-pane", paneHits === 0);
+  });
+  emptyEl.classList.toggle("hidden-pane", hits > 0);
+  if (hits === 0) {
+    document.getElementById("empty-search-title").textContent = 'Sorry! There are no results in Settings for "' + searchQuery.trim() + '".';
+  }
+}
+
+function setCat(cat) {
+  activeCat = cat;
+  if (searchQuery) {
+    searchQuery = "";
+    document.getElementById("search-input").value = "";
+    document.getElementById("search-clear").classList.remove("visible");
+  }
+  renderNavigation();
+  window.scrollTo({ top: 0, behavior: "instant" });
+  send("set_url_hash", { page: "preferences", hash: cat === "general" ? "" : cat });
+}
+
+function renderState(s) {
+  STATE = s;
+  applyPalette(s.css);
+  const p = s.prefs;
+
+  // General
+  document.getElementById("pref-restore-sessions").checked = !!p.restore_sessions;
+  document.getElementById("pref-open-links-tabs").checked = !!p.open_links_in_tabs;
+  document.getElementById("pref-warn-close-tabs").checked = !!p.warn_close_multiple_tabs;
+  document.getElementById("pref-bookmarks-bar-mode").value = String(p.bookmarks_bar_mode);
+  document.getElementById("pref-sleep-tabs").checked = !!p.sleep_tabs;
+  document.getElementById("pref-sleep-minutes").value = String(p.sleep_tabs_minutes || 15);
+  document.getElementById("sleep-options-row").style.opacity = p.sleep_tabs ? "1" : "0.45";
+  document.getElementById("pref-sleep-minutes").disabled = !p.sleep_tabs;
+  const sc = s.sleeping_tabs || 0;
+  document.getElementById("sleep-count-badge").textContent = sc === 1 ? "1 tab sleeping" : sc + " tabs sleeping";
+
+  document.querySelectorAll(".appear-card").forEach(card => {
+    card.classList.toggle("selected", Number(card.dataset.val) === p.appearance);
+  });
+
+  const themeSel = document.getElementById("pref-theme");
+  themeSel.innerHTML = "";
+  (s.themes || []).forEach((name, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = name;
+    themeSel.appendChild(opt);
+  });
+  themeSel.value = String(p.toolbar_theme);
+  document.getElementById("pref-theme-banners").checked = !!p.show_theme_banners;
+  document.getElementById("pref-zoom").value = String(p.zoom);
+
+  // Downloads
+  document.getElementById("pref-dl-save").checked = !p.ask_download_location;
+  document.getElementById("pref-dl-ask").checked = !!p.ask_download_location;
+  document.getElementById("pref-dl-dir").value = s.downloads_dir || "Downloads";
+
+  // Updates
+  const u = s.update || {};
+  const uState = u.state || "idle";
+  const curVer = u.current_version || "0.2.0";
+  const card = document.getElementById("update-card");
+  const emblem = document.getElementById("update-emblem");
+  const emblemSvg = document.getElementById("update-emblem-svg");
+  const pill = document.getElementById("update-pill");
+  const verLine = document.getElementById("update-version-line");
+  const statusMsg = document.getElementById("update-status-msg");
+  const checkedEl = document.getElementById("update-checked-at");
+  const checkBtn = document.getElementById("btn-check-updates");
+  const checkIco = document.getElementById("check-btn-ico");
+  const checkLbl = document.getElementById("check-btn-lbl");
+  const instBtn = document.getElementById("btn-install-update");
+  const instIco = document.getElementById("install-btn-ico");
+  const instLbl = document.getElementById("install-btn-lbl");
+  const progWrap = document.getElementById("update-progress-wrap");
+  const progFill = document.getElementById("update-progress-fill");
+  const progLbl = document.getElementById("update-progress-label");
+  const progPct = document.getElementById("update-progress-pct");
+  const notesBox = document.getElementById("update-notes-box");
+  const notesTitle = document.getElementById("update-notes-title");
+  const notesEl = document.getElementById("update-notes");
+  const sideBtn = document.getElementById("btn-sidebar-update");
+  const sideIco = document.getElementById("sidebar-update-ico");
+  const sideLbl = document.getElementById("sidebar-update-lbl");
+
+  verLine.textContent = "v" + curVer;
+  statusMsg.textContent = u.message || ("SilentFox " + curVer + " is installed.");
+  if (u.checked_at) {
+    checkedEl.textContent = "Last checked at " + u.checked_at;
+    checkedEl.classList.remove("hidden-pane");
+  } else {
+    checkedEl.classList.add("hidden-pane");
+  }
+
+  const isChecking = uState === "checking";
+  const isDownloading = uState === "downloading";
+  const isAvailable = uState === "available";
+  const isInstalled = uState === "installed";
+  const isError = uState === "error";
+  const isCurrent = uState === "up_to_date";
+
+  card.classList.toggle("is-available", isAvailable || isDownloading);
+  emblem.classList.toggle("is-ok", isCurrent || isInstalled || uState === "idle");
+  emblem.classList.toggle("is-err", isError);
+  pill.classList.toggle("is-ok", isCurrent || isInstalled || uState === "idle");
+  pill.classList.toggle("is-err", isError);
+  emblemSvg.classList.toggle("sf-spinning", isChecking);
+
+  if (isChecking) {
+    pill.textContent = "Checking…";
+    emblemSvg.innerHTML = '<path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.4 3.8v3.4H13"/>';
+  } else if (isDownloading) {
+    pill.textContent = "Downloading…";
+    emblemSvg.innerHTML = '<path d="M10 3.5v9.2"/><path d="m6.2 9.4 3.8 3.8 3.8-3.8"/><path d="M4 16h12"/>';
+  } else if (isAvailable) {
+    pill.textContent = u.latest_version ? ("v" + u.latest_version + " Available") : "Update Available";
+    emblemSvg.innerHTML = '<path d="M10 3.5v9.2"/><path d="m6.2 9.4 3.8 3.8 3.8-3.8"/><path d="M4 16h12"/>';
+  } else if (isInstalled) {
+    pill.textContent = "Installer Ready";
+    emblemSvg.innerHTML = '<circle cx="10" cy="10" r="7.5"/><path d="m6.8 10.2 2.2 2.2 4.4-4.6"/>';
+  } else if (isError) {
+    pill.textContent = "Check Failed";
+    emblemSvg.innerHTML = '<circle cx="10" cy="10" r="7.5"/><path d="M10 6.5v4.2"/><circle cx="10" cy="13.8" r="0.8" fill="currentColor" stroke="none"/>';
+  } else if (isCurrent) {
+    pill.textContent = "Up to Date";
+    emblemSvg.innerHTML = '<circle cx="10" cy="10" r="7.5"/><path d="m6.8 10.2 2.2 2.2 4.4-4.6"/>';
+  } else {
+    pill.textContent = "Installed";
+    emblemSvg.innerHTML = '<circle cx="10" cy="10" r="7.5"/><path d="m6.8 10.2 2.2 2.2 4.4-4.6"/>';
+  }
+
+  checkBtn.disabled = isChecking || isDownloading;
+  checkIco.classList.toggle("sf-spinning", isChecking);
+  checkLbl.textContent = isChecking
+    ? "Checking…"
+    : isError
+      ? "Try Again"
+      : (isCurrent || isInstalled || isAvailable)
+        ? "Check Again"
+        : "Check for Updates";
+
+  const showInstall = (isAvailable && !!u.download_url) || isDownloading;
+  instBtn.classList.toggle("hidden-pane", !showInstall);
+  instBtn.disabled = isDownloading;
+  instIco.classList.toggle("sf-spinning", isDownloading);
+  instLbl.textContent = isDownloading ? "Downloading…" : "Update Now";
+
+  progWrap.classList.toggle("hidden-pane", !isDownloading);
+  if (isDownloading) {
+    if (typeof u.progress === "number") {
+      progFill.classList.remove("indeterminate");
+      progFill.style.width = Math.max(4, Math.min(100, u.progress)) + "%";
+      progPct.textContent = u.progress + "%";
+      progLbl.textContent = u.progress >= 100 ? "Launching installer…" : "Downloading SilentFox update…";
+    } else {
+      progFill.classList.add("indeterminate");
+      progPct.textContent = "";
+      progLbl.textContent = "Downloading SilentFox update…";
+    }
+  }
+
+  if ((isAvailable || isDownloading) && u.notes) {
+    notesTitle.textContent = u.latest_version ? ("What’s New in v" + u.latest_version) : "What’s New";
+    notesEl.textContent = u.notes;
+    notesBox.classList.remove("hidden-pane");
+  } else {
+    notesBox.classList.add("hidden-pane");
+  }
+
+  sideBtn.classList.toggle("update-ready", isAvailable);
+  sideIco.classList.toggle("sf-spinning", isChecking || isDownloading);
+  sideLbl.textContent = isChecking
+    ? "Checking…"
+    : isDownloading
+      ? "Updating…"
+      : isAvailable
+        ? "Update Available"
+        : "Check for Updates";
+
+  if (prevUpdateState === "checking" && uState !== "checking") {
+    if (isCurrent) showToast("SilentFox is up to date!");
+    else if (isAvailable) showToast("SilentFox " + (u.latest_version ? "v" + u.latest_version : "update") + " is available!");
+    else if (isError) showToast("Could not check for updates.");
+  } else if (prevUpdateState === "downloading" && isInstalled) {
+    showToast("Update installer launched!");
+  }
+  prevUpdateState = uState;
+
+  document.getElementById("pref-upd-auto").checked = !!p.auto_check_updates;
+  document.getElementById("pref-upd-manual").checked = !p.auto_check_updates;
+
+  // Browsing & Perf
+  document.getElementById("pref-smooth-scroll").checked = !!p.smooth_scroll;
+  document.getElementById("pref-pinch-zoom").checked = !!p.pinch_zoom;
+  document.getElementById("pref-swipe-nav").checked = !!p.swipe_navigation;
+  document.getElementById("pref-rivatuner").checked = !!p.rivatuner_compatibility;
+
+  // Home
+  const customHome = !!p.home_url;
+  document.getElementById("pref-home-mode").value = customHome ? "custom" : "default";
+  document.getElementById("home-custom-wrap").classList.toggle("hidden-pane", !customHome);
+  if (document.activeElement !== document.getElementById("pref-home-url")) {
+    document.getElementById("pref-home-url").value = p.home_url || "";
+  }
+  document.getElementById("pref-show-shortcuts").checked = p.shortcut_rows !== 0;
+  document.getElementById("pref-recent-tiles").checked = !!p.recent_tiles;
+  document.getElementById("pref-show-weather").checked = !!p.show_weather;
+  document.getElementById("pref-show-wallpaper").checked = !!p.show_wallpaper;
+
+  // Search
+  document.getElementById("pref-search-engine").value = String(p.search);
+  document.getElementById("pref-suggestions").checked = !!p.suggestions;
+  document.getElementById("pref-inline-completion").checked = !!p.inline_completion;
+
+  // Privacy & Security
+  document.querySelectorAll(".etp-card").forEach(card => {
+    const val = Number(card.dataset.etp);
+    const active = val === p.tracking;
+    card.classList.toggle("selected", active);
+    card.querySelector('input[type="radio"]').checked = active;
+  });
+  document.getElementById("pref-send-dnt").checked = !!p.send_dnt;
+  document.getElementById("pref-isolate-sites").checked = !!p.isolate_sites;
+  document.getElementById("pref-passwords").checked = !!p.passwords;
+  document.getElementById("pref-autofill").checked = !!p.autofill;
+  document.getElementById("pref-history-mode").value = String(p.history_mode);
+  document.getElementById("pref-history-retention").value = String(p.history_retention);
+  document.getElementById("clear-close-summary").textContent = s.clear_on_close_label || "Clear history when SilentFox closes";
+
+  document.querySelectorAll(".perm-select").forEach(sel => {
+    const idx = Number(sel.dataset.perm);
+    sel.value = p.blocked_permissions[idx] ? "1" : "0";
+  });
+
+  document.getElementById("pref-https-on").checked = !!p.https_only;
+  document.getElementById("pref-https-off").checked = !p.https_only;
+  document.getElementById("pref-dns").value = String(p.secure_dns);
+
+  document.getElementById("vpn-row").classList.toggle("hidden-pane", !s.vpn_available);
+  document.getElementById("pref-show-vpn").checked = !!p.show_vpn_button;
+
+  // Deep Privacy Protection Stats
+  const st = s.privacy_stats || { today: 0, session: 0, total: 0, trackers: 0, ads: 0, top_domains: [] };
+  document.getElementById("stat-today").textContent = st.today.toLocaleString();
+  document.getElementById("stat-session").textContent = st.session.toLocaleString();
+  document.getElementById("stat-total").textContent = st.total.toLocaleString();
+  document.getElementById("stat-trackers").textContent = st.trackers.toLocaleString();
+  document.getElementById("stat-ads").textContent = st.ads.toLocaleString();
+  const sum = Math.max(1, st.trackers + st.ads);
+  document.getElementById("bar-trackers").style.width = ((st.trackers / sum) * 100).toFixed(1) + "%";
+  document.getElementById("bar-ads").style.width = ((st.ads / sum) * 100).toFixed(1) + "%";
+  const domEl = document.getElementById("top-domains");
+  if (st.top_domains && st.top_domains.length) {
+    domEl.innerHTML = '<div style="font-size:12px;font-weight:600;color:var(--sf-muted);margin-bottom:4px">MOST BLOCKED DOMAINS</div>' +
+      st.top_domains.map(([host, count]) =>
+        '<div class="domain-item"><strong>' + host.replace(/[<>&]/g, "") + '</strong><span>' + count.toLocaleString() + ' blocked</span></div>'
+      ).join("");
+  } else {
+    domEl.innerHTML = '<div class="domain-item"><span>No blocked trackers recorded yet. Browse the web to see live activity here.</span></div>';
+  }
+
+  if (s.toast) showToast(s.toast);
+  renderNavigation();
+}
+
+// Navigation wiring
+document.querySelectorAll(".cat-btn").forEach(btn => {
+  btn.addEventListener("click", () => setCat(btn.dataset.cat));
+});
+function focusUpdatesSection(triggerCheck) {
+  if (activeCat !== "general" || searchQuery) {
+    setCat("general");
+  }
+  const sec = document.getElementById("section-updates");
+  const card = document.getElementById("update-card");
+  if (sec) {
+    requestAnimationFrame(() => {
+      sec.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (card) {
+        card.classList.remove("is-flash");
+        void card.offsetWidth;
+        card.classList.add("is-flash");
+        setTimeout(() => card.classList.remove("is-flash"), 950);
+      }
+    });
+  }
+  if (triggerCheck) {
+    const st = (STATE && STATE.update && STATE.update.state) || "idle";
+    if (st !== "checking" && st !== "downloading" && st !== "available") {
+      send("check_updates");
+    }
+  }
+}
+
+document.getElementById("btn-sidebar-update").addEventListener("click", () => focusUpdatesSection(true));
+document.getElementById("link-addons").addEventListener("click", () => send("open_addons", { view: "extensions" }));
+document.getElementById("link-shortcuts").addEventListener("click", () => send("open_shortcuts"));
+document.getElementById("link-about").addEventListener("click", () => send("open_about"));
+
+const searchInput = document.getElementById("search-input");
+const searchClear = document.getElementById("search-clear");
+searchInput.addEventListener("input", () => {
+  searchQuery = searchInput.value;
+  searchClear.classList.toggle("visible", searchQuery.length > 0);
+  renderNavigation();
+});
+searchClear.addEventListener("click", () => {
+  searchQuery = "";
+  searchInput.value = "";
+  searchClear.classList.remove("visible");
+  renderNavigation();
+  searchInput.focus();
+});
+
+// Control event bindings -> Rust backend
+const bindBool = (id, key) => {
+  document.getElementById(id).addEventListener("change", e => send("set_pref", { key, value: e.target.checked }));
+};
+const bindInt = (id, key) => {
+  document.getElementById(id).addEventListener("change", e => send("set_pref", { key, value: Number(e.target.value) }));
+};
+
+bindBool("pref-restore-sessions", "restore_sessions");
+bindBool("pref-open-links-tabs", "open_links_in_tabs");
+bindBool("pref-warn-close-tabs", "warn_close_multiple_tabs");
+bindInt("pref-bookmarks-bar-mode", "bookmarks_bar_mode");
+bindBool("pref-sleep-tabs", "sleep_tabs");
+bindInt("pref-sleep-minutes", "sleep_tabs_minutes");
+bindInt("pref-theme", "toolbar_theme");
+bindBool("pref-theme-banners", "show_theme_banners");
+bindInt("pref-zoom", "zoom");
+bindBool("pref-smooth-scroll", "smooth_scroll");
+bindBool("pref-pinch-zoom", "pinch_zoom");
+bindBool("pref-swipe-nav", "swipe_navigation");
+bindBool("pref-rivatuner", "rivatuner_compatibility");
+bindBool("pref-recent-tiles", "recent_tiles");
+bindBool("pref-show-weather", "show_weather");
+bindBool("pref-show-wallpaper", "show_wallpaper");
+bindInt("pref-search-engine", "search");
+bindBool("pref-suggestions", "suggestions");
+bindBool("pref-inline-completion", "inline_completion");
+bindBool("pref-send-dnt", "send_dnt");
+bindBool("pref-isolate-sites", "isolate_sites");
+bindBool("pref-passwords", "passwords");
+bindBool("pref-autofill", "autofill");
+bindInt("pref-history-mode", "history_mode");
+bindInt("pref-history-retention", "history_retention");
+bindInt("pref-dns", "secure_dns");
+bindBool("pref-show-vpn", "show_vpn_button");
+
+document.getElementById("pref-show-shortcuts").addEventListener("change", e => {
+  send("set_pref", { key: "shortcut_rows", value: e.target.checked ? 1 : 0 });
+});
+document.querySelectorAll(".appear-card").forEach(card => {
+  card.addEventListener("click", () => send("set_pref", { key: "appearance", value: Number(card.dataset.val) }));
+});
+document.querySelectorAll(".etp-card").forEach(card => {
+  card.addEventListener("click", () => send("set_pref", { key: "tracking", value: Number(card.dataset.etp) }));
+});
+document.querySelectorAll(".perm-select").forEach(sel => {
+  sel.addEventListener("change", () => send("set_permission", { index: Number(sel.dataset.perm), block: sel.value === "1" }));
+});
+document.getElementById("pref-https-on").addEventListener("change", () => send("set_pref", { key: "https_only", value: true }));
+document.getElementById("pref-https-off").addEventListener("change", () => send("set_pref", { key: "https_only", value: false }));
+document.getElementById("pref-dl-save").addEventListener("change", () => send("set_pref", { key: "ask_download_location", value: false }));
+document.getElementById("pref-dl-ask").addEventListener("change", () => send("set_pref", { key: "ask_download_location", value: true }));
+document.getElementById("pref-upd-auto").addEventListener("change", () => send("set_pref", { key: "auto_check_updates", value: true }));
+document.getElementById("pref-upd-manual").addEventListener("change", () => send("set_pref", { key: "auto_check_updates", value: false }));
+
+document.getElementById("pref-home-mode").addEventListener("change", e => {
+  const custom = e.target.value === "custom";
+  document.getElementById("home-custom-wrap").classList.toggle("hidden-pane", !custom);
+  if (!custom) {
+    send("set_home_url", { url: "" });
+  } else {
+    document.getElementById("pref-home-url").focus();
+  }
+});
+document.getElementById("btn-home-save").addEventListener("click", () => {
+  send("set_home_url", { url: document.getElementById("pref-home-url").value.trim() });
+});
+
+// Action buttons
+document.getElementById("btn-customize-toolbar").addEventListener("click", () => send("customize_toolbar"));
+document.getElementById("btn-keyboard-shortcuts").addEventListener("click", () => send("open_shortcuts"));
+document.getElementById("btn-import-browser").addEventListener("click", () => send("import_browser_data"));
+document.getElementById("btn-sleep-now").addEventListener("click", () => send("sleep_inactive_now"));
+document.getElementById("btn-manage-themes").addEventListener("click", () => send("open_addons", { view: "themes" }));
+document.getElementById("btn-import-theme").addEventListener("click", () => send("import_theme"));
+document.getElementById("btn-dl-browse").addEventListener("click", () => send("browse_downloads_dir"));
+document.getElementById("btn-dl-open").addEventListener("click", () => send("open_downloads_dir"));
+document.getElementById("btn-check-updates").addEventListener("click", () => send("check_updates"));
+document.getElementById("btn-install-update").addEventListener("click", () => send("install_update"));
+document.getElementById("btn-open-releases").addEventListener("click", () => send("open_releases"));
+document.getElementById("btn-clear-data").addEventListener("click", () => send("clear_data"));
+document.getElementById("btn-clear-history").addEventListener("click", () => send("clear_data"));
+document.getElementById("btn-manage-data").addEventListener("click", () => send("manage_site_data"));
+document.getElementById("btn-saved-logins").addEventListener("click", () => send("saved_logins"));
+document.getElementById("btn-clear-on-close").addEventListener("click", () => send("configure_clear_on_close"));
+document.getElementById("btn-reset-stats").addEventListener("click", () => send("reset_privacy_stats"));
+document.getElementById("btn-backup-export").addEventListener("click", () => send("export_backup"));
+document.getElementById("btn-backup-import").addEventListener("click", () => send("import_backup"));
+document.getElementById("btn-backup-import-browser").addEventListener("click", () => send("import_browser_data"));
+
+// Receive live state pushes from Rust
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener("message", ev => {
+    try {
+      const msg = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+      if (msg && msg.type === "state") {
+        if (msg.select_category) activeCat = msg.select_category;
+        renderState(msg.data);
+        if (msg.focus_section === "updates") {
+          focusUpdatesSection(false);
+        }
+      } else if (msg && msg.type === "toast") {
+        showToast(msg.message);
+      }
+    } catch (_) {}
+  });
+}
+
+renderState(STATE);
+</script>
+</body>
+</html>

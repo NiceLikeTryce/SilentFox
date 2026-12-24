@@ -51,7 +51,6 @@ pub struct Surface {
     brand_y: Cell<i32>,
     layout_width: Cell<i32>,
     search_bounds: Cell<Option<RECT>>,
-    home_dock_bounds: Cell<Option<RECT>>,
     pub categories: Vec<nwg::Button>,
     pub fields: Vec<nwg::Button>,
     pub import: nwg::Button,
@@ -188,7 +187,6 @@ impl Surface {
             brand_y: Cell::new(0),
             layout_width: Cell::new(1),
             search_bounds: Cell::new(None),
-            home_dock_bounds: Cell::new(None),
             categories: buttons(&CATEGORIES)?,
             fields: buttons(&LABELS)?,
             import: chrome::button(parent, "Import browser data")?,
@@ -269,16 +267,6 @@ impl Surface {
         let left = (w - dock_inner_w) / 2;
         let tile_left = |i: usize| left + i as i32 * (tile_width + gap);
         let show_shortcuts = home && p.shortcut_rows != 0;
-        if show_shortcuts {
-            self.home_dock_bounds.set(Some(RECT {
-                left: (left - 18).max(8),
-                top: y - 12,
-                right: (left + dock_inner_w + 18).min(w - 8),
-                bottom: y + chrome::SHORTCUT_HEIGHT as i32 + 12,
-            }));
-        } else {
-            self.home_dock_bounds.set(None);
-        }
         for (i, b) in buttons.iter().enumerate() {
             let on = show_shortcuts && i < n;
             if on {
@@ -503,32 +491,7 @@ impl Surface {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
         self.paint_home_background(dc, backdrop, rect);
-        self.paint_home_dock(dc, backdrop);
         RestoreDC(dc, saved);
-    }
-    unsafe fn paint_home_dock(&self, dc: isize, canvas: RECT) {
-        let Some(dk) = self.home_dock_bounds.get() else {
-            return;
-        };
-        let logical_w = self.layout_width.get().max(1) as f32;
-        let scale = (canvas.right - canvas.left).max(1) as f32 / logical_w;
-        let px = |v: i32| (v as f32 * scale).round() as i32;
-        let df = (
-            (canvas.left + px(dk.left)) as f32,
-            (canvas.top + px(dk.top)) as f32,
-            px(dk.right - dk.left).max(1) as f32,
-            px(dk.bottom - dk.top).max(1) as f32,
-        );
-        let radius = px(38) as f32;
-        chrome::rounded_fill(dc, df, Some(radius), 0x00151519, 128);
-        chrome::rounded_stroke(
-            dc,
-            (df.0 + 0.5, df.1 + 0.5, (df.2 - 1.).max(1.), (df.3 - 1.).max(1.)),
-            radius,
-            1.0,
-            0x00ffffff,
-            38,
-        );
     }
     unsafe fn paint_home_background(&self, dc: isize, canvas: RECT, paint: RECT) {
         let background = self.background.borrow();
@@ -646,7 +609,6 @@ impl Surface {
         }
         if home {
             self.paint_brand(dc, r.right, px(self.brand_y.get()), px(52), px(14), px(34));
-            self.paint_home_dock(dc, r);
         }
         let saved = SaveDC(dc);
         let title = |label: &str, left: i32, right: i32| {

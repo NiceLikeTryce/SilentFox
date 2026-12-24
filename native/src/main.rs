@@ -7,15 +7,20 @@
 pub static RTSS_HOOKS_COMPATIBILITY: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 mod autocomplete;
+mod backup;
 mod bookmark_library;
 mod bookmark_toolbar;
 mod bookmarks;
 mod dialogs;
 mod downloads;
 mod drag_preview;
+mod ext_action_popup;
+mod extensions_popup;
 mod find_bar;
 mod folder_menu;
+mod internal_pages;
 mod personalize;
+mod privacy_stats;
 mod profile_migration;
 mod proxy_switch;
 mod recovery;
@@ -33,6 +38,7 @@ mod tab_menu;
 mod theme;
 mod theme_artwork;
 mod theme_svg;
+mod updater;
 mod url_drop;
 use personalize::{Prefs, Shortcut};
 use surface::Screen;
@@ -78,7 +84,6 @@ const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
 const TAB_SLEEP_TIMER: usize = 0xC07C;
 const TAB_SLEEP_CHECK_MS: u32 = 30_000;
-const TAB_SLEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 const WARM_TAB_LIFETIME_MS: u32 = 15_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -107,7 +112,9 @@ impl Drop for PopupTarget {
 enum Destination {
     Address(Url),
     ExtensionOptions(webpackages::OptionsPage),
+    ExtensionUrl(Url),
     Popup(PopupTarget),
+    Internal(internal_pages::InternalPage, String),
 }
 struct InstallPreview {
     offer: Arc<silentfox::catalog::Offer>,
@@ -122,6 +129,7 @@ struct Tab {
     pending: Option<(u64, Destination)>,
     restore_url: Option<Url>,
     screen: Screen,
+    internal: Option<internal_pages::InternalPage>,
     web: Option<Rc<engine::Tab>>,
     button: nwg::Button,
     close: nwg::Button,
@@ -182,6 +190,11 @@ struct Browser {
     pending_http_prompts: RefCell<std::collections::VecDeque<(u64, u64, Url)>>,
     downloads_button: nwg::Button,
     downloads: Rc<downloads::Downloads>,
+    extensions_popup: Rc<extensions_popup::ExtensionsPopup>,
+    ext_action_popup: Rc<ext_action_popup::ExtActionPopup>,
+    pinned_buttons: [nwg::Button; 3],
+    pinned_keys: RefCell<[Option<String>; 3]>,
+    pinned_icons: RefCell<[Option<home_page::Bitmap>; 3]>,
     find_bar: find_bar::FindBar,
     extensions: nwg::Button,
     bookmarks: RefCell<Vec<(Url, nwg::Button)>>,
@@ -208,6 +221,9 @@ struct Browser {
     preview_rx: mpsc::Receiver<InstallReply>,
     listing_tx: mpsc::Sender<Result<Url, String>>,
     listing_rx: mpsc::Receiver<Result<Url, String>>,
+    update_status: RefCell<updater::UpdateStatus>,
+    update_tx: mpsc::Sender<updater::UpdateStatus>,
+    update_rx: mpsc::Receiver<updater::UpdateStatus>,
     finding_listing: Cell<bool>,
     switch_job: RefCell<Option<(String, Option<bool>)>>,
     switch_web: RefCell<Option<Rc<engine::Tab>>>,
@@ -295,6 +311,7 @@ impl Browser {
         nwg::Notice::builder().parent(&window).build(&mut notice)?;
         let (preview_tx, preview_rx) = mpsc::channel();
         let (listing_tx, listing_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let back = button("Back")?;
         let go = button("Go")?;
         let forward = button("Forward")?;
@@ -314,12 +331,23 @@ impl Browser {
         let downloads_button = button("Downloads")?;
         downloads_button.set_visible(false);
         let downloads = Rc::new(downloads::Downloads::new());
+        let extensions_popup = Rc::new(extensions_popup::ExtensionsPopup::new());
+        let ext_action_popup = Rc::new(ext_action_popup::ExtActionPopup::new());
+        let pinned_buttons = [
+            button("Pinned extension")?,
+            button("Pinned extension")?,
+            button("Pinned extension")?,
+        ];
+        for pb in &pinned_buttons {
+            pb.set_visible(false);
+        }
         let find_bar = find_bar::FindBar::new(&window)?;
-        let extensions = button("Manage extensions")?;
+        let extensions = button("Extensions")?;
         let first = Tab {
             pending: None,
             restore_url: None,
             screen: Screen::Home,
+            internal: None,
             web: None,
             manager: false,
             pinned: false,
@@ -337,6 +365,8 @@ impl Browser {
         let (web_tx, web_rx) = mpsc::channel();
         let web_events = engine::Events(web_tx, notice.sender());
         downloads.set_events(web_events.clone());
+        extensions_popup.set_events(web_events.clone());
+        ext_action_popup.set_events(web_events.clone());
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
@@ -397,6 +427,9 @@ impl Browser {
             preview_rx,
             listing_tx,
             listing_rx,
+            update_status: RefCell::new(updater::UpdateStatus::default()),
+            update_tx,
+            update_rx,
             finding_listing: Cell::new(false),
             switch_web: Default::default(),
             extension_rows: Default::default(),
@@ -422,6 +455,11 @@ impl Browser {
             pending_http_prompts: Default::default(),
             downloads_button,
             downloads,
+            extensions_popup,
+            ext_action_popup,
+            pinned_buttons,
+            pinned_keys: RefCell::new([None, None, None]),
+            pinned_icons: RefCell::new([None, None, None]),
             find_bar,
             extensions,
             bookmarks: Default::default(),
@@ -461,6 +499,7 @@ impl Browser {
             }
         }
         app.update_completion();
+        app.refresh_rows();
         app.resize();
         app.star.set_enabled(false);
         app.back.set_enabled(false);
@@ -608,8 +647,12 @@ impl Browser {
         };
         let proxy_visible = proxy_switch::available() && self.prefs.borrow().show_vpn_button;
         let show_ext = self.prefs.borrow().show_extensions_button;
-        let has_downloads = self.downloads.has_session_download();
-        let right_btns = (if show_ext { 36 } else { 0 }) + (if has_downloads { 36 } else { 0 });
+        let pinned_count = self.sync_pinned_toolbar();
+        let has_downloads = !self.prefs.borrow().auto_hide_downloads_button
+            || self.downloads.has_session_download();
+        let right_btns = (if show_ext { 36 } else { 0 })
+            + (pinned_count as i32 * 36)
+            + (if has_downloads { 36 } else { 0 });
         let vpn_offset = 107 + right_btns;
         let star_offset = 60;
         let star_width = 24;
@@ -641,6 +684,16 @@ impl Browser {
             rx -= 36;
             self.extensions.set_position(rx, toolbar_top);
             self.extensions.set_size(36, 36);
+        }
+        // Position pinned extension icons right next to the puzzle icon (left of puzzle, right-to-left)
+        for i in (0..personalize::MAX_PINNED_EXTENSIONS).rev() {
+            let active_slot = i < pinned_count;
+            self.pinned_buttons[i].set_visible(active_slot);
+            if active_slot {
+                rx -= 36;
+                self.pinned_buttons[i].set_position(rx, toolbar_top + 1);
+                self.pinned_buttons[i].set_size(34, 34);
+            }
         }
         self.downloads_button.set_visible(has_downloads);
         if has_downloads {
@@ -954,26 +1007,6 @@ impl Browser {
         self.view.borrow_mut().replace(Page::loading());
         self.redraw();
     }
-    fn loading_host(&self) -> Option<String> {
-        let candidate = self
-            .tabs
-            .try_borrow()
-            .ok()
-            .and_then(|tabs| {
-                let tab = tabs.get(self.active.get())?;
-                if let Some((_, Destination::Address(url))) = &tab.pending {
-                    return Some(url.clone());
-                }
-                if let Some(url) = &tab.restore_url {
-                    return Some(url.clone());
-                }
-                None
-            })
-            .or_else(|| Url::parse(self.address.text().trim()).ok());
-        let host = candidate?.host_str()?.to_owned();
-        let trimmed = host.strip_prefix("www.").unwrap_or(&host);
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    }
     fn displays_loader(&self) -> bool {
         self.surface.screen.get() == Screen::Web
             && !self.is_minimized()
@@ -992,7 +1025,12 @@ impl Browser {
         })
     }
     fn navigate(&self, url: Url, _target: Option<usize>, _assets: bool) {
-        self.tabs.borrow_mut()[self.active.get()].screen = Screen::Web;
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let active = self.active.get();
+            tabs[active].screen = Screen::Web;
+            tabs[active].internal = None;
+        }
         if self.busy.get() {
             return;
         }
@@ -1027,8 +1065,11 @@ impl Browser {
             self.token.set(id);
             id
         });
+        let is_internal = matches!(target, Destination::Internal(..));
         tab.pending = Some((id, target));
-        tab.button.set_text(LOADING);
+        if !is_internal {
+            tab.button.set_text(LOADING);
+        }
         drop(tabs);
         if index == self.active.get() {
             self.show_loading();
@@ -1102,6 +1143,7 @@ impl Browser {
                 match target {
                     Destination::Address(u) => web.navigate(&u),
                     Destination::ExtensionOptions(page) => web.open_options(&page),
+                    Destination::ExtensionUrl(u) => web.open_extension_url(&u),
                     Destination::Popup(p) => {
                         let outcome = web.attach_popup(&p.0, active && !self.is_minimized());
                         drop(p);
@@ -1109,6 +1151,44 @@ impl Browser {
                             web.visible(false);
                         }
                         outcome
+                    }
+                    Destination::Internal(page, section) => {
+                        let nonce = web.internal_nonce();
+                        let html = self.render_internal_page(page, &section, &nonce);
+                        let (tab_label, addr_text, win_title) = match page {
+                            internal_pages::InternalPage::Preferences => {
+                                let a = if section.is_empty() || section == "general" {
+                                    "about:preferences".to_owned()
+                                } else {
+                                    format!("about:preferences#{section}")
+                                };
+                                ("Settings", a, format!("Settings — {}", browser_name()))
+                            }
+                            internal_pages::InternalPage::Addons => {
+                                let a = if section.is_empty() || section == "extensions" {
+                                    "about:addons".to_owned()
+                                } else {
+                                    format!("about:addons#{section}")
+                                };
+                                (
+                                    "Add-ons Manager",
+                                    a,
+                                    format!("Add-ons Manager — {}", browser_name()),
+                                )
+                            }
+                        };
+                        {
+                            let mut tabs = self.tabs.borrow_mut();
+                            tabs[i].internal = Some(page);
+                            tabs[i].button.set_text(tab_label);
+                            tabs[i].state.address = addr_text.clone();
+                            tabs[i].state.title = win_title.clone();
+                        }
+                        if active {
+                            self.address.set_text(&addr_text);
+                            self.window.set_text(&win_title);
+                        }
+                        web.load_internal_html(&html, active && !self.is_minimized())
                     }
                 }
             });
@@ -1184,6 +1264,10 @@ impl Browser {
             self.show_downloads_library();
             return;
         }
+        if let Event::ExtensionPopup(action) = event {
+            self.handle_extension_popup_action(action);
+            return;
+        }
         if let Event::Download(info) = event {
             let first_session_download = !self.downloads.has_session_download();
             let started = info.state == engine::DownloadState::InProgress
@@ -1199,7 +1283,7 @@ impl Browser {
                     InvalidateRect(h as _, ptr::null(), 0);
                 }
             }
-            if started {
+            if started && self.prefs.borrow().always_open_downloads_panel {
                 self.toggle_downloads_popup();
             }
             return;
@@ -1219,7 +1303,8 @@ impl Browser {
             | Event::ExtensionResult(..)
             | Event::Download(..)
             | Event::RetryDownload(..)
-            | Event::ShowDownloads => unreachable!(),
+            | Event::ShowDownloads
+            | Event::ExtensionPopup(..) => unreachable!(),
             Event::DocumentReady(i)
             | Event::PageFocus(i)
             | Event::VideoFocus(i, _)
@@ -1234,7 +1319,8 @@ impl Browser {
             | Event::WaitForUbo(i, _)
             | Event::OpenImage(i, _)
             | Event::FindMatches(i, ..)
-            | Event::Key(i, _) => *i,
+            | Event::Key(i, _)
+            | Event::InternalMessage(i, _) => *i,
         };
         let index = self
             .tabs
@@ -1296,8 +1382,22 @@ impl Browser {
                     self.request_install(id, listing);
                 }
             }
+            Event::InternalMessage(tab_id, raw) => {
+                self.handle_internal_message(tab_id, &raw);
+            }
             Event::Changed(_) => {
                 if let Some(i) = index {
+                    if self.tabs.borrow()[i].internal.is_some() {
+                        let web = self.tabs.borrow()[i].web.clone().unwrap();
+                        let (source, _, _, _) = web.state();
+                        if source.is_empty()
+                            || source == "about:blank"
+                            || source.starts_with("data:text/html")
+                        {
+                            return;
+                        }
+                        self.tabs.borrow_mut()[i].internal = None;
+                    }
                     let web = self.tabs.borrow()[i].web.clone().unwrap();
                     let (source, title, _, _) = web.state();
                     if let Ok(url) = Url::parse(&source) {
@@ -1562,6 +1662,12 @@ impl Browser {
                     let _ = w.menu_action(20);
                 }
             }
+            Exit => {
+                self.exit_requested.set(true);
+                unsafe {
+                    PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0);
+                }
+            }
         }
     }
     fn open_find_bar(&self) {
@@ -1608,14 +1714,287 @@ impl Browser {
     }
     fn toggle_downloads_popup(&self) {
         let owner = self.window.handle.hwnd().unwrap() as isize;
-        let btn = self.downloads_button.handle.hwnd().unwrap() as isize;
+        let anchor_btn = if self.downloads_button.visible() {
+            &self.downloads_button
+        } else {
+            &self.menu
+        };
+        let btn = anchor_btn.handle.hwnd().unwrap() as isize;
         let mut rect: RECT = unsafe { zeroed() };
         unsafe {
             GetWindowRect(btn, &mut rect);
         }
         self.downloads.toggle(owner, rect);
         unsafe {
-            InvalidateRect(btn as _, ptr::null(), 0);
+            if let Some(h) = self.downloads_button.handle.hwnd() {
+                InvalidateRect(h as _, ptr::null(), 0);
+            }
+        }
+    }
+    fn sync_pinned_toolbar(&self) -> usize {
+        let pinned_list = self.prefs.borrow().pinned_extensions.clone();
+        let rows = self.extension_rows.borrow();
+        let mut keys: [Option<String>; 3] = [None, None, None];
+        let mut icons: [Option<home_page::Bitmap>; 3] = [None, None, None];
+        let mut names: [Option<String>; 3] = [None, None, None];
+        let mut count = 0usize;
+        for key in pinned_list.iter() {
+            if count >= personalize::MAX_PINNED_EXTENSIONS {
+                break;
+            }
+            if let Some(row) = rows.iter().find(|r| r.key == *key && r.enabled) {
+                keys[count] = Some(row.key.clone());
+                icons[count] = webpackages::icon_bitmap(row);
+                names[count] = Some(row.name.clone());
+                count += 1;
+            }
+        }
+        drop(rows);
+        self.pinned_keys.replace(keys);
+        self.pinned_icons.replace(icons);
+        for (i, name) in names.into_iter().enumerate() {
+            if let Some(label) = name {
+                self.pinned_buttons[i].set_text(&label);
+            }
+        }
+        count
+    }
+    fn toggle_extensions_popup(&self) {
+        self.ext_action_popup.hide();
+        let _ = self.refresh_extensions();
+        let owner = self.window.handle.hwnd().unwrap() as isize;
+        let btn = self.extensions.handle.hwnd().unwrap() as isize;
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe {
+            GetWindowRect(btn, &mut rect);
+        }
+        let on_web_site = {
+            let tabs = self.tabs.borrow();
+            let active = self.active.get();
+            tabs.get(active).is_some_and(|t| {
+                if t.screen != Screen::Web || t.internal.is_some() {
+                    return false;
+                }
+                let live = t
+                    .web
+                    .as_ref()
+                    .map(|w| w.state().0)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| t.state.address.clone());
+                live.starts_with("https://") || live.starts_with("http://")
+            })
+        };
+        let prefs = self.prefs.borrow();
+        let rows = self.extension_rows.borrow();
+        let ordered = prefs.ordered_extension_indices(&rows);
+        let pinned_count = prefs
+            .pinned_extensions
+            .iter()
+            .filter(|k| rows.iter().any(|r| r.key == **k && r.enabled))
+            .count();
+        let can_pin_more = pinned_count < personalize::MAX_PINNED_EXTENSIONS;
+        let unpinned: Vec<&packages::Entry> = ordered
+            .into_iter()
+            .filter_map(|i| rows.get(i))
+            .filter(|r| r.enabled && !prefs.is_extension_pinned(&r.key))
+            .collect();
+        let can_remove = !private_window() && !self.installing.get();
+        let items: Vec<extensions_popup::ExtPopupItem> = unpinned
+            .iter()
+            .enumerate()
+            .map(|(pos, row)| {
+                let site_caption = if on_web_site {
+                    "Can always read and change data on this site".to_owned()
+                } else {
+                    "Can't read and change data on this site".to_owned()
+                };
+                extensions_popup::ExtPopupItem {
+                    key: row.key.clone(),
+                    name: row.name.clone(),
+                    site_caption,
+                    pinned: false,
+                    can_pin: can_pin_more,
+                    can_move_up: pos > 0,
+                    can_move_down: pos + 1 < unpinned.len(),
+                    can_remove,
+                    icon: webpackages::icon_bitmap(row),
+                }
+            })
+            .collect();
+        drop(rows);
+        drop(prefs);
+        self.extensions_popup.toggle(owner, rect, items);
+    }
+    fn click_pinned_extension(&self, handle: nwg::ControlHandle) {
+        self.extensions_popup.hide();
+        let Some(idx) = self.pinned_buttons.iter().position(|b| b.handle == handle) else {
+            return;
+        };
+        let key = self.pinned_keys.borrow()[idx].clone();
+        let Some(key) = key else {
+            return;
+        };
+        let btn = self.pinned_buttons[idx].handle.hwnd().unwrap() as isize;
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe {
+            GetWindowRect(btn, &mut rect);
+        }
+        self.open_extension_action(&key, rect);
+    }
+    fn open_extension_action(&self, key: &str, anchor: RECT) {
+        let row = self
+            .extension_rows
+            .borrow()
+            .iter()
+            .find(|r| r.key == key)
+            .cloned();
+        let Some(row) = row else {
+            return;
+        };
+        let Some(page) = webpackages::popup_page(&row) else {
+            self.open_extensions_at(&format!("detail:{key}"));
+            return;
+        };
+        let active_url = {
+            let tabs = self.tabs.borrow();
+            let active = self.active.get();
+            tabs.get(active).and_then(|t| {
+                if t.screen != Screen::Web || t.internal.is_some() {
+                    return None;
+                }
+                let live = t
+                    .web
+                    .as_ref()
+                    .map(|w| w.state().0)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| t.state.address.clone());
+                (live.starts_with("https://") || live.starts_with("http://")).then_some(live)
+            })
+        };
+        let runtime = self.shared_runtime.borrow().clone();
+        if let Some((env, bundled_id)) = runtime {
+            if let Some(url) = page.url(bundled_id.as_deref()) {
+                let owner = self.window.handle.hwnd().unwrap() as isize;
+                self.ext_action_popup.open_or_toggle(
+                    owner,
+                    anchor,
+                    row.key.clone(),
+                    url,
+                    active_url,
+                    &env,
+                );
+                return;
+            }
+        }
+        // Fallback if WebView2 runtime isn't warm yet: open centered in a tab
+        self.new_tab(Screen::Web);
+        self.queue_web(Destination::ExtensionOptions(page));
+    }
+    fn handle_extension_popup_action(&self, action: extensions_popup::ExtPopupAction) {
+        match action {
+            extensions_popup::ExtPopupAction::Open(key, anchor) => {
+                self.open_extension_action(&key, anchor);
+            }
+            extensions_popup::ExtPopupAction::OpenUrl(raw) => {
+                self.ext_action_popup.hide();
+                if let Ok(url) = Url::parse(&raw) {
+                    if url.scheme() == "chrome-extension" {
+                        self.new_tab(Screen::Web);
+                        self.queue_web(Destination::ExtensionUrl(url));
+                    } else if matches!(url.scheme(), "https" | "http") {
+                        self.open_link_tab(url, true);
+                    }
+                }
+            }
+            extensions_popup::ExtPopupAction::PinToggle(key) => {
+                let mut err_msg: Option<&'static str> = None;
+                self.edit_pref(|p| {
+                    if let Err(e) = p.toggle_pin_extension(&key) {
+                        err_msg = Some(e);
+                    }
+                });
+                if let Some(msg) = err_msg {
+                    dialogs::info(&self.window, "Extensions", msg);
+                } else {
+                    self.resize();
+                    self.redraw();
+                }
+            }
+            extensions_popup::ExtPopupAction::MoveUp(key) => {
+                let visible_keys: Vec<String> = {
+                    let prefs = self.prefs.borrow();
+                    let rows = self.extension_rows.borrow();
+                    prefs
+                        .ordered_extension_indices(&rows)
+                        .into_iter()
+                        .filter_map(|i| rows.get(i))
+                        .filter(|r| r.enabled && !prefs.is_extension_pinned(&r.key))
+                        .map(|r| r.key.clone())
+                        .collect()
+                };
+                self.edit_pref(|p| p.move_extension_up(&key, &visible_keys));
+            }
+            extensions_popup::ExtPopupAction::MoveDown(key) => {
+                let visible_keys: Vec<String> = {
+                    let prefs = self.prefs.borrow();
+                    let rows = self.extension_rows.borrow();
+                    prefs
+                        .ordered_extension_indices(&rows)
+                        .into_iter()
+                        .filter_map(|i| rows.get(i))
+                        .filter(|r| r.enabled && !prefs.is_extension_pinned(&r.key))
+                        .map(|r| r.key.clone())
+                        .collect()
+                };
+                self.edit_pref(|p| p.move_extension_down(&key, &visible_keys));
+            }
+            extensions_popup::ExtPopupAction::ManageOne(key) => {
+                self.open_extensions_at(&format!("detail:{key}"));
+            }
+            extensions_popup::ExtPopupAction::Remove(key) => {
+                let row = self
+                    .extension_rows
+                    .borrow()
+                    .iter()
+                    .find(|r| r.key == key)
+                    .cloned();
+                if let Some(row) = row {
+                    self.edit_pref(|p| {
+                        p.pinned_extensions.retain(|k| k != &key);
+                    });
+                    self.remove_extension(&row);
+                    self.resize();
+                    self.redraw();
+                }
+            }
+            extensions_popup::ExtPopupAction::Report(key) => {
+                let row = self
+                    .extension_rows
+                    .borrow()
+                    .iter()
+                    .find(|r| r.key == key)
+                    .cloned();
+                if let Some(row) = row {
+                    self.finding_listing.set(true);
+                    let id = if row.key == "web:ubo" {
+                        webpackages::UBO.to_owned()
+                    } else {
+                        row.id
+                    };
+                    let tx = self.listing_tx.clone();
+                    let n = self.notice.sender();
+                    let addons = self.addons.borrow().clone();
+                    std::thread::spawn(move || {
+                        let result = silentfox::catalog::listing_for_id(&id, &addons);
+                        if tx.send(result).is_ok() {
+                            n.notice();
+                        }
+                    });
+                }
+            }
+            extensions_popup::ExtPopupAction::ManageAll => {
+                self.open_extensions();
+            }
         }
     }
     fn show_downloads_library(&self) {
@@ -1818,12 +2197,18 @@ impl Browser {
         }
         if let Ok(result) = self.listing_rx.try_recv() {
             self.finding_listing.set(false);
-            if self.is_manager() {
-                match result {
-                    Ok(url) => self.open_catalog(url),
-                    Err(e) => self.extension_status(&e),
-                }
+            match result {
+                Ok(url) => self.open_catalog(url),
+                Err(e) => self.extension_status(&e),
             }
+        }
+        let mut received_update = false;
+        while let Ok(status) = self.update_rx.try_recv() {
+            self.update_status.replace(status);
+            received_update = true;
+        }
+        if received_update {
+            self.push_internal_pages_state();
         }
         if let Ok((id, listing, result)) = self.preview_rx.try_recv() {
             self.finish_preview(id, listing, result);
@@ -1849,11 +2234,19 @@ impl Browser {
     }
     fn extension_status(&self, msg: &str) {
         self.panel.status.replace(msg.to_owned());
+        let count = self.extension_rows.borrow().len();
+        self.refresh_rows();
         if self.is_manager() {
-            let count = self.extension_rows.borrow().len();
-            self.refresh_rows();
             self.repaint_addons(count);
-        } else {
+        }
+        let has_addons_tab = self
+            .tabs
+            .borrow()
+            .iter()
+            .any(|t| t.internal == Some(internal_pages::InternalPage::Addons));
+        if has_addons_tab {
+            self.push_internal_pages_state();
+        } else if !self.is_manager() {
             self.open_extensions();
         }
     }
@@ -1874,6 +2267,7 @@ impl Browser {
                 show_home: p.show_home_button,
                 show_extensions: p.show_extensions_button,
                 show_vpn: p.show_vpn_button,
+                auto_hide_downloads: p.auto_hide_downloads_button,
                 bookmarks_mode: p.bookmarks_bar_mode,
             }
         };
@@ -1887,6 +2281,7 @@ impl Browser {
                     p.show_home_button = updated.show_home;
                     p.show_extensions_button = updated.show_extensions;
                     p.show_vpn_button = updated.show_vpn;
+                    p.auto_hide_downloads_button = updated.auto_hide_downloads;
                     p.set_bookmarks_bar_mode(updated.bookmarks_mode);
                 });
                 app.repaint_chrome();
@@ -1926,6 +2321,29 @@ impl Browser {
         let home_h = self.home.handle.hwnd().unwrap() as isize;
         let ext_h = self.extensions.handle.hwnd().unwrap() as isize;
         let vpn_h = self.proxy_button.handle.hwnd().unwrap() as isize;
+        let dl_h = self.downloads_button.handle.hwnd().unwrap() as isize;
+        if let Some(pin_idx) = self
+            .pinned_buttons
+            .iter()
+            .position(|b| b.handle.hwnd() == Some(target as _))
+        {
+            if let Some(key) = self.pinned_keys.borrow()[pin_idx].clone() {
+                let mut rect: RECT = unsafe { zeroed() };
+                unsafe {
+                    GetWindowRect(target, &mut rect);
+                }
+                extensions_popup::show_pinned_context_menu(
+                    owner,
+                    rect,
+                    key,
+                    !private_window() && !self.installing.get(),
+                    self.web_events.clone(),
+                );
+                return true;
+            }
+        }
+        let in_tab_strip = client_pt.y < self.client_y(chrome::TAB_CONTROL_HEIGHT as i32 + 2);
+        let on_downloads = target == dl_h;
         let removable = if target == home_h {
             Some(910usize)
         } else if target == ext_h {
@@ -1935,30 +2353,77 @@ impl Browser {
         } else {
             None
         };
-        let bm_mode = self.prefs.borrow().bookmarks_bar_mode;
-        let mark_mode = |m: usize, label: &str| {
-            if bm_mode == m {
+        let (bm_mode, auto_hide_dl, always_open_dl) = {
+            let p = self.prefs.borrow();
+            (
+                p.bookmarks_bar_mode,
+                p.auto_hide_downloads_button,
+                p.always_open_downloads_panel,
+            )
+        };
+        let mark = |on: bool, label: &str| {
+            if on {
                 format!("✓  {label}")
             } else {
                 label.to_owned()
             }
         };
+        let idle = !self.busy.get();
+        let has_current_url = !self.history.borrow().is_empty();
         let mut items: Vec<(usize, String, bool)> = Vec::new();
-        if let Some(id) = removable {
+        if in_tab_strip {
+            items.extend([
+                (920, "New Tab".into(), idle),
+                (0, String::new(), false),
+                (921, "Reload Selected Tab".into(), idle),
+                (922, "Bookmark Selected Tab…".into(), idle && has_current_url),
+                (
+                    923,
+                    "Reopen Closed Tab".into(),
+                    idle && !self.closed_tabs.borrow().is_empty(),
+                ),
+                (0, String::new(), false),
+            ]);
+        } else if on_downloads {
+            items.extend([
+                (913, mark(auto_hide_dl, "Hide Button When Empty"), true),
+                (
+                    914,
+                    mark(always_open_dl, "Show Panel When Download Begins"),
+                    true,
+                ),
+                (0, String::new(), false),
+            ]);
+        } else if let Some(id) = removable {
             items.push((id, "Remove from Toolbar".into(), true));
             items.push((0, String::new(), false));
         }
         items.extend([
-            (901, mark_mode(0, "Always Show"), true),
-            (902, mark_mode(1, "Never Show"), true),
-            (903, mark_mode(2, "Only Show on New Tab"), true),
+            (901, mark(bm_mode == 0, "Always Show"), true),
+            (902, mark(bm_mode == 1, "Never Show"), true),
+            (903, mark(bm_mode == 2, "Only Show on New Tab"), true),
             (0, String::new(), false),
             (904, "Customize Toolbar…".into(), true),
         ]);
+        if self.fullscreen.get().is_some() {
+            items.push((0, String::new(), false));
+            items.push((924, "Exit Full Screen Mode".into(), true));
+        }
         match unsafe { chrome::grouped_context_menu(owner, &items, (point.x, point.y)) } {
             910 => self.edit_pref(|p| p.show_home_button = false),
             911 => self.edit_pref(|p| p.show_extensions_button = false),
             912 => self.edit_pref(|p| p.show_vpn_button = false),
+            913 => {
+                self.edit_pref(|p| p.auto_hide_downloads_button = !p.auto_hide_downloads_button);
+                self.resize();
+                self.redraw();
+            }
+            914 => self.edit_pref(|p| p.always_open_downloads_panel = !p.always_open_downloads_panel),
+            920 => self.add_tab(),
+            921 => self.history_step(0),
+            922 => self.toggle_bookmark(),
+            923 => self.reopen_tab(),
+            924 => self.toggle_fullscreen(),
             901 => self.edit_pref(|p| p.set_bookmarks_bar_mode(0)),
             902 => self.edit_pref(|p| p.set_bookmarks_bar_mode(1)),
             903 => self.edit_pref(|p| p.set_bookmarks_bar_mode(2)),
@@ -2037,24 +2502,30 @@ impl Browser {
             Some(autocomplete::Choice::Site(url)) => self.address.set_text(&url),
             None => {}
         }
-        if matches!(
-            self.address.text().trim(),
-            "about:preferences" | "silentfox:settings"
-        ) {
-            self.open_settings();
+        let raw_addr = self.address.text();
+        let trimmed_addr = raw_addr.trim();
+        if let Some(rest) = trimmed_addr
+            .strip_prefix("about:preferences")
+            .or_else(|| trimmed_addr.strip_prefix("about:settings"))
+            .or_else(|| trimmed_addr.strip_prefix("silentfox:settings"))
+        {
+            let cat = rest.trim_start_matches('#');
+            self.open_settings_at(if cat.is_empty() { "general" } else { cat });
             return;
         }
-        if matches!(
-            self.address.text().trim(),
-            "about:addons" | "silentfox:extensions"
-        ) {
-            self.open_extensions();
+        if let Some(rest) = trimmed_addr
+            .strip_prefix("about:addons")
+            .or_else(|| trimmed_addr.strip_prefix("silentfox:extensions"))
+        {
+            let view = rest.trim_start_matches('#');
+            self.open_extensions_at(if view.is_empty() { "extensions" } else { view });
             return;
         }
-        match self.address.text().trim() {
+        match trimmed_addr {
             "about:keyboard" => { shortcuts::settings(self); return; }
             "about:logins" => { logins::show(self); return; }
             "about:history" => { self.library(true); return; }
+            "about:downloads" => { self.show_downloads_library(); return; }
             _ => {}
         }
         let address = self.resolve(&self.address.text());
@@ -2160,11 +2631,11 @@ impl Browser {
         }));
         let choice = unsafe {
             let button = self.translate.handle.hwnd().unwrap() as isize;
-            let choice = chrome::browser_menu(button, self.window.handle.hwnd().unwrap() as isize, &items);
+            let choice = chrome::menu(button, self.window.handle.hwnd().unwrap() as isize, &items);
             chrome::finish_translation_menu(button);
             choice
         };
-        let Some((_, language)) = choice.checked_sub(1).and_then(|index| languages.get(index as usize)) else { return; };
+        let Some((_, language)) = choice.checked_sub(1).and_then(|index| languages.get(index)) else { return; };
         let mut target = Url::parse("https://translate.google.com/translate").unwrap();
         target.query_pairs_mut().append_pair("sl", "auto").append_pair("tl", language).append_pair("u", source.as_str());
         self.open_link_tab(target, true);
@@ -2578,6 +3049,7 @@ impl Browser {
                 } else {
                     self.redraw();
                 }
+                self.push_internal_pages_state();
             }
             Err(e) => {
                 dialogs::info(&self.window, "Settings", &e.to_string());
@@ -3016,52 +3488,74 @@ impl Browser {
         }
     }
     fn open_settings(&self) {
+        self.open_settings_at("general");
+    }
+    fn open_settings_at(&self, category: &str) {
         if self.busy.get() {
             return;
         }
+        let cat = match category {
+            "home" | "search" | "privacy" | "backup" => category,
+            _ => "general",
+        };
+        let addr = if cat == "general" {
+            "about:preferences".to_owned()
+        } else {
+            format!("about:preferences#{cat}")
+        };
         let existing = self
             .tabs
             .borrow()
             .iter()
-            .position(|t| t.screen == Screen::Settings);
-        let index = if let Some(index) = existing {
-            index
-        } else {
-            match self.append_tab(Screen::Settings) {
-                Ok(index) => index,
-                Err(error) => {
-                    self.message(&error.to_string());
-                    return;
-                }
+            .position(|t| t.internal == Some(internal_pages::InternalPage::Preferences));
+        if let Some(index) = existing {
+            let web = self.tabs.borrow()[index].web.clone();
+            if let Some(web) = web {
+                let data = self.preferences_state_json(cat, None);
+                let msg = format!(
+                    r#"{{"type":"state","select_category":"{cat}","data":{data}}}"#
+                );
+                web.post_internal_state(&msg);
             }
-        };
-        if index == self.active.get() {
-            self.address.set_text("about:preferences");
-            self.window.set_text(&format!("Settings — {}", browser_name()));
-            self.resize();
+            {
+                let mut tabs = self.tabs.borrow_mut();
+                tabs[index].button.set_text("Settings");
+                tabs[index].state.address = addr.clone();
+                tabs[index].state.title = format!("Settings — {}", browser_name());
+            }
+            if index == self.active.get() {
+                self.address.set_text(&addr);
+                self.window.set_text(&format!("Settings — {}", browser_name()));
+            } else {
+                self.select_tab(index);
+            }
             return;
         }
+        let index = match self.append_tab(Screen::Web) {
+            Ok(index) => index,
+            Err(error) => {
+                self.message(&error.to_string());
+                return;
+            }
+        };
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[index];
+            tab.internal = Some(internal_pages::InternalPage::Preferences);
             tab.button.set_text("Settings");
-            tab.state.address = "about:preferences".into();
-            tab.state.title = "Settings — SilentFox".into();
+            tab.state.address = addr.clone();
+            tab.state.title = format!("Settings — {}", browser_name());
         }
         self.select_tab(index);
+        self.address.set_text(&addr);
+        self.window.set_text(&format!("Settings — {}", browser_name()));
+        self.queue_web_at(
+            index,
+            Destination::Internal(internal_pages::InternalPage::Preferences, cat.into()),
+        );
     }
     fn open_theme_settings(&self) {
-        if self.busy.get() {
-            return;
-        }
-        self.surface
-            .category
-            .set(personalize::GROUP[personalize::THEME]);
-        self.surface.settings_offset.set(0);
-        if !self.surface.filter.text().is_empty() {
-            self.surface.filter.set_text("");
-        }
-        self.open_settings();
+        self.open_extensions_at("themes");
     }
     fn shortcut_menu(&self, index: usize) {
         let Some(tile) = self.tiles().get(index).cloned() else {
@@ -3080,7 +3574,11 @@ impl Browser {
                 self.window.handle.hwnd().unwrap() as _,
                 &[
                     (1, if pinned { "Unpin" } else { "Pin" }.into(), true),
-                    (2, "Edit shortcut…".into(), true),
+                    (2, "Edit".into(), true),
+                    (4, "Open in a New Tab".into(), !self.busy.get()),
+                    (5, "Open in a New Window".into(), true),
+                    (6, "Open in a New Private Window".into(), true),
+                    (0, String::new(), false),
                     (3, "Dismiss".into(), true),
                 ],
             )
@@ -3092,6 +3590,23 @@ impl Browser {
                 p.shortcuts.truncate(64)
             }),
             2 => self.edit_shortcut(Some(tile)),
+            4 => {
+                if let Ok(url) = Url::parse(&tile.url) {
+                    self.open_link_tab(url, true);
+                }
+            }
+            5 | 6 => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    if id == 6 || private_window() {
+                        command.arg("--private-window");
+                    }
+                    if silentfox::proxy::enabled() {
+                        command.arg(proxy_switch::VPN_WINDOW);
+                    }
+                    let _ = command.arg(&tile.url).spawn();
+                }
+            }
             3 => self.edit_pref(|p| {
                 p.shortcuts.retain(|s| s.url != tile.url);
                 if !p.dismissed_shortcuts.contains(&tile.url) {
@@ -3275,6 +3790,33 @@ impl Browser {
                     self.navigate(u, None, false)
                 }
             }
+            Ok(Some(history_library::Outcome::OpenTab(url))) => {
+                if let Ok(u) = Url::parse(&url) {
+                    self.open_link_tab(u, true);
+                }
+            }
+            Ok(Some(history_library::Outcome::OpenWindow(url))) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    if private_window() {
+                        command.arg("--private-window");
+                    }
+                    if silentfox::proxy::enabled() {
+                        command.arg(proxy_switch::VPN_WINDOW);
+                    }
+                    let _ = command.arg(&url).spawn();
+                }
+            }
+            Ok(Some(history_library::Outcome::OpenPrivateWindow(url))) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut command = std::process::Command::new(exe);
+                    command.arg("--private-window");
+                    if silentfox::proxy::enabled() {
+                        command.arg(proxy_switch::VPN_WINDOW);
+                    }
+                    let _ = command.arg(&url).spawn();
+                }
+            }
             Ok(Some(history_library::Outcome::ClearHistory)) => self.clear_data(),
             Ok(Some(history_library::Outcome::ManageSites)) => self.manage_site_data(),
             Ok(None) => {}
@@ -3404,6 +3946,9 @@ impl Browser {
         let Some(url) = self.history.borrow().get(self.position.get()).cloned() else {
             return;
         };
+        self.toggle_bookmark_for(url);
+    }
+    pub(crate) fn toggle_bookmark_for(&self, url: Url) {
         let saved = self.saved.borrow();
         let old = saved.iter().find(|item| item.url == url.as_str()).cloned();
         let mut locations = vec![vec![], vec!["Other Bookmarks".into()]];
@@ -3573,18 +4118,39 @@ impl Browser {
         }
         self.focus_active_page();
     }
+    fn sleeping_tab_count(&self) -> usize {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter(|t| t.web.as_ref().is_some_and(|w| w.is_suspended()))
+            .count()
+    }
     fn sleep_idle_tabs(&self) {
+        let (enabled, minutes) = {
+            let p = self.prefs.borrow();
+            (p.sleep_tabs, p.sleep_tabs_minutes)
+        };
+        if !enabled {
+            return;
+        }
+        let idle_limit = std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60);
         let active = self.active.get();
         let tabs = self.tabs.borrow();
         let mut slept_any = false;
         for (i, tab) in tabs.iter().enumerate() {
-            if i == active || tab.pinned || tab.manager || tab.pending.is_some() {
+            if i == active
+                || tab.pinned
+                || tab.manager
+                || tab.internal.is_some()
+                || tab.pending.is_some()
+            {
                 continue;
             }
-            if tab.last_active.elapsed() >= TAB_SLEEP_IDLE {
+            if tab.last_active.elapsed() >= idle_limit {
                 if let Some(web) = &tab.web {
                     if !web.is_suspended() && !web.is_playing_audio() {
                         web.suspend();
+                        chrome::invalidate_tab(&tab.button);
                         slept_any = true;
                     }
                 }
@@ -3593,7 +4159,36 @@ impl Browser {
         drop(tabs);
         if slept_any {
             trim_process_working_set();
+            self.push_internal_pages_state();
         }
+    }
+    fn sleep_inactive_tabs_now(&self) -> usize {
+        let active = self.active.get();
+        let tabs = self.tabs.borrow();
+        let mut count = 0usize;
+        for (i, tab) in tabs.iter().enumerate() {
+            if i == active
+                || tab.pinned
+                || tab.manager
+                || tab.internal.is_some()
+                || tab.pending.is_some()
+            {
+                continue;
+            }
+            if let Some(web) = &tab.web {
+                if !web.is_suspended() && !web.is_playing_audio() {
+                    web.suspend();
+                    chrome::invalidate_tab(&tab.button);
+                    count += 1;
+                }
+            }
+        }
+        drop(tabs);
+        if count > 0 {
+            trim_process_working_set();
+        }
+        self.push_internal_pages_state();
+        count
     }
     fn focus_active_page(&self) {
         self.video_focus_until.set(Some(Instant::now() + std::time::Duration::from_secs(2)));
@@ -3670,6 +4265,31 @@ impl Browser {
     fn add_tab(&self) {
         self.new_tab(Screen::Home)
     }
+    pub(crate) fn add_tab_after(&self, index: usize) {
+        if self.busy.get() {
+            return;
+        }
+        match self.append_tab(Screen::Home) {
+            Ok(end) => {
+                let target = {
+                    let mut tabs = self.tabs.borrow_mut();
+                    let pinned_count = tabs.iter().filter(|t| t.pinned).count();
+                    let insert_at = (index + 1).max(pinned_count).min(end);
+                    if insert_at < end {
+                        let tab = tabs.remove(end);
+                        tabs.insert(insert_at, tab);
+                    }
+                    insert_at
+                };
+                if target <= self.active.get() {
+                    self.active.set(self.active.get() + 1);
+                }
+                self.select_tab(target);
+                self.address.set_focus();
+            }
+            Err(err) => self.message(&err.to_string()),
+        }
+    }
     fn open_link_tab(&self, url: Url, activate: bool) {
         self.open_web_tab(Destination::Address(url), activate);
     }
@@ -3717,6 +4337,7 @@ impl Browser {
             pending: None,
             restore_url: None,
             screen,
+            internal: None,
             web: None,
             manager: false,
             pinned: false,
@@ -3811,80 +4432,139 @@ impl Browser {
             self.navigate(url, None, false);
         }
     }
-    fn open_menu(&self) {
+    fn open_menu(self: &Rc<Self>) {
         let ready = !self.busy.get();
         let caption = |name: &str, action| {
             let shortcut = self.prefs.borrow().keyboard.label(action);
-            if shortcut.is_empty() { name.into() } else { format!("{name}    {shortcut}") }
+            if shortcut.is_empty() {
+                name.into()
+            } else {
+                format!("{name}\t{shortcut}")
+            }
         };
+        let web_open = self.current_web().is_some();
+        let zoom_pct = self.current_web().map_or(100, |w| w.zoom_percent());
+        let current_url = self.history.borrow().get(self.position.get()).cloned();
+        let is_bookmarked = current_url.as_ref().is_some_and(|u| {
+            self.saved.borrow().iter().any(|item| item.url == u.as_str())
+        });
+        let bm_bar_visible = self.bookmarks_bar_shown();
+        let in_fullscreen = self.fullscreen.get().is_some();
         let mut items = vec![
-            (1, "New tab".into(), ready),
-            (2, "Close tab".into(), ready),
+            (1, caption("New Tab", shortcuts::Action::NewTab), ready),
+            (7, caption("New Window", shortcuts::Action::NewWindow), true),
             (
-                27,
-                caption("Reopen closed tab", shortcuts::Action::ReopenTab),
+                22,
+                caption("New Private Window", shortcuts::Action::NewPrivateWindow),
+                true,
+            ),
+            (0, String::new(), false),
+            (
+                80,
+                caption("Reopen Closed Tab", shortcuts::Action::ReopenTab),
                 ready && !self.closed_tabs.borrow().is_empty(),
             ),
-            (31, "Saved passwords".into(), !private_window()),
-            (0, String::new(), false),
-            (7, "New window".into(), true),
-            (22, "New private window".into(), true),
-            (0, String::new(), false),
-            (8, "History".into(), ready),
-            (32, caption("Clear browsing data…", shortcuts::Action::ClearData), ready),
-            (33, "Manage site cookies && data…".into(), ready),
-            (9, "Bookmarks".into(), ready),
-            (10, "Import browser data".into(), true),
+            (88, String::new(), false),
+            (
+                81,
+                caption("Clear Recent History…", shortcuts::Action::ClearData),
+                ready,
+            ),
+            (82, "Manage Site Cookies && Data…".into(), ready),
+            (89, String::new(), false),
+            (
+                83,
+                caption("Manage History", shortcuts::Action::History),
+                ready,
+            ),
+            (
+                90,
+                caption(
+                    if is_bookmarked {
+                        "Edit This Bookmark…"
+                    } else {
+                        "Bookmark Current Tab…"
+                    },
+                    shortcuts::Action::Bookmark,
+                ),
+                ready && current_url.is_some(),
+            ),
+            (
+                91,
+                caption(
+                    if bm_bar_visible {
+                        "Hide Bookmarks Toolbar"
+                    } else {
+                        "Show Bookmarks Toolbar"
+                    },
+                    shortcuts::Action::BookmarksToolbar,
+                ),
+                true,
+            ),
+            (99, String::new(), false),
+            (92, "Import Bookmarks…".into(), true),
+            (
+                93,
+                caption("Manage Bookmarks", shortcuts::Action::Bookmarks),
+                ready,
+            ),
             (11, caption("Downloads", shortcuts::Action::Downloads), true),
+            (31, "Passwords".into(), !private_window()),
+            (
+                3,
+                caption("Extensions and Themes", shortcuts::Action::Extensions),
+                ready,
+            ),
             (0, String::new(), false),
-            (12, "Zoom in".into(), self.current_web().is_some()),
-            (13, "Zoom out".into(), self.current_web().is_some()),
-            (14, "Actual size".into(), self.current_web().is_some()),
-            (18, "Save page as…".into(), self.current_web().is_some()),
-            (15, "Print…".into(), self.current_web().is_some()),
-            (19, caption("Find in page…", shortcuts::Action::Find), self.current_web().is_some()),
-            (16, caption("Full screen", shortcuts::Action::Fullscreen), true),
+            (15, caption("Print…", shortcuts::Action::Print), web_open),
+            (
+                18,
+                caption("Save Page As…", shortcuts::Action::SavePage),
+                web_open,
+            ),
+            (
+                34,
+                "Translate Page…".into(),
+                self.translation_source().is_some(),
+            ),
+            (
+                19,
+                caption("Find in Page…", shortcuts::Action::Find),
+                web_open,
+            ),
+            (44, "Zoom In\tCtrl++".into(), web_open),
+            (45, "Zoom Out\tCtrl+-".into(), web_open),
+            (
+                46,
+                caption(&format!("Actual Size ({zoom_pct}%)"), shortcuts::Action::ZoomReset),
+                web_open,
+            ),
+            (
+                16,
+                caption(
+                    if in_fullscreen {
+                        "Exit Full Screen"
+                    } else {
+                        "Full Screen"
+                    },
+                    shortcuts::Action::Fullscreen,
+                ),
+                true,
+            ),
             (0, String::new(), false),
             (17, "Settings".into(), ready),
-            (
-                28,
-                if silentfox::proxy::enabled() {
-                    "Close VPN window"
-                } else {
-                    "Open VPN window"
-                }
-                .into(),
-                ready && !private_window(),
-            ),
-            (
-                29,
-                "Configure browser proxy…".into(),
-                ready && !private_window() && !silentfox::proxy::enabled(),
-            ),
-            (3, "Manage extensions".into(), ready),
-        ];
-        if !proxy_switch::available() {
-            items.retain(|(id, _, _)| !matches!(id, 28 | 29));
-        }
-        if (webpackages::bundled_enabled() || webpackages::managed_ubo().is_some())
-            && self.current_web().is_some_and(|w| w.full_ubo)
-        {
-            items.push((5, "uBlock Origin settings".into(), ready));
-        }
-        items.extend([
+            (43, "Customize Toolbar…".into(), true),
+            (48, String::new(), false),
             (
                 20,
-                "Web developer tools".into(),
-                self.current_web().is_some(),
+                caption("Web Developer Tools", shortcuts::Action::DevTools),
+                web_open,
             ),
-            (
-                21,
-                "Browser task manager".into(),
-                self.current_web().is_some(),
-            ),
-            (23, "About SilentFox".into(), true),
-            (24, "Exit".into(), true),
-        ]);
+            (21, "Task Manager".into(), web_open),
+        ];
+        if self.tabs.borrow().len() > 1 {
+            items.push((26, "List All Tabs…".into(), ready));
+        }
         let listing = self
             .current_web()
             .and_then(|w| Url::parse(&w.state().0).ok())
@@ -3892,9 +4572,37 @@ impl Browser {
         if listing.is_some() {
             items.push((6, "Add to SilentFox…".into(), ready));
         }
-        if self.tabs.borrow().len() > 1 {
-            items.push((26, "List all tabs…".into(), ready));
+        if (webpackages::bundled_enabled() || webpackages::managed_ubo().is_some())
+            && self.current_web().is_some_and(|w| w.full_ubo)
+        {
+            items.push((5, "uBlock Origin Settings".into(), ready));
         }
+        if proxy_switch::available() {
+            items.push((49, String::new(), false));
+            items.push((
+                28,
+                if silentfox::proxy::enabled() {
+                    "Close VPN Window"
+                } else {
+                    "Open VPN Window"
+                }
+                .into(),
+                ready && !private_window(),
+            ));
+            items.push((
+                29,
+                "Configure Browser Proxy…".into(),
+                ready && !private_window() && !silentfox::proxy::enabled(),
+            ));
+        }
+        items.extend([
+            (40, "Keyboard Shortcuts…".into(), true),
+            (41, "Check for Updates…".into(), ready),
+            (47, String::new(), false),
+            (42, "About SilentFox".into(), true),
+            (0, String::new(), false),
+            (24, caption("Exit", shortcuts::Action::Exit), true),
+        ]);
         let id = unsafe {
             chrome::browser_menu(
                 self.menu.handle.hwnd().unwrap() as isize,
@@ -3904,11 +4612,11 @@ impl Browser {
         };
         match id {
             1 => self.add_tab(),
-            2 => self.close_active_tab(),
-            27 => self.reopen_tab(),
             7 if !private_window() => {
                 self.new_window_requested.set(true);
-                unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
+                unsafe {
+                    PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0);
+                }
             }
             7 | 22 => {
                 if let Ok(exe) = std::env::current_exe() {
@@ -3924,20 +4632,38 @@ impl Browser {
                     }
                 }
             }
-            8 => self.library(true),
-            32 => self.clear_data(),
-            33 => self.manage_site_data(),
-            9 => self.library(false),
-            10 => self.import_bookmarks(),
-            23 => dialogs::about(&self.window),
-            24 => {
-                self.exit_requested.set(true);
-                unsafe { PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0); }
-            }
-            31 => logins::show(self),
+            90 => self.toggle_bookmark(),
+            91 => self.edit_pref(|p| {
+                let next = if p.bookmarks_bar_mode == 1 { 0 } else { 1 };
+                p.set_bookmarks_bar_mode(next);
+            }),
+            92 => self.import_bookmarks(),
+            93 => self.library(false),
+            80 => self.reopen_tab(),
+            81 => self.clear_data(),
+            82 => self.manage_site_data(),
+            83 => self.library(true),
             11 => self.show_downloads_library(),
+            31 => logins::show(self),
+            3 => self.open_extensions(),
+            34 => self.translate_page(),
             19 => self.open_find_bar(),
-            12..=15 | 18 | 20..=21 => {
+            44 => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(12);
+                }
+            }
+            45 => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(13);
+                }
+            }
+            46 => {
+                if let Some(w) = self.current_web() {
+                    let _ = w.menu_action(14);
+                }
+            }
+            15 | 18 | 20 | 21 => {
                 if let Some(w) = self.current_web() {
                     if let Err(e) = w.menu_action(id) {
                         dialogs::info(&self.window, "Browser", &e.to_string());
@@ -3946,9 +4672,9 @@ impl Browser {
             }
             16 => self.toggle_fullscreen(),
             17 => self.open_settings(),
+            43 => self.open_customize_toolbar(),
             28 => self.proxy_action(false),
             29 => self.proxy_action(true),
-            3 => self.open_extensions(),
             6 => {
                 if let Some(url) = listing {
                     if let Some(web) = self.current_web() {
@@ -3973,6 +4699,19 @@ impl Browser {
                     if let Ok(index) = i.parse() {
                         self.switch_tab(index)
                     }
+                }
+            }
+            40 => shortcuts::settings(self),
+            41 => {
+                self.open_settings_at("general");
+                self.focus_settings_updates();
+                self.check_for_updates_async();
+            }
+            42 => dialogs::about(&self.window),
+            24 => {
+                self.exit_requested.set(true);
+                unsafe {
+                    PostMessageW(self.window.handle.hwnd().unwrap() as _, WM_NULL, 0, 0);
                 }
             }
             _ => {}
@@ -4019,38 +4758,644 @@ impl Browser {
         );
     }
     fn open_extensions(&self) {
+        self.open_extensions_at("extensions");
+    }
+    fn open_extensions_at(&self, view: &str) {
         if self.busy.get() {
             return;
         }
         if let Err(error) = self.refresh_extensions() {
             dialogs::info(&self.window, "Extensions", &error);
         }
-        let existing = self.tabs.borrow().iter().position(|t| t.manager);
-        let index = if let Some(index) = existing {
-            index
+        let detail_key = view.strip_prefix("detail:");
+        let section = if detail_key.is_some() {
+            "extensions"
         } else {
-            match self.append_tab(Screen::Web) {
-                Ok(index) => index,
-                Err(error) => {
-                    self.message(&error.to_string());
-                    return;
-                }
+            match view {
+                "themes" | "recommendations" => view,
+                _ => "extensions",
             }
         };
-        if index == self.active.get() {
-            self.resize();
-            self.redraw();
+        let addr = if section == "extensions" {
+            "about:addons".to_owned()
+        } else {
+            format!("about:addons#{section}")
+        };
+        let existing = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|t| t.internal == Some(internal_pages::InternalPage::Addons));
+        if let Some(index) = existing {
+            let web = self.tabs.borrow()[index].web.clone();
+            if let Some(web) = web {
+                let data = self.addons_state_json(section, None);
+                let msg = if let Some(dk) = detail_key {
+                    let dk_json = serde_json::to_string(dk).unwrap_or_else(|_| "\"\"".into());
+                    format!(
+                        r#"{{"type":"state","select_view":"extensions","select_detail":{dk_json},"data":{data}}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"type":"state","select_view":"{section}","data":{data}}}"#
+                    )
+                };
+                web.post_internal_state(&msg);
+            }
+            {
+                let mut tabs = self.tabs.borrow_mut();
+                tabs[index].button.set_text("Add-ons Manager");
+                tabs[index].state.address = addr.clone();
+                tabs[index].state.title = format!("Add-ons Manager — {}", browser_name());
+            }
+            if index == self.active.get() {
+                self.address.set_text(&addr);
+                self.window
+                    .set_text(&format!("Add-ons Manager — {}", browser_name()));
+            } else {
+                self.select_tab(index);
+            }
             return;
         }
+        let index = match self.append_tab(Screen::Web) {
+            Ok(index) => index,
+            Err(error) => {
+                self.message(&error.to_string());
+                return;
+            }
+        };
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[index];
-            tab.manager = true;
-            tab.button.set_text("Extensions");
-            tab.state.address = "about:addons".into();
-            tab.state.title = "Extensions — SilentFox".into();
+            tab.internal = Some(internal_pages::InternalPage::Addons);
+            tab.button.set_text("Add-ons Manager");
+            tab.state.address = addr.clone();
+            tab.state.title = format!("Add-ons Manager — {}", browser_name());
         }
         self.select_tab(index);
+        self.address.set_text(&addr);
+        self.window
+            .set_text(&format!("Add-ons Manager — {}", browser_name()));
+        self.queue_web_at(
+            index,
+            Destination::Internal(
+                internal_pages::InternalPage::Addons,
+                if detail_key.is_some() {
+                    view.into()
+                } else {
+                    section.into()
+                },
+            ),
+        );
+    }
+    fn preferences_state_json(&self, category: &str, toast: Option<&str>) -> String {
+        let prefs = self.prefs.borrow();
+        let update = self.update_status.borrow();
+        internal_pages::preferences_state_json(
+            &prefs,
+            category,
+            self.sleeping_tab_count(),
+            &update,
+            toast,
+        )
+    }
+    fn addons_state_json(&self, view: &str, toast: Option<&str>) -> String {
+        let prefs = self.prefs.borrow();
+        let rows = self.extension_rows.borrow();
+        let status = self.panel.status.borrow();
+        internal_pages::addons_state_json(
+            &prefs,
+            &rows,
+            view,
+            &status,
+            self.installing.get(),
+            toast,
+        )
+    }
+    fn render_internal_page(
+        &self,
+        page: internal_pages::InternalPage,
+        section: &str,
+        nonce: &str,
+    ) -> String {
+        match page {
+            internal_pages::InternalPage::Preferences => {
+                let prefs = self.prefs.borrow();
+                let update = self.update_status.borrow();
+                internal_pages::render_preferences_html(
+                    nonce,
+                    &prefs,
+                    section,
+                    self.sleeping_tab_count(),
+                    &update,
+                )
+            }
+            internal_pages::InternalPage::Addons => {
+                let prefs = self.prefs.borrow();
+                let rows = self.extension_rows.borrow();
+                let status = self.panel.status.borrow();
+                internal_pages::render_addons_html(
+                    nonce,
+                    &prefs,
+                    &rows,
+                    section,
+                    &status,
+                    self.installing.get(),
+                )
+            }
+        }
+    }
+    pub(crate) fn push_internal_pages_state(&self) {
+        let targets: Vec<(internal_pages::InternalPage, Rc<engine::Tab>)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| Some((t.internal?, t.web.clone()?)))
+            .collect();
+        for (page, web) in targets {
+            let data = match page {
+                internal_pages::InternalPage::Preferences => {
+                    self.preferences_state_json("general", None)
+                }
+                internal_pages::InternalPage::Addons => {
+                    self.addons_state_json("extensions", None)
+                }
+            };
+            let msg = format!(r#"{{"type":"state","data":{data}}}"#);
+            web.post_internal_state(&msg);
+        }
+    }
+    fn push_internal_toast(&self, tab_id: u64, message: &str) {
+        let web = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.web.as_ref().is_some_and(|w| w.id == tab_id))
+            .and_then(|t| t.web.clone());
+        if let Some(web) = web {
+            let payload = serde_json::json!({ "type": "toast", "message": message }).to_string();
+            web.post_internal_state(&payload);
+        }
+    }
+    fn focus_settings_updates(&self) {
+        let targets: Vec<Rc<engine::Tab>> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| {
+                (t.internal == Some(internal_pages::InternalPage::Preferences))
+                    .then(|| t.web.clone())
+                    .flatten()
+            })
+            .collect();
+        let data = self.preferences_state_json("general", None);
+        let msg = format!(
+            r#"{{"type":"state","select_category":"general","focus_section":"updates","data":{data}}}"#
+        );
+        for web in targets {
+            web.post_internal_state(&msg);
+        }
+    }
+    fn check_for_updates_async(&self) {
+        {
+            let mut st = self.update_status.borrow_mut();
+            if matches!(st.state.as_str(), "checking" | "downloading") {
+                return;
+            }
+            st.state = "checking".into();
+            st.progress = None;
+            st.message = "Checking GitHub for the latest SilentFox release…".into();
+        }
+        self.push_internal_pages_state();
+        let tx = self.update_tx.clone();
+        let notice = self.notice.sender();
+        std::thread::spawn(move || {
+            let result = updater::check_latest();
+            if tx.send(result).is_ok() {
+                notice.notice();
+            }
+        });
+    }
+    fn handle_internal_message(&self, tab_id: u64, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let action = msg["action"].as_str().unwrap_or("");
+        let payload = &msg["payload"];
+        match action {
+            "set_url_hash" => {
+                let page = payload["page"].as_str().unwrap_or("");
+                let hash = payload["hash"].as_str().unwrap_or("");
+                let addr = if hash.is_empty() {
+                    format!("about:{page}")
+                } else {
+                    format!("about:{page}#{hash}")
+                };
+                let found = self
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .position(|t| t.web.as_ref().is_some_and(|w| w.id == tab_id));
+                if let Some(i) = found {
+                    self.tabs.borrow_mut()[i].state.address = addr.clone();
+                    if i == self.active.get() {
+                        self.address.set_text(&addr);
+                    }
+                }
+            }
+            "set_pref" => {
+                let key = payload["key"].as_str().unwrap_or("");
+                let val = &payload["value"];
+                let mut restart_note: Option<&str> = None;
+                let mut prune_history = false;
+                self.edit_pref(|p| match key {
+                    "restore_sessions" => if let Some(b) = val.as_bool() { p.restore_sessions = b; },
+                    "open_links_in_tabs" => if let Some(b) = val.as_bool() { p.open_links_in_tabs = b; },
+                    "warn_close_multiple_tabs" => if let Some(b) = val.as_bool() { p.warn_close_multiple_tabs = b; },
+                    "bookmarks_bar_mode" => if let Some(n) = val.as_u64() { p.set_bookmarks_bar_mode(n as usize); },
+                    "sleep_tabs" => if let Some(b) = val.as_bool() { p.sleep_tabs = b; },
+                    "sleep_tabs_minutes" => if let Some(n) = val.as_u64() { p.sleep_tabs_minutes = (n as u32).clamp(1, 240); },
+                    "appearance" => if let Some(n) = val.as_u64() { p.appearance = (n as usize).min(2); },
+                    "toolbar_theme" => if let Some(n) = val.as_u64() { p.toolbar_theme = n as usize; },
+                    "show_theme_banners" => if let Some(b) = val.as_bool() { p.show_theme_banners = b; },
+                    "zoom" => if let Some(n) = val.as_u64() { p.zoom = (n as usize).min(personalize::ZOOMS.len() - 1); },
+                    "ask_download_location" => if let Some(b) = val.as_bool() { p.ask_download_location = b; },
+                    "auto_check_updates" => if let Some(b) = val.as_bool() { p.auto_check_updates = b; },
+                    "smooth_scroll" => if let Some(b) = val.as_bool() { p.smooth_scroll = b; },
+                    "pinch_zoom" => if let Some(b) = val.as_bool() { p.pinch_zoom = b; },
+                    "swipe_navigation" => if let Some(b) = val.as_bool() { p.swipe_navigation = b; },
+                    "rivatuner_compatibility" => if let Some(b) = val.as_bool() {
+                        if p.rivatuner_compatibility != b { restart_note = Some("Restart SilentFox to apply RivaTuner compatibility."); }
+                        p.rivatuner_compatibility = b;
+                    },
+                    "shortcut_rows" => if let Some(n) = val.as_u64() { p.shortcut_rows = (n as usize).min(1); },
+                    "recent_tiles" => if let Some(b) = val.as_bool() { p.recent_tiles = b; },
+                    "show_weather" => if let Some(b) = val.as_bool() { p.show_weather = b; },
+                    "show_wallpaper" => if let Some(b) = val.as_bool() { p.show_wallpaper = b; },
+                    "search" => if let Some(n) = val.as_u64() { p.search = (n as usize).min(3); },
+                    "suggestions" => if let Some(b) = val.as_bool() { p.suggestions = b; },
+                    "inline_completion" => if let Some(b) = val.as_bool() { p.inline_completion = b; },
+                    "tracking" => if let Some(n) = val.as_u64() { p.tracking = (n as usize).min(2); },
+                    "send_dnt" => if let Some(b) = val.as_bool() { p.send_dnt = b; },
+                    "isolate_sites" => if let Some(b) = val.as_bool() {
+                        if p.isolate_sites != b { restart_note = Some("Restart SilentFox to apply third-party cookie isolation."); }
+                        p.isolate_sites = b;
+                    },
+                    "passwords" => if let Some(b) = val.as_bool() { p.passwords = b; },
+                    "autofill" => if let Some(b) = val.as_bool() { p.autofill = b; },
+                    "history_mode" => if let Some(n) = val.as_u64() {
+                        p.history_mode = (n as usize).min(2);
+                        if p.history_mode == 0 { p.remember_browsing_history = true; }
+                    },
+                    "history_retention" => if let Some(n) = val.as_u64() {
+                        p.history_retention = (n as usize).min(4);
+                        prune_history = true;
+                    },
+                    "https_only" => if let Some(b) = val.as_bool() { p.https_only = b; },
+                    "secure_dns" => if let Some(n) = val.as_u64() {
+                        let next = (n as usize).min(5);
+                        if p.secure_dns != next { restart_note = Some("Restart SilentFox to apply Secure DNS to web tabs."); }
+                        p.secure_dns = next;
+                    },
+                    "show_vpn_button" => if let Some(b) = val.as_bool() { p.show_vpn_button = b; },
+                    _ => {}
+                });
+                if prune_history {
+                    let days = self.prefs.borrow().retention_days();
+                    if days > 0 {
+                        if let Some(db) = &self.history_db {
+                            let _ = history::prune_older_than_days(db, days);
+                        }
+                    }
+                }
+                if let Some(note) = restart_note {
+                    self.push_internal_toast(tab_id, note);
+                }
+            }
+            "set_permission" => {
+                if let (Some(idx), Some(block)) = (
+                    payload["index"].as_u64().map(|n| n as usize),
+                    payload["block"].as_bool(),
+                ) {
+                    if idx < 4 {
+                        self.edit_pref(|p| p.blocked_permissions[idx] = block);
+                    }
+                }
+            }
+            "set_home_url" => {
+                let raw_url = payload["url"].as_str().unwrap_or("").trim();
+                if raw_url.is_empty() {
+                    self.edit_pref(|p| p.home_url = None);
+                    self.push_internal_toast(tab_id, "Homepage reset to SilentFox Home.");
+                } else if let Some(parsed) = crate::url_drop::parse(raw_url) {
+                    self.edit_pref(|p| p.home_url = Some(parsed.to_string()));
+                    self.push_internal_toast(tab_id, "Custom homepage saved.");
+                } else {
+                    self.push_internal_toast(tab_id, "Enter a valid https:// address.");
+                }
+            }
+            "sleep_inactive_now" => {
+                let n = self.sleep_inactive_tabs_now();
+                let msg = if n == 0 {
+                    "No idle background tabs needed sleep right now.".into()
+                } else if n == 1 {
+                    "Put 1 background tab to sleep.".into()
+                } else {
+                    format!("Put {n} background tabs to sleep.")
+                };
+                self.push_internal_toast(tab_id, &msg);
+            }
+            "open_addons" => {
+                let view = payload["view"].as_str().unwrap_or("extensions");
+                self.open_extensions_at(view);
+            }
+            "open_settings" => {
+                let cat = payload["category"].as_str().unwrap_or("general");
+                self.open_settings_at(cat);
+            }
+            "open_shortcuts" => shortcuts::settings(self),
+            "open_about" => dialogs::about(&self.window),
+            "customize_toolbar" => {
+                let current = {
+                    let p = self.prefs.borrow();
+                    dialogs::ToolbarConfig {
+                        show_home: p.show_home_button,
+                        show_extensions: p.show_extensions_button,
+                        show_vpn: p.show_vpn_button,
+                        auto_hide_downloads: p.auto_hide_downloads_button,
+                        bookmarks_mode: p.bookmarks_bar_mode,
+                    }
+                };
+                if let Ok(updated) = dialogs::customize_toolbar(
+                    &self.window,
+                    current,
+                    proxy_switch::available(),
+                    |_| {},
+                ) {
+                    self.edit_pref(|p| {
+                        p.show_home_button = updated.show_home;
+                        p.show_extensions_button = updated.show_extensions;
+                        p.show_vpn_button = updated.show_vpn;
+                        p.auto_hide_downloads_button = updated.auto_hide_downloads;
+                        p.set_bookmarks_bar_mode(updated.bookmarks_mode);
+                    });
+                    self.repaint_chrome();
+                }
+            }
+            "import_browser_data" => self.import_bookmarks(),
+            "clear_data" => self.clear_data(),
+            "manage_site_data" => self.manage_site_data(),
+            "saved_logins" => logins::show(self),
+            "configure_clear_on_close" => {
+                self.configure_clear_on_close();
+                self.push_internal_pages_state();
+            }
+            "import_theme" => self.import_theme(),
+            "browse_themes" => {
+                self.open_catalog(silentfox::catalog::theme_search_url("dark"));
+            }
+            "browse_addons" => self.open_catalog(silentfox::catalog::home()),
+            "search_amo" => {
+                let q = payload["query"].as_str().unwrap_or("").trim();
+                self.open_catalog(silentfox::catalog::search_url(q, 1));
+            }
+            "open_catalog_url" => {
+                if let Some(u) = payload["url"].as_str().and_then(|s| Url::parse(s).ok()) {
+                    self.open_catalog(u);
+                }
+            }
+            "browse_downloads_dir" => {
+                match backup::pick_downloads_folder(&self.window) {
+                    Ok(Some(folder)) => {
+                        self.edit_pref(|p| p.downloads_dir = Some(folder));
+                        self.push_internal_toast(tab_id, "Downloads folder updated.");
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.push_internal_toast(tab_id, &e),
+                }
+            }
+            "open_downloads_dir" => {
+                let folder = self
+                    .prefs
+                    .borrow()
+                    .downloads_dir
+                    .clone()
+                    .or_else(|| {
+                        std::env::var_os("USERPROFILE").map(|u| {
+                            std::path::PathBuf::from(u)
+                                .join("Downloads")
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    })
+                    .unwrap_or_else(|| ".".into());
+                let _ = std::process::Command::new("explorer").arg(folder).spawn();
+            }
+            "check_updates" => self.check_for_updates_async(),
+            "open_releases" => {
+                if let Ok(url) = Url::parse(updater::RELEASES_PAGE) {
+                    self.open_link_tab(url, true);
+                }
+            }
+            "install_update" => {
+                let snapshot = self.update_status.borrow().clone();
+                if snapshot.state == "downloading" {
+                    return;
+                }
+                let Some(url) = snapshot.download_url.clone() else {
+                    if let Ok(url) = Url::parse(updater::RELEASES_PAGE) {
+                        self.open_link_tab(url, true);
+                    }
+                    return;
+                };
+                {
+                    let mut st = self.update_status.borrow_mut();
+                    st.state = "downloading".into();
+                    st.progress = Some(0);
+                    st.message = "Downloading SilentFox update…".into();
+                }
+                self.push_internal_pages_state();
+                self.push_internal_toast(tab_id, "Downloading SilentFox update…");
+                let tx = self.update_tx.clone();
+                let notice = self.notice.sender();
+                std::thread::spawn(move || {
+                    let base = snapshot;
+                    let result = updater::download_and_run_with_progress(&url, |pct| {
+                        let mut progress_status = base.clone();
+                        progress_status.state = "downloading".into();
+                        progress_status.progress = pct;
+                        progress_status.message = match pct {
+                            Some(p) if p >= 100 => "Launching SilentFox installer…".into(),
+                            Some(p) => format!("Downloading SilentFox update ({p}%)…"),
+                            None => "Downloading SilentFox update…".into(),
+                        };
+                        if tx.send(progress_status).is_ok() {
+                            notice.notice();
+                        }
+                    });
+                    let final_status = match result {
+                        Ok(msg) => updater::UpdateStatus {
+                            state: "installed".into(),
+                            progress: Some(100),
+                            message: msg,
+                            checked_at: Some(updater::local_time_label()),
+                            ..base
+                        },
+                        Err(err) => updater::UpdateStatus {
+                            state: "error".into(),
+                            progress: None,
+                            message: format!("Could not install update: {err}"),
+                            checked_at: Some(updater::local_time_label()),
+                            ..base
+                        },
+                    };
+                    if tx.send(final_status).is_ok() {
+                        notice.notice();
+                    }
+                });
+            }
+            "reset_privacy_stats" => {
+                privacy_stats::reset();
+                self.push_internal_pages_state();
+                self.push_internal_toast(tab_id, "Privacy protection counter reset.");
+            }
+            "export_backup" => {
+                if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+                    match backup::export_dialog(&self.window, &dir) {
+                        Ok(Some(msg)) => self.push_internal_toast(tab_id, &msg),
+                        Ok(None) => {}
+                        Err(e) => dialogs::info(&self.window, "Export Backup", &e),
+                    }
+                }
+            }
+            "import_backup" => {
+                if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+                    match backup::import_dialog(&self.window, &dir) {
+                        Ok(Some((restored, count))) => {
+                            theme::apply(&restored);
+                            self.prefs.replace(restored);
+                            if let Ok(marks) = bookmarks::read(&dir) {
+                                let _ = self.show_bookmarks(marks);
+                            }
+                            self.repaint_chrome();
+                            self.push_internal_pages_state();
+                            self.push_internal_toast(
+                                tab_id,
+                                &format!("Restored {count} bookmarks and all settings!"),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => dialogs::info(&self.window, "Import Backup", &e),
+                    }
+                }
+            }
+            "toggle_extension" => {
+                let key = payload["key"].as_str().unwrap_or("");
+                let row = self.extension_rows.borrow().iter().find(|r| r.key == key).cloned();
+                if let Some(row) = row {
+                    if row.key == "web:ubo" || row.key.starts_with("engine:") {
+                        self.web_switch(
+                            row.key.trim_start_matches("engine:").into(),
+                            Some(!row.enabled),
+                        );
+                    } else {
+                        let result = self.packages.borrow_mut().set_enabled(&row.key, !row.enabled);
+                        self.package_result(result);
+                    }
+                }
+            }
+            "extension_options" => {
+                let key = payload["key"].as_str().unwrap_or("");
+                let row = self.extension_rows.borrow().iter().find(|r| r.key == key).cloned();
+                if let Some(row) = row {
+                    if let Some(page) = webpackages::options_page(&row) {
+                        self.new_tab(Screen::Web);
+                        self.queue_web(Destination::ExtensionOptions(page));
+                    }
+                }
+            }
+            "extension_amo" => {
+                let key = payload["key"].as_str().unwrap_or("");
+                let row = self.extension_rows.borrow().iter().find(|r| r.key == key).cloned();
+                if let Some(row) = row {
+                    self.finding_listing.set(true);
+                    let id = if row.key == "web:ubo" {
+                        webpackages::UBO.to_owned()
+                    } else {
+                        row.id
+                    };
+                    let tx = self.listing_tx.clone();
+                    let n = self.notice.sender();
+                    let addons = self.addons.borrow().clone();
+                    std::thread::spawn(move || {
+                        let result = silentfox::catalog::listing_for_id(&id, &addons);
+                        if tx.send(result).is_ok() {
+                            n.notice();
+                        }
+                    });
+                }
+            }
+            "remove_extension" => {
+                let key = payload["key"].as_str().unwrap_or("");
+                let row = self.extension_rows.borrow().iter().find(|r| r.key == key).cloned();
+                if let Some(row) = row {
+                    self.remove_extension(&row);
+                }
+            }
+            "set_private_addon" => {
+                let key = payload["key"].as_str().unwrap_or("").to_owned();
+                let allow = payload["allow"].as_bool().unwrap_or(false);
+                if !key.is_empty() {
+                    self.edit_pref(|p| {
+                        p.private_addons.retain(|k| k != &key);
+                        if allow {
+                            p.private_addons.push(key.clone());
+                        }
+                    });
+                    self.push_internal_toast(
+                        tab_id,
+                        if allow {
+                            "Extension allowed in Private Windows."
+                        } else {
+                            "Extension restricted to regular windows."
+                        },
+                    );
+                }
+            }
+            "select_theme" => {
+                if let Some(idx) = payload["index"].as_u64() {
+                    self.edit_pref(|p| p.toolbar_theme = idx as usize);
+                }
+            }
+            "remove_theme_index" => {
+                if let Some(idx) = payload["index"].as_u64().map(|n| n as usize) {
+                    if idx >= 3
+                        && dialogs::confirm(
+                            &self.window,
+                            "Remove theme",
+                            "Remove this theme from SilentFox?",
+                        )
+                    {
+                        self.edit_pref(|p| {
+                            if p.toolbar_theme == idx {
+                                p.remove_active_theme();
+                            } else if let Some(pos) = idx.checked_sub(3) {
+                                if let Some(old) = p.imported_theme.take() {
+                                    p.theme_library.insert(0, old);
+                                }
+                                if pos < p.theme_library.len() {
+                                    p.theme_library.remove(pos);
+                                    if p.toolbar_theme > idx {
+                                        p.toolbar_theme -= 1;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     fn web_switch(&self, id: String, on: Option<bool>) {
         if private_window() || self.installing.replace(true) {
@@ -4887,6 +6232,16 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                             }
                             return Some(1);
                         }
+                        if let Some(pin_idx) = a
+                            .pinned_buttons
+                            .iter()
+                            .position(|b| b.handle.hwnd().unwrap() as isize == item.hwndItem)
+                        {
+                            let icons = a.pinned_icons.try_borrow().ok();
+                            let icon = icons.as_ref().and_then(|arr| arr[pin_idx].as_ref());
+                            chrome::draw(item, chrome::Face::ToolbarIcon(icon));
+                            return Some(1);
+                        }
                         for (b, g) in [
                             (&a.back, "←"),
                             (&a.forward, "→"),
@@ -4984,10 +6339,18 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                                 if t.button.handle.hwnd().unwrap() as isize == item.hwndItem {
                                     let favicon = t.web.as_ref().and_then(|web| web.favicon());
                                     let audio = t.web.as_ref().and_then(|web| web.audio_indicator());
+                                    let sleeping = !active
+                                        && t.web.as_ref().is_some_and(|web| web.is_suspended());
+                                    let raw_title = t.button.text();
+                                    let display_title = if sleeping {
+                                        format!("☾ {raw_title}")
+                                    } else {
+                                        raw_title
+                                    };
                                     chrome::draw(
                                         item,
                                         chrome::Face::Tab(
-                                            &t.button.text(),
+                                            &display_title,
                                             active,
                                             t.close.handle.hwnd().unwrap() as isize,
                                             favicon.as_deref(),
@@ -5098,11 +6461,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         0
                     };
                     let palette = theme::current();
-                    let target_host = loading.then(|| a.loading_host()).flatten();
                     unsafe {
                         let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = zeroed();
                         let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                        v.paint(hwnd, dc, ps.rcPaint, palette, elapsed_ms, target_host.as_deref());
+                        v.paint(hwnd, dc, ps.rcPaint, palette, elapsed_ms);
                         windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
                     }
                     return Some(0);
@@ -5151,7 +6513,10 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                 OnButtonClick if handle == a.star => a.toggle_bookmark(),
                 OnButtonClick if handle == a.translate => a.translate_page(),
                 OnButtonClick if handle == a.downloads_button => a.toggle_downloads_popup(),
-                OnButtonClick if handle == a.extensions => a.open_extensions(),
+                OnButtonClick if handle == a.extensions => a.toggle_extensions_popup(),
+                OnButtonClick if a.pinned_buttons.iter().any(|b| b.handle == handle) => {
+                    a.click_pinned_extension(handle)
+                }
                 OnButtonClick if handle == a.find_bar.close => a.close_find_bar(),
                 OnButtonClick if handle == a.find_bar.next => {
                     if let Some(web) = a.current_web() {
@@ -5451,6 +6816,7 @@ fn run() -> Result<(), nwg::NwgError> {
     nwg::init()?;
     let _ole = url_drop::OleRuntime::init();
     let _icons = icons::GraphicsRuntime::start();
+    privacy_stats::init(root);
     nwg::Font::set_global_family("Segoe UI")?;
     silentfox::secure_dns::select(startup_prefs.secure_dns);
     if let Ok(profile) = proxy_switch::web_profile() {
@@ -5523,6 +6889,9 @@ fn run() -> Result<(), nwg::NwgError> {
     }
     if let Some(first) = windows.first() {
         first.app.address.set_focus();
+        if first.app.prefs.borrow().auto_check_updates && !private_window() {
+            first.app.check_for_updates_async();
+        }
     }
     recovery::changed();
     startup_timing::mark("message_loop");
@@ -5545,6 +6914,7 @@ fn run() -> Result<(), nwg::NwgError> {
                     window.app.save_window_state();
                     window.app.stop_video();
                 }
+                privacy_stats::flush();
                 break;
             }
             if windows.iter().any(|window| window.app.closing.get()) {
@@ -5553,6 +6923,7 @@ fn run() -> Result<(), nwg::NwgError> {
                     if let Some(journal) = &mut journal {
                         let _ = journal.checkpoint(&windows);
                     }
+                    privacy_stats::flush();
                     break;
                 }
                 windows.retain(|window| !window.app.closing.get());

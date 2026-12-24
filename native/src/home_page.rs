@@ -48,12 +48,17 @@ impl Reading {
     }
 }
 
+#[derive(Clone)]
 pub struct Bitmap {
     width: i32,
     height: i32,
     pixels: Vec<u8>,
 }
 impl Bitmap {
+    pub fn from_rgba(image: RgbaImage) -> Self {
+        Self::new(image)
+    }
+
     pub fn tab_favicon(bytes: &[u8]) -> Option<Self> {
         let image = decode(bytes, 512, 4 << 20)?;
         let image = if image.width().max(image.height()) > 32 {

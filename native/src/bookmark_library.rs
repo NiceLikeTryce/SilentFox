@@ -1108,15 +1108,37 @@ impl Manager {
                 }
             }
             Action::View => {
+                let mark = |active: bool, label: &str| {
+                    if active {
+                        format!("✓  {label}")
+                    } else {
+                        label.to_owned()
+                    }
+                };
+                let (sort_col, sort_desc) = match self.sort {
+                    Some((col, desc)) => (Some(col), Some(desc)),
+                    None => (None, None),
+                };
                 let choice = chrome::menu(
                     hwnd(self.bar[3].handle),
                     window,
                     &[
-                        (1, "Unsorted".into(), true),
-                        (2, "Sort by Name".into(), true),
-                        (3, "Sort by Address".into(), true),
-                        (4, "Sort by Tags".into(), true),
-                        (5, "Sort by Folder".into(), true),
+                        (1, mark(sort_col.is_none(), "Unsorted"), true),
+                        (2, mark(sort_col == Some(0), "Sort by Name"), true),
+                        (3, mark(sort_col == Some(1), "Sort by Location"), true),
+                        (4, mark(sort_col == Some(2), "Sort by Tags"), true),
+                        (5, mark(sort_col == Some(3), "Sort by Folder"), true),
+                        (0, String::new(), false),
+                        (
+                            6,
+                            mark(sort_desc == Some(false), "A > Z Sort Order"),
+                            sort_col.is_some(),
+                        ),
+                        (
+                            7,
+                            mark(sort_desc == Some(true), "Z > A Sort Order"),
+                            sort_col.is_some(),
+                        ),
                     ],
                 );
                 if choice == 1 {
@@ -1125,8 +1147,24 @@ impl Manager {
                         self.list.set_column_sort_arrow(i, None);
                     }
                     self.refresh_rows();
-                } else if choice > 1 {
+                } else if (2..=5).contains(&choice) {
                     self.sort(choice - 2);
+                } else if choice == 6 || choice == 7 {
+                    if let Some((col, _)) = self.sort {
+                        let reverse = choice == 7;
+                        self.sort = Some((col, reverse));
+                        for i in 0..4 {
+                            self.list.set_column_sort_arrow(
+                                i,
+                                (i == col).then_some(if reverse {
+                                    nwg::ListViewColumnSortArrow::Down
+                                } else {
+                                    nwg::ListViewColumnSortArrow::Up
+                                }),
+                            );
+                        }
+                        self.refresh_rows();
+                    }
                 }
             }
             Action::Transfer => {
@@ -1134,13 +1172,15 @@ impl Manager {
                     hwnd(self.bar[4].handle),
                     window,
                     &[
-                        (1, "Import Bookmarks…".into(), true),
+                        (3, "Backup…".into(), true),
+                        (4, "Restore…".into(), true),
+                        (0, String::new(), false),
+                        (1, "Import Bookmarks from HTML…".into(), true),
                         (2, "Export Bookmarks to HTML…".into(), true),
-                        (3, "Back Up…".into(), true),
-                        (4, "Restore Backup (Merge)…".into(), true),
+                        (5, "Import Data from Another Browser…".into(), true),
                     ],
                 );
-                self.transfer(choice);
+                self.transfer(if choice == 5 { 1 } else { choice });
             }
             Action::Organize | Action::Context(_) => {
                 let context = matches!(action, Action::Context(_));
@@ -1167,19 +1207,36 @@ impl Manager {
                 let bookmark = matches!(first, Some(Row::Bookmark(_)));
                 let editable =
                     bookmark || matches!(first, Some(Row::Folder(ref path)) if path.len()>1);
+                let folder_sel = matches!(first, Some(Row::Folder(ref path)) if path.len() > 1);
+                let edit_label = if bookmark {
+                    "Edit Bookmark…"
+                } else if folder_sel {
+                    "Edit Folder…"
+                } else {
+                    "Edit…"
+                };
+                let delete_label = if bookmark {
+                    "Delete Bookmark"
+                } else if folder_sel {
+                    "Delete Folder"
+                } else {
+                    "Delete"
+                };
                 let items = [
                     (10, "Open".into(), first.is_some()),
                     (11, "Open in New Tab".into(), bookmark),
                     (12, "Open in New Window".into(), bookmark),
                     (16, "Open in New Private Window".into(), bookmark),
-                    (13, "Copy Link".into(), bookmark),
-                    (0, String::new(), false),
-                    (1, "New Bookmark…".into(), true),
-                    (2, "New Folder…".into(), true),
-                    (3, "Edit…".into(), editable && selection.len() == 1),
-                    (4, "Move to Folder…".into(), editable),
-                    (5, "Delete".into(), editable),
                     (6, "Show in Folder".into(), bookmark),
+                    (0, String::new(), false),
+                    (3, edit_label.into(), editable && selection.len() == 1),
+                    (5, delete_label.into(), editable),
+                    (0, String::new(), false),
+                    (13, "Copy".into(), bookmark),
+                    (0, String::new(), false),
+                    (1, "Add Bookmark…".into(), true),
+                    (2, "Add Folder…".into(), true),
+                    (4, "Move to Folder…".into(), editable),
                 ];
                 let choice = if context {
                     chrome::context_menu(window, &items, (point.x, point.y))

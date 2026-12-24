@@ -300,9 +300,9 @@ unsafe fn set_scroll_timer(hwnd: HWND, state: &State, on: bool) {
     }
 }
 
-unsafe fn draw_arrow(dc: HDC, rect: RECT, up: bool, active: bool, hovered: bool, bg: u32) {
+unsafe fn draw_arrow(dc: HDC, rect: RECT, up: bool, active: bool, hovered: bool, bg: u32, ink: u32) {
     if hovered && active {
-        let pill = theme::mix(bg, 0x00ffffff, 14);
+        let pill = theme::mix(bg, ink, 14);
         chrome::rounded_fill(
             dc,
             (
@@ -317,9 +317,9 @@ unsafe fn draw_arrow(dc: HDC, rect: RECT, up: bool, active: bool, hovered: bool,
         );
     }
     let color = if active {
-        0x00ffffff
+        ink
     } else {
-        theme::mix(bg, 0x00ffffff, 30)
+        theme::mix(bg, ink, 30)
     };
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
@@ -720,6 +720,7 @@ unsafe extern "system" fn popup_wndproc(
                         state.can_scroll_up(),
                         state.hover.get() == HoverTarget::UpArrow,
                         bg,
+                        palette.panel_ink,
                     );
                     draw_arrow(
                         buffer,
@@ -728,6 +729,7 @@ unsafe extern "system" fn popup_wndproc(
                         state.can_scroll_down(),
                         state.hover.get() == HoverTarget::DownArrow,
                         bg,
+                        palette.panel_ink,
                     );
                 }
 

@@ -492,6 +492,25 @@ pub fn delete_toolbar_folder(folder: &Path, name: &str) -> io::Result<Vec<Bookma
         items.retain(|item| item.toolbar_folder() != Some(name));
     })
 }
+pub fn sort_toolbar_folder(folder: &Path, name: &str) -> io::Result<Vec<Bookmark>> {
+    modify(folder, |items| {
+        let positions: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| (item.toolbar_folder() == Some(name)).then_some(i))
+            .collect();
+        let mut sorted: Vec<Bookmark> = positions.iter().map(|&i| items[i].clone()).collect();
+        sorted.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        for (slot, item) in positions.into_iter().zip(sorted) {
+            items[slot] = item;
+        }
+    })
+}
 pub fn update_default_title(
     folder: &Path,
     pending: &Bookmark,

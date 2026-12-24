@@ -1,0 +1,1142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Add-ons Manager</title>
+<style>
+  :root {
+    --sf-canvas: __SF_CANVAS__;
+    --sf-sidebar: __SF_SIDEBAR__;
+    --sf-box: __SF_BOX__;
+    --sf-box-hover: __SF_BOX_HOVER__;
+    --sf-field: __SF_FIELD__;
+    --sf-border: __SF_BORDER__;
+    --sf-border-strong: __SF_BORDER_STRONG__;
+    --sf-text: __SF_TEXT__;
+    --sf-muted: __SF_MUTED__;
+    --sf-accent: __SF_ACCENT__;
+    --sf-accent-hover: __SF_ACCENT_HOVER__;
+    --sf-accent-ink: __SF_ACCENT_INK__;
+    --sf-accent-soft: __SF_ACCENT_SOFT__;
+    --sf-btn-bg: __SF_BTN_BG__;
+    --sf-btn-hover: __SF_BTN_HOVER__;
+    --sf-btn-active: __SF_BTN_ACTIVE__;
+    --sf-card-shadow: __SF_CARD_SHADOW__;
+    --sf-scheme: __SF_SCHEME__;
+    color-scheme: var(--sf-scheme);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--sf-canvas);
+    color: var(--sf-text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 240px minmax(0, 1fr);
+    min-height: 100vh;
+  }
+
+  /* Exact Vanilla Firefox about:addons Left Navigation Rail */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    background: var(--sf-sidebar);
+    padding: 70px 12px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .cat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .cat-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 46px;
+    padding: 0 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .cat-btn:hover { background: var(--sf-box-hover); }
+  .cat-btn.active {
+    color: var(--sf-accent);
+    font-weight: 500;
+    background: var(--sf-accent-soft);
+  }
+  .cat-btn svg { width: 20px; height: 20px; flex-shrink: 0; }
+  .cat-badge {
+    margin-left: auto;
+    min-width: 22px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-align: center;
+    background: var(--sf-accent-soft);
+    color: var(--sf-accent);
+  }
+  .sidebar-spacer { flex: 1; }
+  .sidebar-links {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-top: 16px;
+    margin-top: 16px;
+    border-top: 1px solid var(--sf-border);
+  }
+  .sidebar-link {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-muted);
+    font: inherit;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .sidebar-link:hover { background: var(--sf-box-hover); color: var(--sf-text); }
+  .sidebar-link svg { width: 16px; height: 16px; flex-shrink: 0; }
+
+  /* Main Content Column (Exact Firefox --page-main-content-width: 664px) */
+  .main-wrap {
+    padding: 0 36px 72px 44px;
+    min-width: 0;
+  }
+  .main-inner {
+    max-width: 680px;
+    width: 100%;
+  }
+
+  /* Sticky Header (Find more add-ons + Page Heading + Gear Menu) */
+  .sticky-header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: var(--sf-canvas);
+    margin: 0 -6px;
+    padding: 20px 6px 14px 6px;
+  }
+  .main-search {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .search-label {
+    font-size: 13.5px;
+    color: var(--sf-muted);
+  }
+  .search-form {
+    display: flex;
+    align-items: center;
+    position: relative;
+    width: 280px;
+  }
+  .search-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 34px 0 12px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border-strong);
+    background: var(--sf-field);
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+  }
+  .search-input:focus {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 2px var(--sf-accent-soft);
+  }
+  .search-submit {
+    position: absolute;
+    right: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--sf-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .search-submit:hover { background: var(--sf-box-hover); color: var(--sf-text); }
+
+  .heading-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .heading-row h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 400;
+    color: var(--sf-text);
+    flex: 1;
+  }
+  .icon-btn {
+    appearance: none;
+    width: 34px;
+    height: 34px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--sf-text);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 110ms ease;
+    position: relative;
+  }
+  .icon-btn:hover { background: var(--sf-btn-hover); }
+  .icon-btn.bordered { background: var(--sf-btn-bg); border-color: var(--sf-border); }
+  .icon-btn svg { width: 18px; height: 18px; }
+
+  .status-banner {
+    margin: 10px 0 4px 0;
+    padding: 10px 14px;
+    border-radius: 6px;
+    background: var(--sf-accent-soft);
+    border: 1px solid var(--sf-accent);
+    color: var(--sf-text);
+    font-size: 13px;
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .status-banner.show { display: flex; }
+
+  /* Section Headings */
+  .section-heading {
+    margin: 22px 0 12px 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--sf-text);
+  }
+  .section-heading:first-child { margin-top: 6px; }
+
+  /* Exact Vanilla Firefox Add-on Card (.addon.card) */
+  .addon-card {
+    background: var(--sf-box);
+    border: 1px solid var(--sf-border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 14px;
+    box-shadow: var(--sf-card-shadow);
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .addon-card:hover {
+    border-color: var(--sf-border-strong);
+  }
+  .addon-card.disabled-card .addon-title,
+  .addon-card.disabled-card .addon-icon {
+    opacity: 0.62;
+  }
+  .card-top {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .addon-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: var(--sf-accent-soft);
+    color: var(--sf-accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .addon-icon svg { width: 20px; height: 20px; }
+  .addon-meta { flex: 1; min-width: 0; }
+  .addon-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .addon-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--sf-text);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .addon-title:hover { color: var(--sf-accent); text-decoration: underline; }
+  .private-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(147, 51, 234, 0.18);
+    color: #c084fc;
+  }
+  .addon-desc {
+    margin-top: 3px;
+    font-size: 13px;
+    color: var(--sf-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  /* Authentic Firefox Pill Toggle Switch (moz-toggle) */
+  .ff-toggle {
+    position: relative;
+    width: 34px;
+    height: 18px;
+    appearance: none;
+    -webkit-appearance: none;
+    border-radius: 999px;
+    border: 1.5px solid var(--sf-border-strong);
+    background: transparent;
+    cursor: pointer;
+    transition: background-color 150ms ease, border-color 150ms ease;
+    outline: none;
+  }
+  .ff-toggle::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--sf-muted);
+    transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease;
+  }
+  .ff-toggle:checked {
+    background: var(--sf-accent);
+    border-color: var(--sf-accent);
+  }
+  .ff-toggle:checked::after {
+    background: var(--sf-accent-ink);
+    transform: translate(15px, -50%);
+  }
+  .ff-toggle:disabled { opacity: 0.45; cursor: default; }
+
+  /* Floating Firefox panel-list Dropdown Menu */
+  .menu-anchor { position: relative; }
+  .panel-list {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    min-width: 215px;
+    background: var(--sf-box);
+    border: 1px solid var(--sf-border-strong);
+    border-radius: 6px;
+    padding: 5px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.42);
+    z-index: 30;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .panel-list.open { display: flex; }
+  .panel-item {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13px;
+    padding: 7px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .panel-item:hover:not(:disabled) { background: var(--sf-box-hover); }
+  .panel-item:disabled { opacity: 0.4; cursor: default; }
+  .panel-item.danger { color: #f87171; }
+  .panel-sep { height: 1px; background: var(--sf-border); margin: 4px 6px; }
+
+  /* Buttons */
+  .btn {
+    appearance: none;
+    min-height: 32px;
+    padding: 6px 14px;
+    border-radius: 4px;
+    border: 1px solid var(--sf-border);
+    background: var(--sf-btn-bg);
+    color: var(--sf-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .btn:hover:not(:disabled) { background: var(--sf-btn-hover); }
+  .btn.primary {
+    background: var(--sf-accent);
+    border-color: var(--sf-accent);
+    color: var(--sf-accent-ink);
+  }
+  .btn.primary:hover:not(:disabled) {
+    background: var(--sf-accent-hover);
+    border-color: var(--sf-accent-hover);
+  }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+
+  /* Extension Detail View (1-to-1 Firefox Detail Tabs) */
+  .detail-tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--sf-border);
+    margin: 14px 0 18px 0;
+  }
+  .detail-tab {
+    appearance: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--sf-muted);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 8px 18px;
+    cursor: pointer;
+    transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+  }
+  .detail-tab:hover { background: var(--sf-box-hover); color: var(--sf-text); }
+  .detail-tab.active {
+    color: var(--sf-accent);
+    border-bottom-color: var(--sf-accent);
+  }
+  .detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--sf-border);
+    gap: 16px;
+  }
+  .detail-row:last-child { border-bottom: none; }
+  .detail-key { font-weight: 600; font-size: 13.5px; }
+  .detail-val { color: var(--sf-muted); font-size: 13.5px; }
+  .radio-group { display: flex; gap: 18px; align-items: center; }
+  .radio-group label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; font-size: 13.5px; }
+
+  /* Themes 2-Column Visual Gallery (1-to-1 Firefox Theme Cards With Live Palette Banners!) */
+  .themes-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .theme-card {
+    background: var(--sf-box);
+    border: 1.5px solid var(--sf-border);
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: var(--sf-card-shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .theme-card.active-theme {
+    border-color: var(--sf-accent);
+    box-shadow: 0 0 0 1px var(--sf-accent);
+  }
+  .theme-banner {
+    height: 98px;
+    position: relative;
+    padding: 10px 12px 0 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    border-bottom: 1px solid var(--sf-border);
+    overflow: hidden;
+  }
+  .theme-banner.hero-banner {
+    height: 112px;
+  }
+  .theme-banner.has-art {
+    padding: 0;
+  }
+  .theme-banner-art {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .theme-banner-accent {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    opacity: 0.9;
+    pointer-events: none;
+  }
+  .theme-mini-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 0;
+  }
+  .theme-mini-tab {
+    height: 22px;
+    width: 82px;
+    border-radius: 6px 6px 0 0;
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .theme-mini-bar {
+    height: 26px;
+    margin: 0 -12px;
+    padding: 4px 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .theme-mini-url {
+    flex: 1;
+    height: 16px;
+    border-radius: 4px;
+  }
+  .theme-mini-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .theme-card-body {
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .theme-name { font-weight: 600; font-size: 14px; }
+  .theme-sub { font-size: 12px; color: var(--sf-muted); }
+
+  /* Recommendations Discovery Cards */
+  .reco-card {
+    background: var(--sf-box);
+    border: 1px solid var(--sf-border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 14px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    box-shadow: var(--sf-card-shadow);
+  }
+  .reco-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #fbbf24;
+    margin-top: 4px;
+  }
+  .cta-footer {
+    margin-top: 24px;
+    text-align: center;
+  }
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    background: var(--sf-box);
+    border: 1px solid var(--sf-accent);
+    color: var(--sf-text);
+    padding: 10px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+    z-index: 40;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 830px) {
+    .layout { grid-template-columns: 68px minmax(0, 1fr); }
+    .sidebar { padding: 70px 8px 20px 8px; align-items: center; }
+    .cat-btn span, .sidebar-link span { display: none; }
+    .cat-btn, .sidebar-link { justify-content: center; width: 44px; padding: 0; }
+    .main-wrap { padding: 0 18px 56px 18px; }
+    .theme-grid { grid-template-columns: 1fr; }
+    .search-label { display: none; }
+    .search-form { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <nav class="cat-list">
+      <button class="cat-btn" data-view="recommendations" title="Recommendations">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M10 2.5 12.2 7l5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.7l5-.7L10 2.5z"/></svg>
+        <span>Recommendations</span>
+      </button>
+      <button class="cat-btn active" data-view="extensions" title="Extensions">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.5 3.5a1.8 1.8 0 0 1 3.6 0V5H15a1 1 0 0 1 1 1v2.8h-1.2a1.8 1.8 0 0 0 0 3.6H16V15a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3h1.2a1.8 1.8 0 0 0 0-3.6H4V6a1 1 0 0 1 1-1h3.5V3.5z"/></svg>
+        <span>Extensions</span>
+        <span class="cat-badge" id="badge-ext">0</span>
+      </button>
+      <button class="cat-btn" data-view="themes" title="Themes">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M15.8 3.2a2.2 2.2 0 0 1 0 3.1l-6.6 6.6-3.4.8.8-3.4 6.6-6.6a2.2 2.2 0 0 1 2.6-.5z"/><path d="M3.5 16.5c1.6 0 2.8-.6 3.3-1.8.4-.9-.1-2-1.1-2.2-1-.2-1.9.5-2 1.5-.1.9-.6 1.8-1.4 2.1.4.3.8.4 1.2.4z"/></svg>
+        <span>Themes</span>
+        <span class="cat-badge" id="badge-themes">0</span>
+      </button>
+    </nav>
+    <div class="sidebar-spacer"></div>
+    <div class="sidebar-links">
+      <button class="sidebar-link" id="link-settings" title="SilentFox Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+        <span>SilentFox Settings</span>
+      </button>
+      <button class="sidebar-link" id="link-support" title="SilentFox Support">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7.2"/><path d="M8 7.8a2.2 2.2 0 1 1 3 2c-.7.4-1 .8-1 1.7" stroke-linecap="round"/><circle cx="10" cy="14.2" r="0.8" fill="currentColor" stroke="none"/></svg>
+        <span>SilentFox Support</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main-wrap">
+    <div class="main-inner">
+      <div class="sticky-header">
+        <div class="main-search">
+          <span class="search-label">Find more add-ons</span>
+          <form class="search-form" id="amo-search-form">
+            <input class="search-input" id="amo-search-input" type="text" placeholder="Search addons.mozilla.org" autocomplete="off"/>
+            <button class="search-submit" type="submit" title="Search Firefox Add-ons">
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+            </button>
+          </form>
+        </div>
+
+        <div class="heading-row">
+          <button class="icon-btn bordered hidden" id="btn-back" title="Back">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg>
+          </button>
+          <h1 id="page-title">Manage Your Extensions</h1>
+          <div class="menu-anchor">
+            <button class="icon-btn bordered" id="btn-gear" title="Tools for all add-ons">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+            <div class="panel-list" id="gear-menu">
+              <button class="panel-item" id="gear-check-updates">Check for Updates</button>
+              <button class="panel-item" id="gear-import-theme">Import Theme From File…</button>
+              <button class="panel-item" id="gear-browse-amo">Browse Firefox Add-ons…</button>
+              <div class="panel-sep"></div>
+              <button class="panel-item" id="gear-shortcuts">Manage Extension Shortcuts</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="status-banner" id="status-banner">
+          <span id="status-text"></span>
+        </div>
+      </div>
+
+      <!-- Dynamic Content Mount -->
+      <div id="view-root"></div>
+    </div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const NONCE = "__SF_NONCE__";
+let STATE = __SF_INITIAL_STATE__;
+let activeView = (STATE.initial_view || "extensions").startsWith("detail:")
+  ? "extensions"
+  : (STATE.initial_view || "extensions");
+let detailKey = (STATE.initial_view || "").startsWith("detail:")
+  ? STATE.initial_view.slice(7)
+  : null;
+let detailTab = "details"; // "details" | "permissions" | "preferences"
+let toastTimer = null;
+
+function send(action, payload) {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify({
+      sf_internal: true,
+      nonce: NONCE,
+      action: action,
+      payload: payload === undefined ? null : payload
+    }));
+  }
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function showToast(msg) {
+  if (!msg) return;
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+function closeAllMenus() {
+  document.querySelectorAll(".panel-list.open").forEach(m => m.classList.remove("open"));
+}
+document.addEventListener("click", e => {
+  if (!e.target.closest(".menu-anchor")) closeAllMenus();
+});
+
+function applyPalette(p) {
+  if (!p) return;
+  const root = document.documentElement.style;
+  for (const [k, v] of Object.entries(p)) root.setProperty(k, v);
+}
+
+const PUZZLE_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.5 3.5a1.8 1.8 0 0 1 3.6 0V5H15a1 1 0 0 1 1 1v2.8h-1.2a1.8 1.8 0 0 0 0 3.6H16V15a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3h1.2a1.8 1.8 0 0 0 0-3.6H4V6a1 1 0 0 1 1-1h3.5V3.5z"/></svg>';
+const DOTS_SVG = '<svg viewBox="0 0 20 20" fill="currentColor"><circle cx="4.5" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="15.5" cy="10" r="1.6"/></svg>';
+
+function renderExtensionCard(ext) {
+  const locked = STATE.busy || (STATE.private_window && (ext.key.startsWith("engine:") || ext.key === "web:ubo"));
+  return `
+    <div class="addon-card ${ext.enabled ? "" : "disabled-card"}" data-key="${esc(ext.key)}">
+      <div class="card-top">
+        <div class="addon-icon">${PUZZLE_SVG}</div>
+        <div class="addon-meta">
+          <div class="addon-title-row">
+            <a class="addon-title" data-open-detail="${esc(ext.key)}">${esc(ext.name)}</a>
+            ${ext.private_allowed ? '<span class="private-badge" title="Allowed in Private Windows">Private</span>' : ''}
+          </div>
+          <div class="addon-desc">Version ${esc(ext.version || "1.0")} &middot; ${esc(ext.status)}</div>
+        </div>
+        <div class="card-controls">
+          <input type="checkbox" class="ff-toggle" data-toggle-ext="${esc(ext.key)}" ${ext.enabled ? "checked" : ""} ${locked ? "disabled" : ""} title="${ext.enabled ? "Disable" : "Enable"} ${esc(ext.name)}"/>
+          <div class="menu-anchor">
+            <button class="icon-btn" data-menu-btn="${esc(ext.key)}" title="More Options">${DOTS_SVG}</button>
+            <div class="panel-list" data-menu-list="${esc(ext.key)}">
+              ${ext.has_options && !STATE.private_window ? `<button class="panel-item" data-ext-options="${esc(ext.key)}">Options</button>` : ""}
+              <button class="panel-item" data-open-detail="${esc(ext.key)}">Manage</button>
+              <button class="panel-item" data-ext-amo="${esc(ext.key)}">View on Firefox Add-ons</button>
+              <div class="panel-sep"></div>
+              <button class="panel-item danger" data-ext-remove="${esc(ext.key)}" ${STATE.private_window || STATE.busy ? "disabled" : ""}>Remove</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderExtensionsView() {
+  const exts = STATE.extensions || [];
+  const enabled = exts.filter(e => e.enabled);
+  const disabled = exts.filter(e => !e.enabled);
+  let html = "";
+  if (exts.length === 0) {
+    html = `<div class="addon-card" style="text-align:center; padding:36px 20px; color:var(--sf-muted)">
+      <div style="font-size:15px; font-weight:600; color:var(--sf-text); margin-bottom:6px">No extensions installed yet</div>
+      <div>Search addons.mozilla.org above or explore Recommendations to add extensions to SilentFox.</div>
+    </div>`;
+  } else {
+    if (enabled.length) {
+      html += `<div class="section-heading">Enabled</div>` + enabled.map(renderExtensionCard).join("");
+    }
+    if (disabled.length) {
+      html += `<div class="section-heading">Disabled</div>` + disabled.map(renderExtensionCard).join("");
+    }
+  }
+  html += `<div class="cta-footer"><button class="btn primary" id="btn-find-more-ext">Find more add-ons</button></div>`;
+  return html;
+}
+
+function renderDetailView(ext) {
+  const locked = STATE.busy || (STATE.private_window && (ext.key.startsWith("engine:") || ext.key === "web:ubo"));
+  let tabBody = "";
+  if (detailTab === "details") {
+    tabBody = `
+      <p style="margin:0 0 16px 0; color:var(--sf-muted)">${esc(ext.name)} runs in ${esc(ext.status)} to enhance your SilentFox browsing experience.</p>
+      <div class="detail-row">
+        <div>
+          <div class="detail-key">Run in Private Windows</div>
+          <div style="font-size:12.5px; color:var(--sf-muted)">When allowed, this extension remains active in private browsing sessions.</div>
+        </div>
+        <div class="radio-group">
+          <label><input type="radio" name="priv-run" value="1" ${ext.private_allowed ? "checked" : ""}/> Allow</label>
+          <label><input type="radio" name="priv-run" value="0" ${!ext.private_allowed ? "checked" : ""}/> Don't Allow</label>
+        </div>
+      </div>
+      <div class="detail-row"><span class="detail-key">Version</span><span class="detail-val">${esc(ext.version || "1.0")}</span></div>
+      <div class="detail-row"><span class="detail-key">Status</span><span class="detail-val">${esc(ext.status)}</span></div>
+      <div class="detail-row"><span class="detail-key">Extension ID</span><span class="detail-val"><code>${esc(ext.id)}</code></span></div>
+      <div class="detail-row">
+        <span class="detail-key">Homepage</span>
+        <button class="btn" data-ext-amo="${esc(ext.key)}">View on Firefox Add-ons</button>
+      </div>
+    `;
+  } else if (detailTab === "permissions") {
+    tabBody = `
+      <div class="detail-row">
+        <div>
+          <div class="detail-key">Required permissions for data &amp; functionality</div>
+          <div style="font-size:13px; color:var(--sf-muted); margin-top:6px">
+            &bull; Access network requests and page content inside SilentFox web tabs<br/>
+            &bull; Store extension preferences locally inside your SilentFox profile
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (detailTab === "preferences") {
+    tabBody = `
+      <div style="padding:10px 0">
+        <p style="margin:0 0 14px 0; color:var(--sf-muted)">Open ${esc(ext.name)}'s dedicated settings dashboard in a new SilentFox tab.</p>
+        <button class="btn primary" data-ext-options="${esc(ext.key)}">Open ${esc(ext.name)} Options</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="addon-card">
+      <div class="card-top">
+        <div class="addon-icon">${PUZZLE_SVG}</div>
+        <div class="addon-meta">
+          <div class="addon-title-row">
+            <span class="addon-title" style="cursor:default; text-decoration:none">${esc(ext.name)}</span>
+            ${ext.private_allowed ? '<span class="private-badge">Private</span>' : ''}
+          </div>
+          <div class="addon-desc">Version ${esc(ext.version || "1.0")} &middot; ${ext.enabled ? "Enabled" : "Disabled"}</div>
+        </div>
+        <div class="card-controls">
+          <input type="checkbox" class="ff-toggle" data-toggle-ext="${esc(ext.key)}" ${ext.enabled ? "checked" : ""} ${locked ? "disabled" : ""}/>
+          <button class="btn" data-ext-remove="${esc(ext.key)}" ${STATE.private_window || STATE.busy ? "disabled" : ""}>Remove</button>
+        </div>
+      </div>
+
+      <div class="detail-tabs">
+        <button class="detail-tab ${detailTab === "details" ? "active" : ""}" data-detail-tab="details">Details</button>
+        <button class="detail-tab ${detailTab === "permissions" ? "active" : ""}" data-detail-tab="permissions">Permissions</button>
+        ${ext.has_options && !STATE.private_window ? `<button class="detail-tab ${detailTab === "preferences" ? "active" : ""}" data-detail-tab="preferences">Preferences</button>` : ""}
+      </div>
+      <div>${tabBody}</div>
+    </div>
+  `;
+}
+
+function renderThemeCard(t, hero) {
+  const p = t.preview;
+  const hasArt = Array.isArray(p.layers) && p.layers.length > 0;
+  const bannerInner = hasArt
+    ? `<div class="theme-banner-art" data-theme-art="${t.index}"></div><div class="theme-banner-accent" style="background:${p.accent}"></div>`
+    : `
+        <div class="theme-mini-tabs">
+          <div class="theme-mini-tab" style="background:${p.selected}; color:${p.selected_ink}">
+            <span class="theme-mini-dot" style="background:${p.accent}"></span>SilentFox
+          </div>
+          <div class="theme-mini-tab" style="background:transparent; color:${p.tab_ink}; opacity:0.7">New Tab</div>
+        </div>
+        <div class="theme-mini-bar" style="background:${p.toolbar}">
+          <span class="theme-mini-dot" style="background:${p.accent}"></span>
+          <div class="theme-mini-url" style="background:${p.field}"></div>
+        </div>
+      `;
+  return `
+    <div class="theme-card ${t.active ? "active-theme" : ""}" style="${hero ? "margin-bottom:20px" : ""}">
+      <div class="theme-banner ${hero ? "hero-banner" : ""} ${hasArt ? "has-art" : ""}" style="background-color:${p.frame}">
+        ${bannerInner}
+      </div>
+      <div class="theme-card-body">
+        <div>
+          <div class="theme-name">${esc(t.name)}</div>
+          <div class="theme-sub">${t.active ? "Enabled" : (t.imported ? "Imported Firefox theme" : "Built-in theme")}</div>
+        </div>
+        <div class="card-controls">
+          ${t.active
+            ? (t.index !== 0 ? `<button class="btn" data-enable-theme="0">Disable</button>` : `<span class="cat-badge">Active</span>`)
+            : `<button class="btn primary" data-enable-theme="${t.index}">Enable</button>`
+          }
+          ${t.imported ? `<button class="btn" data-remove-theme="${t.index}" title="Remove theme">Remove</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderThemesView() {
+  const themes = STATE.themes || [];
+  const active = themes.find(t => t.active);
+  const others = themes.filter(t => !t.active);
+  return `
+    <div class="themes-toolbar">
+      <label style="display:inline-flex; align-items:center; gap:9px; cursor:pointer; font-size:13.5px">
+        <input type="checkbox" class="ff-toggle" id="toggle-theme-banners" ${STATE.show_theme_banners ? "checked" : ""}/>
+        <span>Animated theme banners</span>
+      </label>
+      <div style="display:flex; gap:8px">
+        <button class="btn" id="btn-import-theme-file">Import Theme (.xpi)…</button>
+        <button class="btn primary" id="btn-browse-themes-amo">Find more themes</button>
+      </div>
+    </div>
+    ${active ? `<div class="section-heading">Enabled</div>${renderThemeCard(active, true)}` : ""}
+    <div class="section-heading">Saved Themes</div>
+    <div class="theme-grid">
+      ${others.map(t => renderThemeCard(t, false)).join("")}
+    </div>
+  `;
+}
+
+function renderRecommendationsView() {
+  const recos = STATE.recommendations || [];
+  return `
+    <p style="margin:0 0 18px 0; color:var(--sf-muted)">Hand-picked privacy and browsing extensions compatible with SilentFox. Click Add to SilentFox to inspect and install from Mozilla Add-ons.</p>
+    ${recos.map(r => `
+      <div class="reco-card">
+        <div class="addon-icon">${PUZZLE_SVG}</div>
+        <div class="addon-meta">
+          <div class="addon-title-row">
+            <span class="addon-title" style="cursor:default; text-decoration:none">${esc(r.name)}</span>
+            <span style="font-size:12px; color:var(--sf-muted)">by ${esc(r.author)}</span>
+          </div>
+          <div class="addon-desc" style="white-space:normal">${esc(r.summary)}</div>
+          <div class="reco-badge">&#9733; ${esc(r.rating)} &middot; Recommended</div>
+        </div>
+        <div class="card-controls">
+          ${r.installed
+            ? `<button class="btn" disabled>Installed</button>`
+            : `<button class="btn primary" data-reco-url="${esc(r.url)}">+ Add to SilentFox</button>`
+          }
+        </div>
+      </div>
+    `).join("")}
+    <div class="cta-footer"><button class="btn" id="btn-find-more-reco">Explore all on addons.mozilla.org</button></div>
+  `;
+}
+
+function render() {
+  applyPalette(STATE.css);
+  const exts = STATE.extensions || [];
+  const themes = STATE.themes || [];
+  document.getElementById("badge-ext").textContent = String(exts.length);
+  document.getElementById("badge-themes").textContent = String(themes.length);
+
+  document.querySelectorAll(".cat-btn").forEach(btn => {
+    btn.classList.toggle("active", !detailKey && btn.dataset.view === activeView);
+  });
+
+  const banner = document.getElementById("status-banner");
+  if (STATE.status) {
+    document.getElementById("status-text").textContent = STATE.status;
+    banner.classList.add("show");
+  } else {
+    banner.classList.remove("show");
+  }
+
+  const backBtn = document.getElementById("btn-back");
+  const titleEl = document.getElementById("page-title");
+  const root = document.getElementById("view-root");
+
+  const detailExt = detailKey ? exts.find(e => e.key === detailKey) : null;
+  if (detailExt) {
+    backBtn.classList.remove("hidden");
+    titleEl.textContent = detailExt.name;
+    root.innerHTML = renderDetailView(detailExt);
+  } else {
+    detailKey = null;
+    backBtn.classList.add("hidden");
+    if (activeView === "themes") {
+      titleEl.textContent = "Manage Your Themes";
+      root.innerHTML = renderThemesView();
+    } else if (activeView === "recommendations") {
+      titleEl.textContent = "Personalize Your SilentFox";
+      root.innerHTML = renderRecommendationsView();
+    } else {
+      titleEl.textContent = "Manage Your Extensions";
+      root.innerHTML = renderExtensionsView();
+    }
+  }
+
+  wireDynamicHandlers();
+}
+
+function wireDynamicHandlers() {
+  document.querySelectorAll("[data-open-detail]").forEach(el => {
+    el.addEventListener("click", e => {
+      e.preventDefault();
+      closeAllMenus();
+      detailKey = el.dataset.openDetail;
+      detailTab = "details";
+      render();
+      window.scrollTo({ top: 0, behavior: "instant" });
+    });
+  });
+  document.querySelectorAll("[data-toggle-ext]").forEach(el => {
+    el.addEventListener("change", () => send("toggle_extension", { key: el.dataset.toggleExt }));
+  });
+  document.querySelectorAll("[data-menu-btn]").forEach(btn => {
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      const key = btn.dataset.menuBtn;
+      const list = document.querySelector(`[data-menu-list="${CSS.escape(key)}"]`);
+      const wasOpen = list && list.classList.contains("open");
+      closeAllMenus();
+      if (list && !wasOpen) list.classList.add("open");
+    });
+  });
+  document.querySelectorAll("[data-ext-options]").forEach(btn => {
+    btn.addEventListener("click", () => { closeAllMenus(); send("extension_options", { key: btn.dataset.extOptions }); });
+  });
+  document.querySelectorAll("[data-ext-amo]").forEach(btn => {
+    btn.addEventListener("click", () => { closeAllMenus(); send("extension_amo", { key: btn.dataset.extAmo }); });
+  });
+  document.querySelectorAll("[data-ext-remove]").forEach(btn => {
+    btn.addEventListener("click", () => { closeAllMenus(); send("remove_extension", { key: btn.dataset.extRemove }); });
+  });
+  document.querySelectorAll("[data-detail-tab]").forEach(btn => {
+    btn.addEventListener("click", () => { detailTab = btn.dataset.detailTab; render(); });
+  });
+  document.querySelectorAll('input[name="priv-run"]').forEach(r => {
+    r.addEventListener("change", () => {
+      if (detailKey) send("set_private_addon", { key: detailKey, allow: r.value === "1" });
+    });
+  });
+  document.querySelectorAll("[data-theme-art]").forEach(el => {
+    const idx = Number(el.dataset.themeArt);
+    const theme = (STATE.themes || []).find(t => t.index === idx);
+    if (!theme || !theme.preview || !Array.isArray(theme.preview.layers) || !theme.preview.layers.length) return;
+    const layers = theme.preview.layers;
+    el.style.backgroundImage = layers.map(l => l.css_image).join(", ");
+    el.style.backgroundPosition = layers.map(l => l.position).join(", ");
+    el.style.backgroundRepeat = layers.map(l => l.repeat).join(", ");
+    el.style.backgroundSize = layers.map(l => l.size).join(", ");
+  });
+  document.querySelectorAll("[data-enable-theme]").forEach(btn => {
+    btn.addEventListener("click", () => send("select_theme", { index: Number(btn.dataset.enableTheme) }));
+  });
+  document.querySelectorAll("[data-remove-theme]").forEach(btn => {
+    btn.addEventListener("click", () => send("remove_theme_index", { index: Number(btn.dataset.removeTheme) }));
+  });
+  document.querySelectorAll("[data-reco-url]").forEach(btn => {
+    btn.addEventListener("click", () => send("open_catalog_url", { url: btn.dataset.recoUrl }));
+  });
+  const bannersToggle = document.getElementById("toggle-theme-banners");
+  if (bannersToggle) {
+    bannersToggle.addEventListener("change", e => send("set_pref", { key: "show_theme_banners", value: e.target.checked }));
+  }
+  const importThemeBtn = document.getElementById("btn-import-theme-file");
+  if (importThemeBtn) importThemeBtn.addEventListener("click", () => send("import_theme"));
+  const browseThemesBtn = document.getElementById("btn-browse-themes-amo");
+  if (browseThemesBtn) browseThemesBtn.addEventListener("click", () => send("browse_themes"));
+  const findMoreExt = document.getElementById("btn-find-more-ext");
+  if (findMoreExt) findMoreExt.addEventListener("click", () => send("browse_addons"));
+  const findMoreReco = document.getElementById("btn-find-more-reco");
+  if (findMoreReco) findMoreReco.addEventListener("click", () => send("browse_addons"));
+}
+
+// Static shell handlers
+document.querySelectorAll(".cat-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    detailKey = null;
+    activeView = btn.dataset.view;
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    send("set_url_hash", { page: "addons", hash: activeView === "extensions" ? "" : activeView });
+  });
+});
+document.getElementById("btn-back").addEventListener("click", () => {
+  detailKey = null;
+  render();
+});
+document.getElementById("btn-gear").addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = document.getElementById("gear-menu");
+  const open = menu.classList.contains("open");
+  closeAllMenus();
+  if (!open) menu.classList.add("open");
+});
+document.getElementById("gear-check-updates").addEventListener("click", () => { closeAllMenus(); send("check_updates"); showToast("Checking for updates…"); });
+document.getElementById("gear-import-theme").addEventListener("click", () => { closeAllMenus(); send("import_theme"); });
+document.getElementById("gear-browse-amo").addEventListener("click", () => { closeAllMenus(); send("browse_addons"); });
+document.getElementById("gear-shortcuts").addEventListener("click", () => { closeAllMenus(); send("open_shortcuts"); });
+document.getElementById("link-settings").addEventListener("click", () => send("open_settings", { category: "general" }));
+document.getElementById("link-support").addEventListener("click", () => send("open_about"));
+
+document.getElementById("amo-search-form").addEventListener("submit", e => {
+  e.preventDefault();
+  const q = document.getElementById("amo-search-input").value.trim();
+  if (q) send("search_amo", { query: q });
+  else send("browse_addons");
+});
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener("message", ev => {
+    try {
+      const msg = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+      if (msg && msg.type === "state") {
+        if (msg.select_view) { detailKey = null; activeView = msg.select_view; }
+        if (msg.select_detail) { activeView = "extensions"; detailKey = msg.select_detail; detailTab = "details"; }
+        STATE = msg.data;
+        render();
+        if (msg.data && msg.data.toast) showToast(msg.data.toast);
+      } else if (msg && msg.type === "toast") {
+        showToast(msg.message);
+      }
+    } catch (_) {}
+  });
+}
+
+render();
+</script>
+</body>
+</html>

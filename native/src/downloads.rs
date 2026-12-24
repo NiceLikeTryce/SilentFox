@@ -19,14 +19,16 @@ use windows_sys::Win32::{
         },
     },
     UI::{
+        Controls::DRAWITEMSTRUCT,
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
             GetWindowRect, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
             ShowWindow, GWLP_USERDATA, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
-            WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-            WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
+            WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN,
+            WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -400,6 +402,8 @@ unsafe extern "system" fn popup_wndproc(
             }
             0
         }
+        WM_MEASUREITEM if chrome::measure_menu(lparam) => 1,
+        WM_DRAWITEM if lparam != 0 && chrome::draw_menu(&*(lparam as *const DRAWITEMSTRUCT)) => 1,
         WM_RBUTTONUP => {
             let x = lparam as i16 as i32;
             let y = (lparam >> 16) as i16 as i32;
@@ -415,7 +419,7 @@ unsafe extern "system" fn popup_wndproc(
                     match item.state {
                         DownloadState::Completed => {
                             menu.push((1, "Open File".into(), true));
-                            menu.push((2, "Open Containing Folder".into(), true));
+                            menu.push((2, "Show in Folder".into(), true));
                         }
                         DownloadState::InProgress => {
                             menu.push((
@@ -431,9 +435,13 @@ unsafe extern "system" fn popup_wndproc(
                     }
                     menu.push((0, String::new(), false));
                     menu.push((6, "Copy Download Link".into(), !item.uri.is_empty()));
-                    menu.push((7, "Remove From History".into(), true));
+                    menu.push((0, String::new(), false));
                     if item.state == DownloadState::Completed {
-                        menu.push((8, "Delete File".into(), true));
+                        menu.push((8, "Delete".into(), true));
+                    }
+                    menu.push((7, "Remove From History".into(), true));
+                    if item.state != DownloadState::InProgress {
+                        menu.push((9, "Clear Preview Panel".into(), true));
                     }
                     state.in_menu.set(true);
                     let choice = chrome::context_menu(hwnd, &menu, (pt.x, pt.y));
@@ -479,6 +487,7 @@ unsafe extern "system" fn popup_wndproc(
                             let _ = std::fs::remove_file(&item.path);
                             state.remove_item(item.id);
                         }
+                        9 => state.clear_finished(),
                         _ => {}
                     }
                 }
@@ -648,7 +657,7 @@ unsafe extern "system" fn popup_wndproc(
                     right: rect.right - 14,
                     bottom: rect.bottom - FOOTER_HEIGHT,
                 };
-                let mut msg = chrome::wide("No recent downloads");
+                let mut msg = chrome::wide("No downloads for this session.");
                 DrawTextW(
                     dc,
                     msg.as_mut_ptr(),

@@ -6,8 +6,8 @@ use std::{
     rc::Rc,
 };
 use windows_sys::Win32::{
-    Foundation::RECT,
-    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn},
     UI::{Controls::*, WindowsAndMessaging::*},
 };
 
@@ -23,6 +23,9 @@ struct Library {
 
 pub(super) enum Outcome {
     Open(String),
+    OpenTab(String),
+    OpenWindow(String),
+    OpenPrivateWindow(String),
     ClearHistory,
     ManageSites,
 }
@@ -353,6 +356,10 @@ where
     let finished = done.clone();
     let output = result.clone();
     let events_view = view.clone();
+    let delete_cb: Rc<dyn Fn(&str) -> bool> = Rc::new(delete_url);
+    let forget_cb: Rc<dyn Fn(&str) -> bool> = Rc::new(forget_site);
+    let delete_ev = delete_cb.clone();
+    let forget_ev = forget_cb.clone();
     let win_rc = Rc::new(win);
     let win_ev = win_rc.clone();
     let events = nwg::full_bind_event_handler(&win_rc.handle, move |event, _, control| match event {
@@ -370,7 +377,7 @@ where
         nwg::Event::OnButtonClick if control == delete_btn => {
             if let Some(index) = events_view.selected() {
                 let url = events_view.rows.borrow()[index].url.clone();
-                if delete_url(&url) {
+                if delete_ev(&url) {
                     events_view.rows.borrow_mut().remove(index);
                     events_view.refresh();
                 }
@@ -386,7 +393,7 @@ where
                         &format!(
                             "Remove all browsing history, cookies, and cached site data for {site}?"
                         ),
-                    ) && forget_site(&site)
+                    ) && forget_ev(&site)
                     {
                         events_view.rows.borrow_mut().retain(|r| {
                             history::url_site(&r.url).as_deref() != Some(site.as_str())
@@ -409,8 +416,12 @@ where
         _ => {}
     });
     let tree_view = view.clone();
+    let ctx_view = view.clone();
+    let ctx_win = win_rc.clone();
+    let ctx_done = done.clone();
+    let ctx_out = result.clone();
     let tree_notifications =
-        nwg::bind_raw_event_handler(&win_rc.handle, 0x10110, move |_, message, _, l| unsafe {
+        nwg::bind_raw_event_handler(&win_rc.handle, 0x10110, move |_, message, w, l| unsafe {
             if message == WM_NOTIFY && l != 0 {
                 let note = &*(l as *const NMHDR);
                 if note.hwndFrom == tree_handle
@@ -418,6 +429,106 @@ where
                 {
                     tree_view.refresh();
                 }
+            } else if message == WM_CONTEXTMENU && w as isize == list_handle {
+                let mut pt = if l == -1 {
+                    let mut r: RECT = zeroed();
+                    GetWindowRect(list_handle, &mut r);
+                    POINT {
+                        x: (r.left + r.right) / 2,
+                        y: (r.top + r.bottom) / 2,
+                    }
+                } else {
+                    POINT {
+                        x: l as i16 as i32,
+                        y: (l >> 16) as i16 as i32,
+                    }
+                };
+                if l != -1 {
+                    let mut local = pt;
+                    ScreenToClient(list_handle, &mut local);
+                    let mut hit: LVHITTESTINFO = zeroed();
+                    hit.pt = local;
+                    let row_idx = SendMessageW(
+                        list_handle,
+                        LVM_HITTEST,
+                        0,
+                        (&mut hit as *mut LVHITTESTINFO) as isize,
+                    );
+                    if row_idx >= 0 {
+                        for prev in ctx_view.list.selected_items() {
+                            ctx_view.list.select_item(prev, false);
+                        }
+                        ctx_view.list.select_item(row_idx as usize, true);
+                    }
+                } else {
+                    let mut r: RECT = zeroed();
+                    GetWindowRect(list_handle, &mut r);
+                    pt = POINT {
+                        x: r.left + 40,
+                        y: r.top + 40,
+                    };
+                }
+                let Some(index) = ctx_view.selected() else {
+                    return Some(0);
+                };
+                let url = ctx_view.rows.borrow()[index].url.clone();
+                let has_site = history::url_site(&url).is_some();
+                let items = [
+                    (1, "Open".into(), true),
+                    (2, "Open in New Tab".into(), true),
+                    (3, "Open in New Window".into(), true),
+                    (4, "Open in New Private Window".into(), true),
+                    (0, String::new(), false),
+                    (5, "Copy".into(), true),
+                    (0, String::new(), false),
+                    (6, "Delete Page".into(), true),
+                    (7, "Forget About This Site…".into(), has_site),
+                ];
+                let choice = chrome::context_menu(hwnd(ctx_win.handle), &items, (pt.x, pt.y));
+                match choice {
+                    1 => {
+                        ctx_out.replace(Some(Outcome::Open(url)));
+                        ctx_done.set(true);
+                    }
+                    2 => {
+                        ctx_out.replace(Some(Outcome::OpenTab(url)));
+                        ctx_done.set(true);
+                    }
+                    3 => {
+                        ctx_out.replace(Some(Outcome::OpenWindow(url)));
+                        ctx_done.set(true);
+                    }
+                    4 => {
+                        ctx_out.replace(Some(Outcome::OpenPrivateWindow(url)));
+                        ctx_done.set(true);
+                    }
+                    5 => nwg::Clipboard::set_data_text(&*ctx_win, &url),
+                    6 => {
+                        if delete_cb(&url) {
+                            ctx_view.rows.borrow_mut().remove(index);
+                            ctx_view.refresh();
+                        }
+                    }
+                    7 => {
+                        if let Some(site) = history::url_site(&url) {
+                            if dialogs::confirm(
+                                &ctx_win,
+                                "Forget About This Site",
+                                &format!(
+                                    "Remove all browsing history, cookies, and cached site data for {site}?"
+                                ),
+                            ) && forget_cb(&site)
+                            {
+                                ctx_view.rows.borrow_mut().retain(|r| {
+                                    history::url_site(&r.url).as_deref() != Some(site.as_str())
+                                });
+                                ctx_view.refresh();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Some(0);
             }
             None
         })?;

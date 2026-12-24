@@ -1315,6 +1315,7 @@ pub enum Face<'a> {
     Action(&'a str),
     Tab(&'a str, bool, HWND, Option<&'a crate::home_page::Bitmap>, Option<bool>),
     Glyph(&'a str),
+    ToolbarIcon(Option<&'a crate::home_page::Bitmap>),
     Navigation(&'a str),
     NewTab,
     CloseTab(bool, HWND),
@@ -2171,6 +2172,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, face: Face<'_>) {
             | Face::Bookmark(..)
             | Face::BookmarkFolder(_)
             | Face::Glyph(_)
+            | Face::ToolbarIcon(_)
             | Face::Navigation(_)
             | Face::Vpn(_)
     ) {
@@ -2294,7 +2296,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     let artwork = (strip
         || matches!(
             face,
-            Face::Glyph(_) | Face::Navigation(_) | Face::Vpn(_) | Face::Bookmark(..) | Face::BookmarkFolder(_)
+            Face::Glyph(_)
+                | Face::ToolbarIcon(_)
+                | Face::Navigation(_)
+                | Face::Vpn(_)
+                | Face::Bookmark(..)
+                | Face::BookmarkFolder(_)
         ))
         && crate::theme::paint_header(dc, item.hwndItem, r);
     let (text, label, selected) = match face {
@@ -2310,6 +2317,7 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
         }
         Face::Tile(s, _) => (s, true, false),
         Face::Glyph(s) | Face::Navigation(s) | Face::FieldGlyph(s) => (s, false, false),
+        Face::ToolbarIcon(_) => ("", false, false),
         Face::NewTab => ("+", false, false),
         Face::CloseTab(active, _) => ("×", false, active),
         Face::Bookmark(s, _) | Face::BookmarkFolder(s) => (s, true, false),
@@ -2709,11 +2717,11 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
                 alpha,
             );
         }
-    } else if extensions {
+    } else if extensions || matches!(face, Face::ToolbarIcon(_)) {
         if interacted {
             let diameter = ((r.right - r.left).min(r.bottom - r.top) - 4).max(0) as f32;
-            // Center on the visible weight of the asymmetric puzzle glyph.
-            let left = (r.left + r.right) as f32 / 2.0 - diameter / 2.0 - 1.5;
+            let shift_x = if extensions { -1.5 } else { 0.0 };
+            let left = (r.left + r.right) as f32 / 2.0 - diameter / 2.0 + shift_x;
             let top = (r.top + r.bottom) as f32 / 2.0 - diameter / 2.0;
             rounded_fill(
                 dc,
@@ -2792,6 +2800,22 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, face: Face<'_>, over_home: bool) {
     } else {
         ink
     };
+    if let Face::ToolbarIcon(bitmap) = face {
+        let side = 20;
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let slot = RECT {
+            left: cx - side / 2,
+            top: cy - side / 2,
+            right: cx + side / 2,
+            bottom: cy + side / 2,
+        };
+        if !bitmap.is_some_and(|img| img.paint_icon(dc, slot)) {
+            crate::icons::Icon::Extensions.paint(dc, r, ink);
+        }
+        RestoreDC(dc, saved);
+        return;
+    }
     if let Face::Tab(title, _, _, favicon, audio) = face {
         let audio_hot = if audio.is_some() {
             let over_audio = drag == 0
@@ -3009,21 +3033,31 @@ unsafe fn draw_weather_text(dc: HDC, r: RECT, city: &str, temperature: &str, det
     SelectObject(dc, previous);
 }
 const MENU_TAG: usize = 0x436f7665;
-const SETTINGS_MENU_TAG: usize = MENU_TAG + 8;
+const MENU_SEP_TAG: usize = MENU_TAG + 100;
+const SETTINGS_MENU_TAG: usize = MENU_TAG + 101;
+const SETTINGS_SEP_TAG: usize = MENU_TAG + 102;
+const BROWSER_MENU_TAG: usize = MENU_TAG + 103;
 type MenuIconEntry = (usize, Option<std::rc::Rc<crate::home_page::Bitmap>>);
 thread_local! {
     static MENU_ICONS: std::cell::RefCell<Vec<MenuIconEntry>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-const MENU_GROUPS: [(&str, &[usize]); 5] = [
-    ("Bookmarks", &[9, 10]),
-    ("Extensions", &[3, 5, 6]),
-    ("Zoom", &[12, 13, 14]),
-    ("More tools", &[4, 20, 21, 26]),
+const MENU_GROUPS: [(&str, &[usize]); 8] = [
+    ("Bookmarks", &[90, 91, 92, 93, 99]),
+    ("History", &[80, 81, 82, 83, 88, 89]),
+    ("Zoom", &[44, 45, 46]),
+    ("More Tools", &[43, 20, 21, 26, 28, 29, 5, 6, 48, 49]),
+    ("Help", &[40, 41, 42, 47]),
+    ("Move Tab", &[501, 502, 503]),
+    ("Close Multiple Tabs", &[511, 512, 513, 519]),
     ("Bookmarks Toolbar", &[901, 902, 903]),
 ];
 
 fn themed_menu_item(kind: u32, tag: usize) -> bool {
-    kind == ODT_MENU && (tag == SETTINGS_MENU_TAG || (MENU_TAG..=MENU_TAG + MENU_GROUPS.len()).contains(&tag))
+    kind == ODT_MENU
+        && (matches!(
+            tag,
+            MENU_TAG | MENU_SEP_TAG | SETTINGS_MENU_TAG | SETTINGS_SEP_TAG | BROWSER_MENU_TAG
+        ) || (MENU_TAG + 1..=MENU_TAG + MENU_GROUPS.len()).contains(&tag))
 }
 
 unsafe fn style_menu_item(menu: HMENU, item: u32, by_position: bool, tag: usize) {
@@ -3037,6 +3071,21 @@ unsafe fn style_menu_item(menu: HMENU, item: u32, by_position: bool, tag: usize)
     SetMenuItemInfoW(menu, item, i32::from(by_position), &info);
 }
 
+unsafe fn style_menu_separator(menu: HMENU, position: u32, settings: bool) {
+    let info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as _,
+        fMask: MIIM_FTYPE | MIIM_DATA,
+        fType: MFT_SEPARATOR | MFT_OWNERDRAW,
+        dwItemData: if settings {
+            SETTINGS_SEP_TAG
+        } else {
+            MENU_SEP_TAG
+        },
+        ..zeroed()
+    };
+    SetMenuItemInfoW(menu, position, 1, &info);
+}
+
 pub unsafe fn measure_menu(l: isize) -> bool {
     let Some(item) = (l as *mut MEASUREITEMSTRUCT).as_mut() else {
         return false;
@@ -3044,7 +3093,16 @@ pub unsafe fn measure_menu(l: isize) -> bool {
     if !themed_menu_item(item.CtlType, item.itemData) {
         return false;
     }
-    item.itemWidth = if item.itemData == SETTINGS_MENU_TAG { 208 } else { 245 };
+    if matches!(item.itemData, MENU_SEP_TAG | SETTINGS_SEP_TAG) {
+        item.itemWidth = 0;
+        item.itemHeight = 9;
+        return true;
+    }
+    item.itemWidth = match item.itemData {
+        SETTINGS_MENU_TAG => 208,
+        BROWSER_MENU_TAG => 272,
+        _ => 232,
+    };
     item.itemHeight = 30;
     true
 }
@@ -3052,8 +3110,43 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
     if !themed_menu_item(item.CtlType, item.itemData) {
         return false;
     }
+    if matches!(item.itemData, MENU_SEP_TAG | SETTINGS_SEP_TAG) {
+        let settings = item.itemData == SETTINGS_SEP_TAG;
+        let palette = if settings {
+            settings_palette()
+        } else {
+            crate::theme::current()
+        };
+        let surface = if settings {
+            palette.toolbar
+        } else {
+            crate::theme::mix(palette.panel, palette.panel_ink, 8)
+        };
+        let divider_color = crate::theme::mix(surface, palette.panel_ink, 16);
+        buffered(item.hDC, item.rcItem, |dc| {
+            fill(dc, &item.rcItem, surface);
+            let y = (item.rcItem.top + item.rcItem.bottom) / 2;
+            let left = item.rcItem.left + 10;
+            let right = (item.rcItem.right - 10).max(left);
+            fill(
+                dc,
+                &RECT {
+                    left,
+                    top: y,
+                    right,
+                    bottom: y + 1,
+                },
+                divider_color,
+            );
+        });
+        crate::menu_window::repaint_outlines();
+        return true;
+    }
     let mut label = [0u16; 512];
-    let len = if matches!(item.itemData, MENU_TAG | SETTINGS_MENU_TAG) {
+    let len = if matches!(
+        item.itemData,
+        MENU_TAG | SETTINGS_MENU_TAG | BROWSER_MENU_TAG
+    ) {
         GetMenuStringW(
             item.hwndItem,
             item.itemID,
@@ -3067,25 +3160,53 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
         title.len() as i32 - 1
     };
     let selected = item.itemState & ODS_SELECTED != 0;
+    let disabled = item.itemState & ODS_DISABLED != 0;
     let settings = item.itemData == SETTINGS_MENU_TAG;
     let palette = if settings { settings_palette() } else { crate::theme::current() };
     let surface = if settings { palette.toolbar } else { crate::theme::mix(palette.panel, palette.panel_ink, 8) };
+    let text_ink = if disabled {
+        crate::theme::mix(surface, palette.panel_ink, 42)
+    } else {
+        palette.panel_ink
+    };
+    let shortcut_ink = if disabled {
+        crate::theme::mix(surface, palette.panel_ink, 32)
+    } else {
+        crate::theme::mix(surface, palette.panel_ink, 58)
+    };
     let font = cached_font(-14, 400);
     buffered(item.hDC, item.rcItem, |dc| {
         let saved = SaveDC(dc);
         fill(dc, &item.rcItem, surface);
-        if selected && item.itemState & ODS_DISABLED == 0 {
+        if selected && !disabled {
             let hover = crate::theme::mix(surface, palette.panel_ink, 14);
-            fill(dc, &item.rcItem, hover);
+            let inset_x = 5.0;
+            let inset_y = 1.0;
+            let w = (item.rcItem.right - item.rcItem.left) as f32 - inset_x * 2.0;
+            let h = (item.rcItem.bottom - item.rcItem.top) as f32 - inset_y * 2.0;
+            if w > 0.0 && h > 0.0 {
+                rounded_fill(
+                    dc,
+                    (
+                        item.rcItem.left as f32 + inset_x,
+                        item.rcItem.top as f32 + inset_y,
+                        w,
+                        h,
+                    ),
+                    Some(10.0),
+                    hover,
+                    255,
+                );
+            }
         }
         if font != 0 {
             SelectObject(dc, font);
         }
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, palette.panel_ink);
+        SetTextColor(dc, text_ink);
         let mut r = item.rcItem;
         let has_icons = MENU_ICONS.with(|icons| !icons.borrow().is_empty());
-        if has_icons && item.itemData == MENU_TAG {
+        if has_icons && matches!(item.itemData, MENU_TAG | BROWSER_MENU_TAG) {
             let side = ((r.bottom - r.top) - 14).clamp(14, 18);
             let top = (r.top + r.bottom - side) / 2;
             let icon_rect = RECT {
@@ -3104,7 +3225,7 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
                         .as_ref()
                         .is_some_and(|bmp| bmp.paint_bookmark_icon(dc, icon_rect));
                     if !painted {
-                        crate::icons::Icon::Globe.paint(dc, icon_rect, palette.panel_ink);
+                        crate::icons::Icon::Globe.paint(dc, icon_rect, text_ink);
                     }
                 }
             });
@@ -3112,15 +3233,57 @@ pub unsafe fn draw_menu(item: &DRAWITEMSTRUCT) -> bool {
         } else {
             r.left += if settings { 12 } else { 15 };
         }
-        r.right -= 10;
-        DrawTextW(dc, label.as_ptr(), len, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        r.right -= 14;
+        let slice_len = len.max(0) as usize;
+        if let Some(tab_pos) = label[..slice_len].iter().position(|&c| c == b'\t' as u16) {
+            let right_slice = &label[tab_pos + 1..slice_len];
+            let mut right_size: SIZE = zeroed();
+            if !right_slice.is_empty() {
+                GetTextExtentPoint32W(
+                    dc,
+                    right_slice.as_ptr(),
+                    right_slice.len() as i32,
+                    &mut right_size,
+                );
+            }
+            let mut left_rect = r;
+            if right_size.cx > 0 {
+                left_rect.right = (r.right - right_size.cx - 12).max(left_rect.left);
+            }
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                tab_pos as i32,
+                &mut left_rect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            if !right_slice.is_empty() {
+                SetTextColor(dc, shortcut_ink);
+                let mut right_rect = r;
+                DrawTextW(
+                    dc,
+                    right_slice.as_ptr(),
+                    right_slice.len() as i32,
+                    &mut right_rect,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+        } else {
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                len,
+                &mut r,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
         RestoreDC(dc, saved);
     });
     crate::menu_window::repaint_outlines();
     true
 }
 pub unsafe fn menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
-    anchored_menu(anchor, owner, items, false)
+    anchored_menu(anchor, owner, items, false, false)
 }
 pub unsafe fn menu_with_icons(
     anchor: isize,
@@ -3133,16 +3296,17 @@ pub unsafe fn menu_with_icons(
 pub unsafe fn settings_menu(anchor: HWND, owner: HWND, items: &[(usize, String, bool)]) -> usize {
     let mut rect: RECT = zeroed();
     GetWindowRect(anchor, &mut rect);
-    popup(owner, anchor, items, false, (rect.right - 7, rect.bottom + 4), TPM_RIGHTALIGN, true)
+    popup(owner, anchor, items, false, (rect.right - 7, rect.bottom + 4), TPM_RIGHTALIGN, true, false)
 }
 pub unsafe fn browser_menu(anchor: isize, owner: isize, items: &[(usize, String, bool)]) -> usize {
-    anchored_menu(anchor, owner, items, true)
+    anchored_menu(anchor, owner, items, true, true)
 }
 unsafe fn anchored_menu(
     anchor: isize,
     owner: isize,
     items: &[(usize, String, bool)],
     grouped: bool,
+    wide_menu: bool,
 ) -> usize {
     let mut rect: RECT = zeroed();
     GetWindowRect(anchor, &mut rect);
@@ -3154,6 +3318,7 @@ unsafe fn anchored_menu(
         (rect.right, rect.bottom),
         TPM_RIGHTALIGN,
         false,
+        wide_menu,
     )
 }
 pub unsafe fn context_menu(
@@ -3161,15 +3326,16 @@ pub unsafe fn context_menu(
     items: &[(usize, String, bool)],
     point: (i32, i32),
 ) -> usize {
-    popup(owner, 0, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false)
+    popup(owner, 0, items, false, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false, false)
 }
 pub unsafe fn grouped_context_menu(
     owner: isize,
     items: &[(usize, String, bool)],
     point: (i32, i32),
 ) -> usize {
-    popup(owner, 0, items, true, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false)
+    popup(owner, 0, items, true, point, TPM_RIGHTBUTTON | TPM_LEFTALIGN, false, false)
 }
+#[allow(clippy::too_many_arguments)]
 unsafe fn popup(
     owner: isize,
     anchor: HWND,
@@ -3178,8 +3344,9 @@ unsafe fn popup(
     point: (i32, i32),
     flags: u32,
     settings: bool,
+    wide_menu: bool,
 ) -> usize {
-    popup_ex(owner, anchor, items, grouped, point, flags, settings, false).0
+    popup_ex(owner, anchor, items, grouped, point, flags, settings, wide_menu, false).0
 }
 #[allow(clippy::too_many_arguments)]
 unsafe fn popup_ex(
@@ -3190,6 +3357,7 @@ unsafe fn popup_ex(
     point: (i32, i32),
     flags: u32,
     settings: bool,
+    wide_menu: bool,
     allow_middle: bool,
 ) -> (usize, bool) {
     let m = CreatePopupMenu();
@@ -3232,6 +3400,13 @@ unsafe fn popup_ex(
             }
         }
     }
+    let item_tag = if settings {
+        SETTINGS_MENU_TAG
+    } else if wide_menu {
+        BROWSER_MENU_TAG
+    } else {
+        MENU_TAG
+    };
     for (id, label, enabled) in items {
         let parent = if let Some((index, _, sub, inserted)) =
             groups.iter_mut().find(|(_, ids, _, _)| ids.contains(id))
@@ -3247,8 +3422,10 @@ unsafe fn popup_ex(
         } else {
             m
         };
-        if *id == 0 {
-            AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
+        if *id == 0 || (label.is_empty() && !*enabled) {
+            let position = GetMenuItemCount(parent);
+            AppendMenuW(parent, MF_SEPARATOR, 0, ptr::null());
+            style_menu_separator(parent, position as u32, settings);
         } else {
             AppendMenuW(
                 parent,
@@ -3256,7 +3433,7 @@ unsafe fn popup_ex(
                 *id,
                 wide(label).as_ptr(),
             );
-            style_menu_item(parent, *id as u32, false, if settings { SETTINGS_MENU_TAG } else { MENU_TAG });
+            style_menu_item(parent, *id as u32, false, item_tag);
         }
     }
     let menus = std::iter::once(m).chain(groups.iter().filter(|group| group.3).map(|group| group.2)).collect();
