@@ -1950,10 +1950,129 @@ fn tab_audio_button_fits_before_close_and_hides_when_too_narrow() {
     assert!(tab_audio_rect(tiny).is_none());
 }
 
+struct ScratchBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+    in_use: bool,
+}
+
+impl ScratchBuffer {
+    const fn new() -> Self {
+        Self {
+            dc: 0,
+            bitmap: 0,
+            previous: 0,
+            width: 0,
+            height: 0,
+            in_use: false,
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        if self.dc != 0 {
+            if self.previous != 0 {
+                SelectObject(self.dc, self.previous);
+                self.previous = 0;
+            }
+            if self.bitmap != 0 {
+                DeleteObject(self.bitmap);
+                self.bitmap = 0;
+            }
+            DeleteDC(self.dc);
+            self.dc = 0;
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    unsafe fn prepare(&mut self, dc: HDC, width: i32, height: i32) -> Option<HDC> {
+        if self.in_use || width > 2560 || height > 1440 {
+            return None;
+        }
+        if self.dc == 0 {
+            let created = CreateCompatibleDC(dc);
+            if created == 0 {
+                return None;
+            }
+            self.dc = created;
+        }
+        if self.bitmap == 0 || width > self.width || height > self.height {
+            let new_w = width.max(self.width).min(2560);
+            let new_h = height.max(self.height).min(1440);
+            let new_bmp = CreateCompatibleBitmap(dc, new_w, new_h);
+            if new_bmp == 0 {
+                return None;
+            }
+            if self.previous != 0 {
+                SelectObject(self.dc, self.previous);
+            }
+            if self.bitmap != 0 {
+                DeleteObject(self.bitmap);
+            }
+            let prev = SelectObject(self.dc, new_bmp);
+            if prev == 0 {
+                DeleteObject(new_bmp);
+                self.bitmap = 0;
+                self.previous = 0;
+                self.width = 0;
+                self.height = 0;
+                return None;
+            }
+            self.bitmap = new_bmp;
+            self.previous = prev;
+            self.width = new_w;
+            self.height = new_h;
+        }
+        self.in_use = true;
+        Some(self.dc)
+    }
+}
+
+impl Drop for ScratchBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.release();
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH_BUFFER: std::cell::RefCell<ScratchBuffer> =
+        const { std::cell::RefCell::new(ScratchBuffer::new()) };
+}
+
 pub unsafe fn buffered(dc: HDC, rect: RECT, paint: impl FnOnce(HDC)) {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
+        return;
+    }
+    let reused = SCRATCH_BUFFER.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.prepare(dc, width, height))
+    });
+    if let Some(buffer) = reused {
+        let saved = SaveDC(buffer);
+        SetViewportOrgEx(buffer, -rect.left, -rect.top, ptr::null_mut());
+        IntersectClipRect(buffer, rect.left, rect.top, rect.right, rect.bottom);
+        paint(buffer);
+        BitBlt(
+            dc, rect.left, rect.top, width, height, buffer, rect.left, rect.top, SRCCOPY,
+        );
+        if saved != 0 {
+            RestoreDC(buffer, saved);
+        } else {
+            SetViewportOrgEx(buffer, 0, 0, ptr::null_mut());
+        }
+        SCRATCH_BUFFER.with(|slot| {
+            if let std::result::Result::Ok(mut s) = slot.try_borrow_mut() {
+                s.in_use = false;
+            }
+        });
         return;
     }
     let buffer = CreateCompatibleDC(dc);

@@ -1,6 +1,12 @@
 use crate::{home_page::Bitmap, icons::Icon};
 use std::{
-    cell::RefCell, cmp::Reverse, collections::VecDeque, mem::zeroed, ptr, rc::Rc, sync::OnceLock,
+    cell::RefCell,
+    cmp::Reverse,
+    collections::HashMap,
+    mem::zeroed,
+    ptr,
+    rc::Rc,
+    sync::OnceLock,
 };
 use url::{Origin, Url};
 use windows_sys::Win32::{
@@ -227,14 +233,43 @@ impl Popup {
     }
 }
 
+struct IndexedEntry {
+    entry: Entry,
+    title_lower: String,
+    address_lower: String,
+    host_len: usize,
+}
+
+impl IndexedEntry {
+    fn from_entry(entry: Entry) -> Self {
+        let title_lower = entry.title.to_lowercase();
+        let address_lower = if entry.kind == Kind::Search {
+            String::new()
+        } else {
+            let lowered = entry.url.to_lowercase();
+            compact(lowered.strip_prefix("http://").unwrap_or(&lowered)).to_owned()
+        };
+        let host_len = address_lower
+            .find(['/', '?', '#'])
+            .unwrap_or(address_lower.len());
+        Self {
+            entry,
+            title_lower,
+            address_lower,
+            host_len,
+        }
+    }
+}
+
 pub struct Completion {
     owner: HWND,
     anchor: HWND,
     edit: HWND,
     window: HWND,
     popup: Box<RefCell<Popup>>,
-    entries: RefCell<Vec<Entry>>,
-    recent_icons: RefCell<VecDeque<(Origin, Rc<Bitmap>)>>,
+    entries: RefCell<Vec<IndexedEntry>>,
+    recent_icons: RefCell<HashMap<Origin, (u64, Rc<Bitmap>)>>,
+    icon_tick: std::cell::Cell<u64>,
 }
 
 fn compact(url: &str) -> &str {
@@ -242,9 +277,13 @@ fn compact(url: &str) -> &str {
     url.strip_prefix("www.").unwrap_or(url)
 }
 
-fn match_rank(url: &str, title: &str, query: &str) -> Option<u8> {
-    let address = compact(url.strip_prefix("http://").unwrap_or(url));
-    let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+fn match_rank_prepared(
+    address: &str,
+    host: &str,
+    title: &str,
+    query: &str,
+    query_parts: &[&str],
+) -> Option<u8> {
     if !query.is_empty() && (host == query || address.trim_end_matches('/') == query) {
         Some(0)
     } else if !address.is_empty() && address.starts_with(query) {
@@ -253,17 +292,32 @@ fn match_rank(url: &str, title: &str, query: &str) -> Option<u8> {
         Some(2)
     } else {
         let words = || {
-            address.split(|c: char| !c.is_alphanumeric())
+            address
+                .split(|c: char| !c.is_alphanumeric())
                 .chain(title.split(|c: char| !c.is_alphanumeric()))
         };
-        if query.split_whitespace().all(|part| words().any(|word| word.starts_with(part))) {
+        if query_parts
+            .iter()
+            .all(|part| words().any(|word| word.starts_with(part)))
+        {
             Some(3)
-        } else if query.split_whitespace().all(|part| address.contains(part) || title.contains(part)) {
+        } else if query_parts
+            .iter()
+            .all(|part| address.contains(part) || title.contains(part))
+        {
             Some(4)
         } else {
             None
         }
     }
+}
+
+#[cfg(test)]
+fn match_rank(url: &str, title: &str, query: &str) -> Option<u8> {
+    let address = compact(url.strip_prefix("http://").unwrap_or(url));
+    let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = query.split_whitespace().collect();
+    match_rank_prepared(address, host, title, query, &parts)
 }
 
 fn inline_url(url: &str, input: &str) -> Option<String> {
@@ -330,12 +384,14 @@ impl Completion {
                 popup,
                 entries: Default::default(),
                 recent_icons: Default::default(),
+                icon_tick: Default::default(),
             })
         }
     }
 
     pub fn update(&self, entries: Vec<Entry>, show: bool) {
-        self.entries.replace(entries);
+        let indexed = entries.into_iter().map(IndexedEntry::from_entry).collect();
+        self.entries.replace(indexed);
         if show {
             unsafe {
                 InvalidateRect(self.window, ptr::null(), 0);
@@ -361,41 +417,99 @@ impl Completion {
             self.hide();
             return None;
         }
+        let query_parts: Vec<&str> = if query.is_empty() {
+            Vec::new()
+        } else {
+            query.split_whitespace().collect()
+        };
+        type RankKey = (u8, Reverse<u32>, usize);
         let entries = self.entries.borrow();
-        let mut ranked: Vec<_> = tabs
-            .iter()
-            .chain(entries.iter())
-            .enumerate()
-            .filter_map(|(i, e)| {
-                let title = e.title.to_lowercase();
-                if query.is_empty() {
-                    let priority = match e.kind {
-                        Kind::Shortcut => 0,
-                        Kind::History => 1,
-                        Kind::Bookmark => 2,
-                        Kind::Tab => 3,
-                        Kind::Search => return None,
-                    };
-                    Some((priority, Reverse(e.choices), i, e))
-                } else {
-                    let url = if e.kind == Kind::Search { String::new() } else { e.url.to_lowercase() };
-                    match_rank(&url, &title, query)
-                        .map(|rank| (rank, Reverse(e.choices), i, e))
+        let mut ranked: Vec<(u8, Reverse<u32>, usize, &Entry)> = Vec::new();
+        let mut best_inline: Option<(RankKey, String)> = None;
+        let tab_count = tabs.len();
+        for (i, e) in tabs.iter().enumerate() {
+            let rank = if query.is_empty() {
+                match e.kind {
+                    Kind::Shortcut => Some(0),
+                    Kind::History => Some(1),
+                    Kind::Bookmark => Some(2),
+                    Kind::Tab => Some(3),
+                    Kind::Search => None,
                 }
-            })
-            .collect();
-        ranked.sort_unstable_by_key(|&(rank, choices, index, _)| (rank, choices, index));
-        let fill = inline
-            .then(|| {
-                ranked
-                    .iter()
-                    .filter(|(.., entry)| entry.kind != Kind::Search)
-                    .find_map(|(.., entry)| inline_url(&entry.url, input))
-            })
-            .flatten();
+            } else {
+                let title = e.title.to_lowercase();
+                let url_lower = if e.kind == Kind::Search {
+                    String::new()
+                } else {
+                    e.url.to_lowercase()
+                };
+                let address = compact(url_lower.strip_prefix("http://").unwrap_or(&url_lower));
+                let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+                match_rank_prepared(address, host, &title, query, &query_parts)
+            };
+            if let Some(rank) = rank {
+                let key = (rank, Reverse(e.choices), i);
+                if inline
+                    && e.kind != Kind::Search
+                    && best_inline.as_ref().is_none_or(|(best_key, _)| key < *best_key)
+                {
+                    if let Some(candidate) = inline_url(&e.url, input) {
+                        best_inline = Some((key, candidate));
+                    }
+                }
+                if show {
+                    ranked.push((rank, Reverse(e.choices), i, e));
+                }
+            }
+        }
+        for (offset, item) in entries.iter().enumerate() {
+            let e = &item.entry;
+            let rank = if query.is_empty() {
+                match e.kind {
+                    Kind::Shortcut => Some(0),
+                    Kind::History => Some(1),
+                    Kind::Bookmark => Some(2),
+                    Kind::Tab => Some(3),
+                    Kind::Search => None,
+                }
+            } else {
+                let host = &item.address_lower[..item.host_len];
+                match_rank_prepared(
+                    &item.address_lower,
+                    host,
+                    &item.title_lower,
+                    query,
+                    &query_parts,
+                )
+            };
+            if let Some(rank) = rank {
+                let idx = tab_count + offset;
+                let key = (rank, Reverse(e.choices), idx);
+                if inline
+                    && e.kind != Kind::Search
+                    && best_inline.as_ref().is_none_or(|(best_key, _)| key < *best_key)
+                {
+                    if let Some(candidate) = inline_url(&e.url, input) {
+                        best_inline = Some((key, candidate));
+                    }
+                }
+                if show {
+                    ranked.push((rank, Reverse(e.choices), idx, e));
+                }
+            }
+        }
+        let fill = best_inline.map(|(_, candidate)| candidate);
         if !show {
             return fill;
         }
+        const TOP_POOL: usize = LIMIT * 6;
+        if ranked.len() > TOP_POOL {
+            ranked.select_nth_unstable_by_key(TOP_POOL - 1, |&(rank, choices, index, _)| {
+                (rank, choices, index)
+            });
+            ranked.truncate(TOP_POOL);
+        }
+        ranked.sort_unstable_by_key(|&(rank, choices, index, _)| (rank, choices, index));
         let primary = !typed.is_empty();
         let mut seen = std::collections::HashSet::new();
         let mut search_terms = std::collections::HashSet::new();
@@ -480,10 +594,19 @@ impl Completion {
 
     pub fn remember_favicon(&self, url: &Url, icon: Rc<Bitmap>) {
         let origin = url.origin();
+        let tick = self.icon_tick.get().wrapping_add(1);
+        self.icon_tick.set(tick);
         let mut recent = self.recent_icons.borrow_mut();
-        recent.retain(|(site, _)| *site != origin);
-        recent.push_front((origin, icon));
-        recent.truncate(128);
+        recent.insert(origin, (tick, icon));
+        if recent.len() > 128 {
+            if let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest);
+            }
+        }
     }
 
     fn apply_icons(&self, rows: &mut [Row], cached_icon: impl Fn(&str) -> Option<Rc<Bitmap>>) {
@@ -492,8 +615,7 @@ impl Completion {
             row.favicon = row.site().and_then(|url| {
                 let origin = Url::parse(url).ok()?.origin();
                 recent
-                    .iter()
-                    .find(|(site, _)| *site == origin)
+                    .get(&origin)
                     .map(|(_, icon)| icon.clone())
                     .or_else(|| cached_icon(url))
             });

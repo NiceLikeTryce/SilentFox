@@ -3,12 +3,14 @@ use silentfox::extensions::Addons;
 use std::result::Result;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::Path,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
+        mpsc, Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 use url::Url;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -104,6 +106,7 @@ pub struct Tab {
     presentable: std::cell::Cell<bool>,
     suspended: Rc<Cell<bool>>,
     favicon: Rc<RefCell<Option<Rc<Bitmap>>>>,
+    favicon_revision: Rc<Cell<u64>>,
     playing_audio: Rc<Cell<bool>>,
     muted_state: Rc<Cell<bool>>,
     options_url: Rc<RefCell<Option<String>>>,
@@ -363,7 +366,7 @@ unsafe fn image_context_menu(
     )
 }
 
-fn decode_favicon(stream: &IStream) -> Option<Bitmap> {
+fn read_favicon_bytes(stream: &IStream) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
@@ -378,13 +381,106 @@ fn decode_favicon(stream: &IStream) -> Option<Bitmap> {
         .ok()
         .ok()?;
         if count == 0 {
-            return Bitmap::tab_favicon(&bytes);
+            return (!bytes.is_empty()).then_some(bytes);
         }
         if bytes.len() + count as usize > 128 * 1024 {
             return None;
         }
         bytes.extend_from_slice(buffer.get(..count as usize)?);
     }
+}
+
+struct FaviconJob {
+    tab_id: u64,
+    rev: u64,
+    digest: [u8; 32],
+    bytes: Vec<u8>,
+    source: Option<Url>,
+    notice: native_windows_gui::NoticeSender,
+}
+
+struct DecodedFavicon {
+    tab_id: u64,
+    rev: u64,
+    source: Option<Url>,
+    bitmap: Option<Bitmap>,
+    at: Instant,
+}
+
+const MAX_FAVICON_DECODE_CACHE: usize = 64;
+
+fn favicon_cache() -> &'static Mutex<HashMap<[u8; 32], Bitmap>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Bitmap>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn decoded_favicons() -> &'static Mutex<Vec<DecodedFavicon>> {
+    static RESULTS: OnceLock<Mutex<Vec<DecodedFavicon>>> = OnceLock::new();
+    RESULTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn favicon_worker() -> &'static mpsc::Sender<FaviconJob> {
+    static TX: OnceLock<mpsc::Sender<FaviconJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<FaviconJob>();
+        let _ = std::thread::Builder::new()
+            .name("SilentFox favicon decoder".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let bitmap = Bitmap::tab_favicon(&job.bytes);
+                    if let Some(bmp) = &bitmap {
+                        if let Ok(mut cache) = favicon_cache().lock() {
+                            if cache.len() >= MAX_FAVICON_DECODE_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(job.digest, bmp.clone());
+                        }
+                    }
+                    if let Ok(mut out) = decoded_favicons().lock() {
+                        if out.len() >= 64 {
+                            out.retain(|item| item.at.elapsed() < Duration::from_secs(10));
+                        }
+                        out.push(DecodedFavicon {
+                            tab_id: job.tab_id,
+                            rev: job.rev,
+                            source: job.source,
+                            bitmap,
+                            at: Instant::now(),
+                        });
+                    }
+                    job.notice.notice();
+                }
+            });
+        tx
+    })
+}
+
+pub fn take_decoded_favicons(
+    matches: impl Fn(u64) -> bool,
+) -> Vec<(u64, u64, Option<Url>, Option<Bitmap>)> {
+    let Ok(mut list) = decoded_favicons().lock() else {
+        return Vec::new();
+    };
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        if matches(list[i].tab_id) {
+            let item = list.swap_remove(i);
+            ready.push((item.tab_id, item.rev, item.source, item.bitmap));
+        } else if list[i].at.elapsed() > Duration::from_secs(10) {
+            list.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    ready
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 fn https(s: &str) -> Option<Url> {
     let u = Url::parse(s).ok()?;
@@ -512,6 +608,7 @@ impl Opening {
                         presentable: std::cell::Cell::new(false),
                         suspended: Rc::new(Cell::new(false)),
                         favicon: Default::default(),
+                        favicon_revision: Default::default(),
                         playing_audio: Default::default(),
                         muted_state: Default::default(),
                         options_url: Default::default(),
@@ -788,7 +885,10 @@ fn build_browser_arguments(
     if smooth_scrolling {
         parts.push("--enable-smooth-scrolling".to_owned());
     }
-    let mut enable_features = vec!["ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes"];
+    let mut enable_features = vec![
+        "ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes",
+        "BackForwardCache",
+    ];
     if block_third_party_cookies {
         enable_features.push("ForceThirdPartyCookieBlocking");
         enable_features.push("ThirdPartyStoragePartitioning");
@@ -1603,7 +1703,7 @@ impl Tab {
         };
         let favicon = self.favicon.clone();
         let events = self.events.clone();
-        let revision = Rc::new(Cell::new(0u64));
+        let revision = self.favicon_revision.clone();
         let id = self.id;
         let handler = FaviconChangedEventHandler::create(Box::new(move |core, _| {
             let Some(core) = core.and_then(|core| core.cast::<ICoreWebView2_15>().ok()) else {
@@ -1623,9 +1723,32 @@ impl Tab {
             let source = crate::url_drop::parse(&text(|p| unsafe { core.Source(p) }));
             let callback = GetFaviconCompletedHandler::create(Box::new(move |status, stream| {
                 if revision.get() == current {
-                    let icon = status.ok().and(stream).as_ref().and_then(decode_favicon).map(Rc::new);
-                    favicon.replace(icon.clone());
-                    events.borrow().post(Event::Favicon(id, source.clone().zip(icon)));
+                    let bytes = status.ok().and(stream).as_ref().and_then(read_favicon_bytes);
+                    let Some(bytes) = bytes else {
+                        favicon.replace(None);
+                        events.borrow().post(Event::Favicon(id, None));
+                        return Ok(());
+                    };
+                    let digest = sha256_bytes(&bytes);
+                    let cached = favicon_cache()
+                        .lock()
+                        .ok()
+                        .and_then(|cache| cache.get(&digest).cloned());
+                    if let Some(bmp) = cached {
+                        let rc = Rc::new(bmp);
+                        favicon.replace(Some(rc.clone()));
+                        events.borrow().post(Event::Favicon(id, source.clone().zip(Some(rc))));
+                    } else {
+                        let notice = events.borrow().1;
+                        let _ = favicon_worker().send(FaviconJob {
+                            tab_id: id,
+                            rev: current,
+                            digest,
+                            bytes,
+                            source: source.clone(),
+                            notice,
+                        });
+                    }
                 }
                 Ok(())
             }));
@@ -1633,6 +1756,19 @@ impl Tab {
             Ok(())
         }));
         let _ = unsafe { core.add_FaviconChanged(&handler, &mut 0) };
+    }
+
+    pub fn apply_decoded_favicon(
+        &self,
+        rev: u64,
+        bitmap: Option<Bitmap>,
+    ) -> Option<Option<Rc<Bitmap>>> {
+        if self.favicon_revision.get() != rev {
+            return None;
+        }
+        let icon = bitmap.map(Rc::new);
+        self.favicon.replace(icon.clone());
+        Some(icon)
     }
 
     pub fn favicon(&self) -> Option<Rc<Bitmap>> {

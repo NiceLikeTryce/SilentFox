@@ -124,6 +124,8 @@ pub struct Downloads {
     closed_at: Cell<Option<Instant>>,
     has_attention: Cell<bool>,
     has_session_download: Cell<bool>,
+    title_font: Cell<isize>,
+    body_font: Cell<isize>,
     events: RefCell<Option<Events>>,
 }
 
@@ -139,9 +141,53 @@ impl Downloads {
             closed_at: Cell::new(None),
             has_attention: Cell::new(false),
             has_session_download: Cell::new(false),
+            title_font: Cell::new(0),
+            body_font: Cell::new(0),
             events: RefCell::new(None),
         }
     }
+
+    unsafe fn fonts(&self) -> (isize, isize) {
+        let mut title = self.title_font.get();
+        let mut body = self.body_font.get();
+        if title == 0 {
+            let face = chrome::wide("Segoe UI");
+            title = CreateFontW(
+                -14, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr(),
+            );
+            self.title_font.set(title);
+        }
+        if body == 0 {
+            let face = chrome::wide("Segoe UI");
+            body = CreateFontW(
+                -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr(),
+            );
+            self.body_font.set(body);
+        }
+        (title, body)
+    }
+
+    unsafe fn clear_fonts(&self) {
+        let title = self.title_font.replace(0);
+        if title != 0 {
+            DeleteObject(title as _);
+        }
+        let body = self.body_font.replace(0);
+        if body != 0 {
+            DeleteObject(body as _);
+        }
+    }
+}
+
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        unsafe {
+            self.clear_fonts();
+        }
+    }
+}
+
+impl Downloads {
 
     pub fn set_events(&self, events: Events) {
         self.events.replace(Some(events));
@@ -607,335 +653,321 @@ unsafe extern "system" fn popup_wndproc(
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
-            let dc = BeginPaint(hwnd, &mut ps);
+            let raw_dc = BeginPaint(hwnd, &mut ps);
             let mut rect: RECT = zeroed();
             GetClientRect(hwnd, &mut rect);
-            let palette = theme::current();
-            let bg = CreateSolidBrush(palette.panel);
-            FillRect(dc, &rect, bg);
-            DeleteObject(bg as _);
-            SetBkMode(dc, TRANSPARENT as i32);
+            chrome::buffered(raw_dc, rect, |dc| {
+                let palette = theme::current();
+                let bg = CreateSolidBrush(palette.panel);
+                FillRect(dc, &rect, bg);
+                DeleteObject(bg as _);
+                SetBkMode(dc, TRANSPARENT as i32);
 
-            let title_font = CreateFontW(
-                -14, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, 0, 0, 0, 0, 0,
-                chrome::wide("Segoe UI").as_ptr(),
-            );
-            let body_font = CreateFontW(
-                -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, 0, 0, 0, 0, 0,
-                chrome::wide("Segoe UI").as_ptr(),
-            );
+                let (title_font, body_font) = state.fonts();
+                let field_brush = CreateSolidBrush(palette.field);
+                let pill_hover_brush = CreateSolidBrush(theme::outline(palette.field));
+                let accent_brush = CreateSolidBrush(palette.accent);
 
-            let old_font = SelectObject(dc, title_font as _);
-            SetTextColor(dc, palette.panel_ink);
-            let mut hdr = RECT {
-                left: 14,
-                top: 0,
-                right: rect.right - 14,
-                bottom: HEADER_HEIGHT,
-            };
-            let mut hdr_w = chrome::wide("Downloads");
-            DrawTextW(
-                dc,
-                hdr_w.as_mut_ptr(),
-                -1,
-                &mut hdr,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            let sep_pen = CreatePen(PS_SOLID, 1, palette.field);
-            let old_pen = SelectObject(dc, sep_pen as _);
-            MoveToEx(dc, 0, HEADER_HEIGHT - 1, std::ptr::null_mut());
-            LineTo(dc, rect.right, HEADER_HEIGHT - 1);
-
-            let items = state.items.borrow();
-            if items.is_empty() {
-                SelectObject(dc, body_font as _);
+                let old_font = SelectObject(dc, title_font as _);
                 SetTextColor(dc, palette.panel_ink);
-                let mut empty = RECT {
+                let mut hdr = RECT {
                     left: 14,
-                    top: HEADER_HEIGHT,
+                    top: 0,
                     right: rect.right - 14,
-                    bottom: rect.bottom - FOOTER_HEIGHT,
+                    bottom: HEADER_HEIGHT,
                 };
-                let mut msg = chrome::wide("No downloads for this session.");
+                let mut hdr_w = chrome::wide("Downloads");
                 DrawTextW(
                     dc,
-                    msg.as_mut_ptr(),
+                    hdr_w.as_mut_ptr(),
                     -1,
-                    &mut empty,
+                    &mut hdr,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-            } else {
-                let offset = state.scroll_offset.get();
-                for (i, item) in items
-                    .iter()
-                    .skip(offset)
-                    .take(MAX_VISIBLE_ROWS)
-                    .enumerate()
-                {
-                    let top = HEADER_HEIGHT + i as i32 * ROW_HEIGHT;
-                    let row_rect = RECT {
-                        left: 6,
-                        top: top + 3,
-                        right: rect.right - 6,
-                        bottom: top + ROW_HEIGHT - 3,
-                    };
-                    let row_hover = state
-                        .hover
-                        .get()
-                        .and_then(|(r, part)| (r == i).then_some(part));
-                    if row_hover.is_some() {
-                        let hover_bg = CreateSolidBrush(palette.field);
-                        let old_b = SelectObject(dc, hover_bg as _);
-                        RoundRect(
-                            dc,
-                            row_rect.left,
-                            row_rect.top,
-                            row_rect.right,
-                            row_rect.bottom,
-                            8,
-                            8,
-                        );
-                        SelectObject(dc, old_b);
-                        DeleteObject(hover_bg as _);
-                    }
-                    let text_right = if item.state == DownloadState::InProgress {
-                        rect.right - 144
-                    } else {
-                        rect.right - 82
-                    };
-                    SelectObject(dc, title_font as _);
-                    SetTextColor(dc, palette.panel_ink);
-                    let mut name_rect = RECT {
-                        left: 14,
-                        top: top + 7,
-                        right: text_right,
-                        bottom: top + 27,
-                    };
-                    let mut name_w = chrome::wide(&item.filename);
-                    DrawTextW(
-                        dc,
-                        name_w.as_mut_ptr(),
-                        -1,
-                        &mut name_rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
 
+                let sep_pen = CreatePen(PS_SOLID, 1, palette.field);
+                let old_pen = SelectObject(dc, sep_pen as _);
+                MoveToEx(dc, 0, HEADER_HEIGHT - 1, std::ptr::null_mut());
+                LineTo(dc, rect.right, HEADER_HEIGHT - 1);
+
+                let items = state.items.borrow();
+                if items.is_empty() {
                     SelectObject(dc, body_font as _);
-                    SetTextColor(dc, palette.ink);
-                    let sub_text =
-                        format_progress(item.received, item.total, item.state, item.paused);
-                    let mut sub_rect = RECT {
+                    SetTextColor(dc, palette.panel_ink);
+                    let mut empty = RECT {
                         left: 14,
-                        top: top + 28,
-                        right: text_right,
-                        bottom: top + 46,
+                        top: HEADER_HEIGHT,
+                        right: rect.right - 14,
+                        bottom: rect.bottom - FOOTER_HEIGHT,
                     };
-                    let mut sub_w = chrome::wide(&sub_text);
+                    let mut msg = chrome::wide("No downloads for this session.");
                     DrawTextW(
                         dc,
-                        sub_w.as_mut_ptr(),
+                        msg.as_mut_ptr(),
                         -1,
-                        &mut sub_rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        &mut empty,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
-
-                    if item.state == DownloadState::InProgress {
-                        let bar_left = 14;
-                        let bar_right = text_right.max(bar_left + 20);
-                        let bar_top = top + 48;
-                        let bar_bottom = top + 52;
-                        let track = CreateSolidBrush(palette.field);
-                        let track_rect = RECT {
-                            left: bar_left,
-                            top: bar_top,
-                            right: bar_right,
-                            bottom: bar_bottom,
+                } else {
+                    let offset = state.scroll_offset.get();
+                    for (i, item) in items
+                        .iter()
+                        .skip(offset)
+                        .take(MAX_VISIBLE_ROWS)
+                        .enumerate()
+                    {
+                        let top = HEADER_HEIGHT + i as i32 * ROW_HEIGHT;
+                        let row_rect = RECT {
+                            left: 6,
+                            top: top + 3,
+                            right: rect.right - 6,
+                            bottom: top + ROW_HEIGHT - 3,
                         };
-                        FillRect(dc, &track_rect, track);
-                        DeleteObject(track as _);
-                        let frac = if item.total > 0 {
-                            (item.received as f64 / item.total as f64).clamp(0.05, 1.0)
-                        } else {
-                            0.35
-                        };
-                        let fill_w = ((bar_right - bar_left) as f64 * frac) as i32;
-                        let fill_brush = CreateSolidBrush(palette.accent);
-                        let fill_rect = RECT {
-                            left: bar_left,
-                            top: bar_top,
-                            right: bar_left + fill_w.max(4),
-                            bottom: bar_bottom,
-                        };
-                        FillRect(dc, &fill_rect, fill_brush);
-                        DeleteObject(fill_brush as _);
-
-                        let pause_label = if item.paused { "Resume" } else { "Pause" };
-                        let mut pause_rect = RECT {
-                            left: rect.right - 138,
-                            top: top + 14,
-                            right: rect.right - 78,
-                            bottom: top + 42,
-                        };
-                        if row_hover == Some(RowHoverPart::Pause) {
-                            let pill_bg = CreateSolidBrush(theme::outline(palette.field));
-                            let old_b = SelectObject(dc, pill_bg as _);
+                        let row_hover = state
+                            .hover
+                            .get()
+                            .and_then(|(r, part)| (r == i).then_some(part));
+                        if row_hover.is_some() {
+                            let old_b = SelectObject(dc, field_brush as _);
                             RoundRect(
                                 dc,
-                                pause_rect.left,
-                                pause_rect.top,
-                                pause_rect.right,
-                                pause_rect.bottom,
+                                row_rect.left,
+                                row_rect.top,
+                                row_rect.right,
+                                row_rect.bottom,
                                 8,
                                 8,
                             );
                             SelectObject(dc, old_b);
-                            DeleteObject(pill_bg as _);
+                        }
+                        let text_right = if item.state == DownloadState::InProgress {
+                            rect.right - 144
+                        } else {
+                            rect.right - 82
+                        };
+                        SelectObject(dc, title_font as _);
+                        SetTextColor(dc, palette.panel_ink);
+                        let mut name_rect = RECT {
+                            left: 14,
+                            top: top + 7,
+                            right: text_right,
+                            bottom: top + 27,
+                        };
+                        let mut name_w = chrome::wide(&item.filename);
+                        DrawTextW(
+                            dc,
+                            name_w.as_mut_ptr(),
+                            -1,
+                            &mut name_rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+
+                        SelectObject(dc, body_font as _);
+                        SetTextColor(dc, palette.ink);
+                        let sub_text =
+                            format_progress(item.received, item.total, item.state, item.paused);
+                        let mut sub_rect = RECT {
+                            left: 14,
+                            top: top + 28,
+                            right: text_right,
+                            bottom: top + 46,
+                        };
+                        let mut sub_w = chrome::wide(&sub_text);
+                        DrawTextW(
+                            dc,
+                            sub_w.as_mut_ptr(),
+                            -1,
+                            &mut sub_rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+
+                        if item.state == DownloadState::InProgress {
+                            let bar_left = 14;
+                            let bar_right = text_right.max(bar_left + 20);
+                            let bar_top = top + 48;
+                            let bar_bottom = top + 52;
+                            let track_rect = RECT {
+                                left: bar_left,
+                                top: bar_top,
+                                right: bar_right,
+                                bottom: bar_bottom,
+                            };
+                            FillRect(dc, &track_rect, field_brush);
+                            let frac = if item.total > 0 {
+                                (item.received as f64 / item.total as f64).clamp(0.05, 1.0)
+                            } else {
+                                0.35
+                            };
+                            let fill_w = ((bar_right - bar_left) as f64 * frac) as i32;
+                            let fill_rect = RECT {
+                                left: bar_left,
+                                top: bar_top,
+                                right: bar_left + fill_w.max(4),
+                                bottom: bar_bottom,
+                            };
+                            FillRect(dc, &fill_rect, accent_brush);
+
+                            let pause_label = if item.paused { "Resume" } else { "Pause" };
+                            let mut pause_rect = RECT {
+                                left: rect.right - 138,
+                                top: top + 14,
+                                right: rect.right - 78,
+                                bottom: top + 42,
+                            };
+                            if row_hover == Some(RowHoverPart::Pause) {
+                                let old_b = SelectObject(dc, pill_hover_brush as _);
+                                RoundRect(
+                                    dc,
+                                    pause_rect.left,
+                                    pause_rect.top,
+                                    pause_rect.right,
+                                    pause_rect.bottom,
+                                    8,
+                                    8,
+                                );
+                                SelectObject(dc, old_b);
+                                SetTextColor(dc, palette.panel_ink);
+                            } else {
+                                SetTextColor(dc, palette.ink);
+                            }
+                            let mut pause_w = chrome::wide(pause_label);
+                            DrawTextW(
+                                dc,
+                                pause_w.as_mut_ptr(),
+                                -1,
+                                &mut pause_rect,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+
+                        let action_label = match item.state {
+                            DownloadState::InProgress => "Cancel",
+                            DownloadState::Interrupted if !item.uri.is_empty() => "Retry",
+                            _ => "Folder",
+                        };
+                        let mut act_rect = RECT {
+                            left: rect.right - 74,
+                            top: top + 14,
+                            right: rect.right - 12,
+                            bottom: top + 42,
+                        };
+                        if row_hover == Some(RowHoverPart::Action) {
+                            let old_b = SelectObject(dc, pill_hover_brush as _);
+                            RoundRect(
+                                dc,
+                                act_rect.left,
+                                act_rect.top,
+                                act_rect.right,
+                                act_rect.bottom,
+                                8,
+                                8,
+                            );
+                            SelectObject(dc, old_b);
                             SetTextColor(dc, palette.panel_ink);
                         } else {
                             SetTextColor(dc, palette.ink);
                         }
-                        let mut pause_w = chrome::wide(pause_label);
+                        let mut act_w = chrome::wide(action_label);
                         DrawTextW(
                             dc,
-                            pause_w.as_mut_ptr(),
+                            act_w.as_mut_ptr(),
                             -1,
-                            &mut pause_rect,
+                            &mut act_rect,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
                     }
-
-                    let action_label = match item.state {
-                        DownloadState::InProgress => "Cancel",
-                        DownloadState::Interrupted if !item.uri.is_empty() => "Retry",
-                        _ => "Folder",
-                    };
-                    let mut act_rect = RECT {
-                        left: rect.right - 74,
-                        top: top + 14,
-                        right: rect.right - 12,
-                        bottom: top + 42,
-                    };
-                    if row_hover == Some(RowHoverPart::Action) {
-                        let pill_bg = CreateSolidBrush(theme::outline(palette.field));
-                        let old_b = SelectObject(dc, pill_bg as _);
-                        RoundRect(
-                            dc,
-                            act_rect.left,
-                            act_rect.top,
-                            act_rect.right,
-                            act_rect.bottom,
-                            8,
-                            8,
-                        );
-                        SelectObject(dc, old_b);
-                        DeleteObject(pill_bg as _);
-                        SetTextColor(dc, palette.panel_ink);
-                    } else {
-                        SetTextColor(dc, palette.ink);
-                    }
-                    let mut act_w = chrome::wide(action_label);
-                    DrawTextW(
-                        dc,
-                        act_w.as_mut_ptr(),
-                        -1,
-                        &mut act_rect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
                 }
-            }
-            drop(items);
+                drop(items);
 
-            let footer_top = rect.bottom - FOOTER_HEIGHT;
-            MoveToEx(dc, 0, footer_top, std::ptr::null_mut());
-            LineTo(dc, rect.right, footer_top);
-            SelectObject(dc, body_font as _);
-            let footer_hover = state.hover_footer.get();
-            if footer_hover == Some(FooterHover::ShowAll) {
-                let pill_bg = CreateSolidBrush(palette.field);
-                let old_b = SelectObject(dc, pill_bg as _);
-                RoundRect(
+                let footer_top = rect.bottom - FOOTER_HEIGHT;
+                MoveToEx(dc, 0, footer_top, std::ptr::null_mut());
+                LineTo(dc, rect.right, footer_top);
+                SelectObject(dc, body_font as _);
+                let footer_hover = state.hover_footer.get();
+                if footer_hover == Some(FooterHover::ShowAll) {
+                    let old_b = SelectObject(dc, field_brush as _);
+                    RoundRect(
+                        dc,
+                        6,
+                        footer_top + 4,
+                        rect.right - 98,
+                        rect.bottom - 5,
+                        8,
+                        8,
+                    );
+                    SelectObject(dc, old_b);
+                }
+                SetTextColor(dc, palette.panel_ink);
+                let mut open_folder_r = RECT {
+                    left: 14,
+                    top: footer_top,
+                    right: rect.right - 98,
+                    bottom: rect.bottom,
+                };
+                let mut open_w = chrome::wide("Show all downloads");
+                DrawTextW(
                     dc,
-                    6,
-                    footer_top + 4,
-                    rect.right - 98,
-                    rect.bottom - 5,
-                    8,
-                    8,
+                    open_w.as_mut_ptr(),
+                    -1,
+                    &mut open_folder_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                SelectObject(dc, old_b);
-                DeleteObject(pill_bg as _);
-            }
-            SetTextColor(dc, palette.panel_ink);
-            let mut open_folder_r = RECT {
-                left: 14,
-                top: footer_top,
-                right: rect.right - 98,
-                bottom: rect.bottom,
-            };
-            let mut open_w = chrome::wide("Show all downloads");
-            DrawTextW(
-                dc,
-                open_w.as_mut_ptr(),
-                -1,
-                &mut open_folder_r,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            if footer_hover == Some(FooterHover::Clear) {
-                let pill_bg = CreateSolidBrush(palette.field);
-                let old_b = SelectObject(dc, pill_bg as _);
-                RoundRect(
+                if footer_hover == Some(FooterHover::Clear) {
+                    let old_b = SelectObject(dc, field_brush as _);
+                    RoundRect(
+                        dc,
+                        rect.right - 92,
+                        footer_top + 4,
+                        rect.right - 8,
+                        rect.bottom - 5,
+                        8,
+                        8,
+                    );
+                    SelectObject(dc, old_b);
+                }
+                SetTextColor(dc, palette.panel_ink);
+                let mut clear_r = RECT {
+                    left: rect.right - 92,
+                    top: footer_top,
+                    right: rect.right - 8,
+                    bottom: rect.bottom,
+                };
+                let mut clear_w = chrome::wide("Clear");
+                DrawTextW(
                     dc,
-                    rect.right - 92,
-                    footer_top + 4,
-                    rect.right - 8,
-                    rect.bottom - 5,
-                    8,
-                    8,
+                    clear_w.as_mut_ptr(),
+                    -1,
+                    &mut clear_r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                SelectObject(dc, old_b);
-                DeleteObject(pill_bg as _);
-            }
-            SetTextColor(dc, palette.panel_ink);
-            let mut clear_r = RECT {
-                left: rect.right - 92,
-                top: footer_top,
-                right: rect.right - 8,
-                bottom: rect.bottom,
-            };
-            let mut clear_w = chrome::wide("Clear");
-            DrawTextW(
-                dc,
-                clear_w.as_mut_ptr(),
-                -1,
-                &mut clear_r,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
 
-            chrome::rounded_stroke(
-                dc,
-                (
-                    0.5,
-                    0.5,
-                    (rect.right - 1).max(1) as f32,
-                    (rect.bottom - 1).max(1) as f32,
-                ),
-                21.0,
-                1.5,
-                theme::outline(palette.panel),
-                255,
-            );
+                chrome::rounded_stroke(
+                    dc,
+                    (
+                        0.5,
+                        0.5,
+                        (rect.right - 1).max(1) as f32,
+                        (rect.bottom - 1).max(1) as f32,
+                    ),
+                    21.0,
+                    1.5,
+                    theme::outline(palette.panel),
+                    255,
+                );
 
-            SelectObject(dc, old_pen);
-            DeleteObject(sep_pen as _);
-            SelectObject(dc, old_font);
-            DeleteObject(title_font as _);
-            DeleteObject(body_font as _);
+                SelectObject(dc, old_pen);
+                DeleteObject(sep_pen as _);
+                SelectObject(dc, old_font);
+                DeleteObject(field_brush as _);
+                DeleteObject(pill_hover_brush as _);
+                DeleteObject(accent_brush as _);
+            });
             EndPaint(hwnd, &ps);
             0
         }
         WM_NCDESTROY => {
             state.popup.set(0);
+            state.clear_fonts();
             drop(unsafe { Rc::from_raw(ptr) });
             0
         }

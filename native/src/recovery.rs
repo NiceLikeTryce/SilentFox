@@ -3,13 +3,24 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, MSG, WM_TIMER};
+
+#[derive(Default)]
+struct WriteState {
+    latest: Option<Vec<u8>>,
+    writing: bool,
+    shutdown: bool,
+}
 
 pub(super) struct Journal {
     folder: PathBuf,
     _lock: File,
     last: Vec<u8>,
+    shared: Arc<(Mutex<WriteState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
 }
 
 thread_local! {
@@ -21,6 +32,15 @@ pub(super) fn enable() {
     ENABLED.set(true);
 }
 
+fn persist_bytes(folder: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(folder.join("silentfox-session.json"))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 impl Journal {
     pub fn open(directory: &Path) -> io::Result<Self> {
         let lock = OpenOptions::new()
@@ -30,10 +50,44 @@ impl Journal {
             .truncate(false)
             .open(directory.join("silentfox-recovery.lock"))?;
         lock.try_lock()?;
+        let folder = directory.to_owned();
+        let shared = Arc::new((Mutex::new(WriteState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let worker_folder = folder.clone();
+        let worker = std::thread::Builder::new()
+            .name("SilentFox session saver".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let bytes = {
+                        let Ok(mut state) = lock.lock() else { break };
+                        while state.latest.is_none() && !state.shutdown {
+                            state = match cvar.wait(state) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        if let Some(bytes) = state.latest.take() {
+                            state.writing = true;
+                            bytes
+                        } else {
+                            break;
+                        }
+                    };
+                    let _ = persist_bytes(&worker_folder, &bytes);
+                    if let Ok(mut state) = lock.lock() {
+                        state.writing = false;
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
         Ok(Self {
-            folder: directory.to_owned(),
+            folder,
             _lock: lock,
             last: Vec::new(),
+            shared,
+            worker,
         })
     }
 
@@ -65,13 +119,44 @@ impl Journal {
         if bytes == self.last {
             return Ok(());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(&self.folder)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.folder.join("silentfox-session.json"))
-            .map_err(|error| error.error)?;
-        self.last = bytes;
-        Ok(())
+        self.last = bytes.clone();
+        if self.worker.is_some() {
+            let (lock, cvar) = &*self.shared;
+            if let Ok(mut state) = lock.lock() {
+                state.latest = Some(bytes);
+                cvar.notify_one();
+                return Ok(());
+            }
+        }
+        persist_bytes(&self.folder, &bytes)
+    }
+
+    pub fn flush(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            while state.latest.is_some() || state.writing {
+                state = match cvar.wait(state) {
+                    Ok(guard) => guard,
+                    Err(_) => break,
+                };
+            }
+        }
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

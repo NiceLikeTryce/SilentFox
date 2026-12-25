@@ -11,7 +11,10 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -48,11 +51,35 @@ impl Reading {
     }
 }
 
+const MAX_SCALED_BITMAP_CACHE: usize = 96;
+type BitmapCacheKey = (u64, i32, i32, bool);
+static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static SCALED_BITMAP_CACHE: RefCell<HashMap<BitmapCacheKey, *mut GpBitmap>> =
+        RefCell::new(HashMap::new());
+}
+
+pub fn clear_bitmap_cache() {
+    SCALED_BITMAP_CACHE.with(|cache| {
+        if let Ok(mut map) = cache.try_borrow_mut() {
+            for (_, bmp) in map.drain() {
+                if !bmp.is_null() {
+                    unsafe {
+                        GdipDisposeImage(bmp.cast());
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[derive(Clone)]
 pub struct Bitmap {
+    id: u64,
     width: i32,
     height: i32,
-    pixels: Vec<u8>,
+    pixels: Arc<[u8]>,
 }
 impl Bitmap {
     pub fn from_rgba(image: RgbaImage) -> Self {
@@ -70,9 +97,16 @@ impl Bitmap {
     }
 
     pub fn silentfox_logo() -> Option<Self> {
-        image::load_from_memory_with_format(include_bytes!("../../silentfox.ico"), ImageFormat::Ico)
+        static LOGO: OnceLock<Option<Bitmap>> = OnceLock::new();
+        LOGO.get_or_init(|| {
+            image::load_from_memory_with_format(
+                include_bytes!("../../silentfox.ico"),
+                ImageFormat::Ico,
+            )
             .ok()
             .map(|logo| Self::new(logo.into_rgba8()))
+        })
+        .clone()
     }
     fn new(image: RgbaImage) -> Self {
         let (width, height) = image.dimensions();
@@ -81,9 +115,10 @@ impl Bitmap {
             pixel.swap(0, 2);
         }
         Self {
+            id: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
             width: width as i32,
             height: height as i32,
-            pixels,
+            pixels: Arc::from(pixels),
         }
     }
     pub unsafe fn paint_icon(&self, dc: isize, mut slot: RECT) -> bool {
@@ -106,6 +141,43 @@ impl Bitmap {
     }
 
     unsafe fn draw(&self, dc: isize, rect: RECT, cover: bool, sample_edges: bool) -> bool {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 || self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let sx = width as f32 / self.width as f32;
+        let sy = height as f32 / self.height as f32;
+        let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+        let w = (scale * self.width as f32).round().max(1.0) as i32;
+        let h = (scale * self.height as f32).round().max(1.0) as i32;
+        let x = rect.left + (width - w) / 2;
+        let y = rect.top + (height - h) / 2;
+
+        // Cache small UI icons, favicons, and logos (skip large wallpapers which already have CachedWallpaper).
+        let cacheable = !cover && w <= 128 && h <= 128;
+        let cache_key = (self.id, w, h, sample_edges);
+        if cacheable {
+            let cached =
+                SCALED_BITMAP_CACHE.with(|cache| cache.borrow().get(&cache_key).copied());
+            if let Some(bmp) = cached {
+                let mut graphics = std::ptr::null_mut();
+                if GdipCreateFromHDC(dc, &mut graphics) == 0 {
+                    GdipSetClipRectI(
+                        graphics,
+                        rect.left,
+                        rect.top,
+                        width,
+                        height,
+                        CombineModeIntersect,
+                    );
+                    let ok = GdipDrawImageI(graphics, bmp.cast(), x, y) == 0;
+                    GdipDeleteGraphics(graphics);
+                    return ok;
+                }
+            }
+        }
+
         let mut image = std::ptr::null_mut();
         if GdipCreateBitmapFromScan0(
             self.width,
@@ -118,15 +190,90 @@ impl Bitmap {
         {
             return false;
         }
+        if cacheable {
+            const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+            let mut scaled: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                w,
+                h,
+                0,
+                PIXEL_FORMAT_32BPP_PARGB,
+                std::ptr::null_mut(),
+                &mut scaled,
+            ) == 0
+                && !scaled.is_null()
+            {
+                let mut sg = std::ptr::null_mut();
+                if GdipGetImageGraphicsContext(scaled.cast(), &mut sg) == 0 && !sg.is_null() {
+                    GdipGraphicsClear(sg, 0);
+                    GdipSetInterpolationMode(sg, InterpolationModeHighQualityBicubic);
+                    let mut attributes = std::ptr::null_mut();
+                    let drew = if sample_edges && GdipCreateImageAttributes(&mut attributes) == 0 {
+                        GdipSetPixelOffsetMode(sg, PixelOffsetModeHalf);
+                        GdipSetImageAttributesWrapMode(attributes, WrapModeTileFlipXY, 0, 0);
+                        let res = GdipDrawImageRectRectI(
+                            sg,
+                            image,
+                            0,
+                            0,
+                            w,
+                            h,
+                            0,
+                            0,
+                            self.width,
+                            self.height,
+                            UnitPixel,
+                            attributes,
+                            0,
+                            std::ptr::null_mut(),
+                        );
+                        GdipDisposeImageAttributes(attributes);
+                        res == 0
+                    } else {
+                        GdipDrawImageRectI(sg, image, 0, 0, w, h) == 0
+                    };
+                    GdipDeleteGraphics(sg);
+                    if drew {
+                        GdipDisposeImage(image);
+                        let mut graphics = std::ptr::null_mut();
+                        let painted = if GdipCreateFromHDC(dc, &mut graphics) == 0 {
+                            GdipSetClipRectI(
+                                graphics,
+                                rect.left,
+                                rect.top,
+                                width,
+                                height,
+                                CombineModeIntersect,
+                            );
+                            let res = GdipDrawImageI(graphics, scaled.cast(), x, y) == 0;
+                            GdipDeleteGraphics(graphics);
+                            res
+                        } else {
+                            false
+                        };
+                        SCALED_BITMAP_CACHE.with(|cache| {
+                            let mut map = cache.borrow_mut();
+                            if map.len() >= MAX_SCALED_BITMAP_CACHE {
+                                for (_, old) in map.drain() {
+                                    if !old.is_null() {
+                                        GdipDisposeImage(old.cast());
+                                    }
+                                }
+                            }
+                            if let Some(old) = map.insert(cache_key, scaled) {
+                                if !old.is_null() {
+                                    GdipDisposeImage(old.cast());
+                                }
+                            }
+                        });
+                        return painted;
+                    }
+                }
+                GdipDisposeImage(scaled.cast());
+            }
+        }
         let mut graphics = std::ptr::null_mut();
         let result = if GdipCreateFromHDC(dc, &mut graphics) == 0 {
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            let sx = width as f32 / self.width as f32;
-            let sy = height as f32 / self.height as f32;
-            let scale = if cover { sx.max(sy) } else { sx.min(sy) };
-            let w = (scale * self.width as f32).round() as i32;
-            let h = (scale * self.height as f32).round() as i32;
             GdipSetClipRectI(
                 graphics,
                 rect.left,
@@ -136,8 +283,6 @@ impl Bitmap {
                 CombineModeIntersect,
             );
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            let x = rect.left + (width - w) / 2;
-            let y = rect.top + (height - h) / 2;
             let mut attributes = std::ptr::null_mut();
             let painted = if sample_edges && GdipCreateImageAttributes(&mut attributes) == 0 {
                 GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
@@ -545,6 +690,14 @@ fn upgrade_icon(
     }
 }
 
+fn file_fresh(path: &Path, max_age: Duration) -> bool {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < max_age)
+}
+
 fn favicon(
     agent: &ureq::Agent,
     public: Option<&ureq::Agent>,
@@ -555,6 +708,8 @@ fn favicon(
     let folder = profile_dir("silentfox-favicons").ok()?;
     let key = silentfox::sha256_hex(site.as_str().as_bytes());
     let high_key = format!("{key}-{ICON_SIDE}");
+    let high_path = folder.join(format!("{high_key}.png"));
+    let miss_path = folder.join(format!("{high_key}.miss"));
     let cached = |name: &str| {
         let bytes = fs::read(folder.join(format!("{name}.png"))).ok()?;
         decode(&bytes, ICON_SIDE, 256 << 10).map(|image| image.into_rgba8())
@@ -566,6 +721,12 @@ fn favicon(
     };
     if large(&best) {
         return best.map(Bitmap::new);
+    }
+    if best.is_some() && file_fresh(&high_path, Duration::from_secs(7 * 86_400)) {
+        return best.map(Bitmap::new);
+    }
+    if best.is_none() && file_fresh(&miss_path, Duration::from_secs(86_400)) {
+        return None;
     }
 
     let requests = IconRequests {
@@ -602,13 +763,22 @@ fn favicon(
             .collect();
         upgrade_icon(&requests, defaults, &mut best, &mut visited);
     }
-    best.map(|image| {
-        let side = image.width().min(image.height());
-        if cached(&high_key).is_none_or(|old| old.width().min(old.height()) <= side) {
-            cache_image(&image, &folder, &high_key);
+    match best {
+        Some(image) => {
+            let side = image.width().min(image.height());
+            if cached(&high_key).is_none_or(|old| old.width().min(old.height()) <= side) {
+                cache_image(&image, &folder, &high_key);
+            }
+            let _ = fs::remove_file(&miss_path);
+            Some(Bitmap::new(image))
         }
-        Bitmap::new(image)
-    })
+        None => {
+            if fs::create_dir_all(&folder).is_ok() {
+                let _ = fs::write(&miss_path, b"");
+            }
+            None
+        }
+    }
 }
 
 fn public_icon_client() -> Option<ureq::Agent> {

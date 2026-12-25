@@ -83,7 +83,9 @@ const WEB_HANDOFF_TIMER: usize = 0xC074;
 const WARM_TAB_TIMER: usize = 0xC075;
 const VIDEO_FOCUS_TIMER: usize = 0xC07B;
 const TAB_SLEEP_TIMER: usize = 0xC07C;
+const STARTUP_UPDATE_TIMER: usize = 0xC07D;
 const TAB_SLEEP_CHECK_MS: u32 = 30_000;
+const STARTUP_UPDATE_DELAY_MS: u32 = 4_000;
 const WARM_TAB_LIFETIME_MS: u32 = 15_000;
 const WARM_TAB: u64 = u64::MAX;
 const WM_REPAINT_RETURNED_WINDOW: u32 = WM_APP + 0x32;
@@ -161,10 +163,12 @@ struct Browser {
     saved: RefCell<Vec<bookmarks::Bookmark>>,
     recent: RefCell<Vec<Url>>,
     history_db: Option<rusqlite::Connection>,
+    bg_store: Option<Rc<history::BackgroundStore>>,
     new_window_requested: Cell<bool>,
     exit_requested: Cell<bool>,
     recent_titles: RefCell<std::collections::HashMap<String, String>>,
     completion: Option<autocomplete::Completion>,
+    completion_dirty: Cell<bool>,
     bookmark_library: RefCell<Option<bookmark_library::Window>>,
     window: nwg::Window,
     fullscreen: Cell<Option<(i32, WINDOWPLACEMENT)>>,
@@ -270,7 +274,7 @@ fn browser_name() -> &'static str {
     }
 }
 impl Browser {
-    fn new(source: Option<&Browser>) -> Result<Self, nwg::NwgError> {
+    fn new(source: Option<&Browser>, initial_prefs: Option<Prefs>) -> Result<Self, nwg::NwgError> {
         let mut window = Default::default();
         nwg::Window::builder()
             .flags(nwg::WindowFlags::MAIN_WINDOW)
@@ -372,10 +376,14 @@ impl Browser {
             .parent()
             .unwrap()
             .to_owned();
-        let prefs = Prefs::load(&dir).unwrap_or_else(|e| {
-            dialogs::info(&window, "Settings", &e.to_string());
-            Prefs::default()
-        });
+        let prefs = initial_prefs
+            .or_else(|| source.map(|s| s.prefs.borrow().clone()))
+            .unwrap_or_else(|| {
+                Prefs::load(&dir).unwrap_or_else(|e| {
+                    dialogs::info(&window, "Settings", &e.to_string());
+                    Prefs::default()
+                })
+            });
         proxy_button.set_visible(proxy_switch::available() && prefs.show_vpn_button);
         address.set_placeholder_text(Some(&prefs.search_hint()));
         theme::apply(&prefs);
@@ -386,6 +394,13 @@ impl Browser {
             address.handle.hwnd().unwrap() as _,
         );
         let retention_days = prefs.retention_days();
+        let bg_store = if private_window() {
+            None
+        } else {
+            source
+                .and_then(|s| s.bg_store.clone())
+                .or_else(|| Some(Rc::new(history::BackgroundStore::spawn(dir.clone()))))
+        };
         let app = Self {
             closing: Cell::new(false),
             allow_page_focus: Cell::new(true),
@@ -394,6 +409,7 @@ impl Browser {
             surface,
             home_data: Default::default(),
             completion,
+            completion_dirty: Cell::new(true),
             prefs: RefCell::new(prefs),
             saved: Default::default(),
             bookmark_library: Default::default(),
@@ -410,6 +426,7 @@ impl Browser {
                         }
                     })
             },
+            bg_store,
             new_window_requested: Cell::new(false),
             exit_requested: Cell::new(false),
             recent_titles: RefCell::new(
@@ -498,19 +515,17 @@ impl Browser {
                 }
             }
         }
+        if let Some(source) = source {
+            app.recent.replace(source.recent.borrow().clone());
+            app.refresh_rows();
+        }
         app.update_completion();
-        app.refresh_rows();
         app.resize();
         app.star.set_enabled(false);
         app.back.set_enabled(false);
         app.forward.set_enabled(false);
         app.reload.set_enabled(false);
         app.address.set_focus();
-        if let Some(source) = source {
-            app.recent.replace(source.recent.borrow().clone());
-            app.update_completion();
-            app.refresh_rows();
-        }
         Ok(app)
     }
     fn is_minimized(&self) -> bool {
@@ -618,28 +633,93 @@ impl Browser {
         }
         let (w, h) = self.window.size();
         self.layout_tabs(w);
+        let parent = self.window.handle.hwnd().unwrap() as isize;
+        let scale = nwg::scale_factor();
+        let px = |n: i32| (n as f64 * scale).round() as i32;
+        let mut batch: Vec<(isize, i32, i32, i32, i32, u32)> = Vec::with_capacity(32);
+        let mut place = |hwnd: isize, lx: i32, ly: i32, lw: i32, lh: i32, visible: bool| unsafe {
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            if !visible {
+                if was_visible {
+                    batch.push((
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                    ));
+                }
+                return;
+            }
+            let x = px(lx);
+            let y = px(ly);
+            let cw = px(lw);
+            let ch = px(lh);
+            let mut cur: RECT = zeroed();
+            let same_rect = GetWindowRect(hwnd, &mut cur) != 0 && {
+                MapWindowPoints(0, parent, (&mut cur as *mut RECT).cast(), 2);
+                cur.left == x && cur.top == y && (cur.right - cur.left) == cw && (cur.bottom - cur.top) == ch
+            };
+            if was_visible && same_rect {
+                return;
+            }
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if !was_visible {
+                flags |= SWP_SHOWWINDOW;
+            }
+            if same_rect {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            } else if cur.left == x && cur.top == y {
+                flags |= SWP_NOMOVE;
+            } else if (cur.right - cur.left) == cw && (cur.bottom - cur.top) == ch {
+                flags |= SWP_NOSIZE;
+            }
+            batch.push((hwnd, x, y, cw, ch, flags));
+        };
         let tabs = self.tabs.borrow();
         for (i, b) in [&self.minimize, &self.maximize, &self.quit]
             .iter()
             .enumerate()
         {
-            b.set_position(w as i32 - 120 + i as i32 * 40, 0);
-            b.set_size(40, 37);
+            place(
+                b.handle.hwnd().unwrap() as isize,
+                w as i32 - 120 + i as i32 * 40,
+                0,
+                40,
+                37,
+                true,
+            );
         }
         let narrow = w < 525;
-        self.forward.set_visible(!narrow);
-        self.back.set_position(7, 44);
-        self.back.set_size(32, 32);
-        self.forward.set_position(42, 44);
-        self.forward.set_size(32, 32);
+        place(self.back.handle.hwnd().unwrap() as isize, 7, 44, 32, 32, true);
+        place(
+            self.forward.handle.hwnd().unwrap() as isize,
+            42,
+            44,
+            32,
+            32,
+            !narrow,
+        );
         let left = if narrow { 42 } else { 77 };
-        self.reload.set_position(left, 44);
-        self.reload.set_size(32, 32);
+        place(
+            self.reload.handle.hwnd().unwrap() as isize,
+            left,
+            44,
+            32,
+            32,
+            true,
+        );
         let show_home = self.prefs.borrow().show_home_button && !narrow;
-        self.home.set_visible(show_home);
         let gutter = (w.saturating_sub(900) / 5).min(210) as i32;
-        self.home.set_position(left + 36 + gutter / 2, 47);
-        self.home.set_size(30, 30);
+        place(
+            self.home.handle.hwnd().unwrap() as isize,
+            left + 36 + gutter / 2,
+            47,
+            30,
+            30,
+            show_home,
+        );
         let address_x = if narrow || !show_home {
             left + 42 + if narrow { 0 } else { gutter / 2 }
         } else {
@@ -659,55 +739,97 @@ impl Browser {
         let right_inset =
             (gutter + 134 + right_btns).max(vpn_offset + star_offset + star_width + 12);
         let width = w.saturating_sub((address_x + right_inset) as u32).max(12);
-        self.address_host.set_position(address_x, 50);
-        self.address_host
-            .set_size(width, chrome::EDIT_VIEWPORT_HEIGHT);
-        // Center the taller EDIT inside the clip to keep its system edge out of the pill.
-        self.address.set_position(-5, -3);
-        self.address.set_size(width + 10, 30);
-        self.go.set_position(address_x + width as i32 + 8, 50);
-        self.go.set_size(24, 24);
-        self.translate.set_position(address_x + width as i32 + 34, 50);
-        self.translate.set_size(24, 24);
-        self.star.set_position(address_x + width as i32 + star_offset, 50);
-        self.star.set_size(star_width as u32, 24);
+        place(
+            self.address_host.handle.hwnd().unwrap() as isize,
+            address_x,
+            50,
+            width as i32,
+            chrome::EDIT_VIEWPORT_HEIGHT as i32,
+            true,
+        );
+        place(
+            self.go.handle.hwnd().unwrap() as isize,
+            address_x + width as i32 + 8,
+            50,
+            24,
+            24,
+            true,
+        );
+        place(
+            self.translate.handle.hwnd().unwrap() as isize,
+            address_x + width as i32 + 34,
+            50,
+            24,
+            24,
+            true,
+        );
+        place(
+            self.star.handle.hwnd().unwrap() as isize,
+            address_x + width as i32 + star_offset,
+            50,
+            star_width,
+            24,
+            true,
+        );
         let toolbar_top = chrome::TAB_CONTROL_HEIGHT as i32 + 2;
-        self.proxy_button
-            .set_position(w as i32 - vpn_offset, toolbar_top + 3);
-        self.proxy_button.set_size(61, 28);
-        self.proxy_button.set_visible(proxy_visible);
+        place(
+            self.proxy_button.handle.hwnd().unwrap() as isize,
+            w as i32 - vpn_offset,
+            toolbar_top + 3,
+            61,
+            28,
+            proxy_visible,
+        );
         let mut rx = w as i32 - 41;
-        self.menu.set_position(rx, toolbar_top);
-        self.menu.set_size(33, 32);
-        self.extensions.set_visible(show_ext);
+        place(
+            self.menu.handle.hwnd().unwrap() as isize,
+            rx,
+            toolbar_top,
+            33,
+            32,
+            true,
+        );
         if show_ext {
             rx -= 36;
-            self.extensions.set_position(rx, toolbar_top);
-            self.extensions.set_size(36, 36);
         }
+        place(
+            self.extensions.handle.hwnd().unwrap() as isize,
+            rx,
+            toolbar_top,
+            36,
+            36,
+            show_ext,
+        );
         // Position pinned extension icons right next to the puzzle icon (left of puzzle, right-to-left)
         for i in (0..personalize::MAX_PINNED_EXTENSIONS).rev() {
             let active_slot = i < pinned_count;
-            self.pinned_buttons[i].set_visible(active_slot);
             if active_slot {
                 rx -= 36;
-                self.pinned_buttons[i].set_position(rx, toolbar_top + 1);
-                self.pinned_buttons[i].set_size(34, 34);
             }
+            place(
+                self.pinned_buttons[i].handle.hwnd().unwrap() as isize,
+                rx,
+                toolbar_top + 1,
+                34,
+                34,
+                active_slot,
+            );
         }
-        self.downloads_button.set_visible(has_downloads);
         if has_downloads {
             rx -= 36;
-            self.downloads_button.set_position(rx, toolbar_top);
-            self.downloads_button.set_size(34, 34);
         }
-        if let Some(completion) = &self.completion {
-            completion.reposition();
-        }
+        place(
+            self.downloads_button.handle.hwnd().unwrap() as isize,
+            rx,
+            toolbar_top,
+            34,
+            34,
+            has_downloads,
+        );
         let show_bar = self.bookmarks_bar_shown();
         unsafe {
             theme::set_toolbar_edge(
-                self.window.handle.hwnd().unwrap() as _,
+                parent,
                 self.client_y(if show_bar { 107 } else { 80 }),
             );
         }
@@ -722,19 +844,57 @@ impl Browser {
         {
             let bw = (b.text().chars().count() as i32 * 7 + 38).clamp(64, 155);
             let visible = show_bar && bx + bw <= w as i32;
-            b.set_visible(visible);
+            place(
+                b.handle.hwnd().unwrap() as isize,
+                bx,
+                bookmark_toolbar::TOP,
+                bw,
+                bookmark_toolbar::HEIGHT as i32,
+                visible,
+            );
             if visible {
-                b.set_position(bx, bookmark_toolbar::TOP);
-                b.set_size(bw as u32, bookmark_toolbar::HEIGHT);
                 visible_sites.extend(site);
             }
             bx += bw + 6;
         }
+        if !batch.is_empty() {
+            unsafe {
+                let mut hdwp = BeginDeferWindowPos(batch.len() as i32);
+                for &(hwnd, x, y, cw, ch, flags) in &batch {
+                    if hdwp != 0 {
+                        hdwp = DeferWindowPos(hdwp, hwnd, 0, x, y, cw, ch, flags);
+                    }
+                    if hdwp == 0 {
+                        SetWindowPos(hwnd, 0, x, y, cw, ch, flags);
+                    }
+                }
+                if hdwp != 0 {
+                    EndDeferWindowPos(hdwp);
+                }
+            }
+        }
+        // Center the taller EDIT inside the clip to keep its system edge out of the pill.
+        unsafe {
+            let edit_hwnd = self.address.handle.hwnd().unwrap() as isize;
+            let host_hwnd = self.address_host.handle.hwnd().unwrap() as isize;
+            let ex = px(-5);
+            let ey = px(-3);
+            let ew = px(width as i32 + 10);
+            let eh = px(30);
+            let mut cur: RECT = zeroed();
+            let same = GetWindowRect(edit_hwnd, &mut cur) != 0 && {
+                MapWindowPoints(0, host_hwnd, (&mut cur as *mut RECT).cast(), 2);
+                cur.left == ex && cur.top == ey && (cur.right - cur.left) == ew && (cur.bottom - cur.top) == eh
+            };
+            if !same {
+                SetWindowPos(edit_hwnd, 0, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        if let Some(completion) = &self.completion {
+            completion.reposition();
+        }
         let manager = tabs[self.active.get()].manager;
         let catalog = false;
-        self.panel
-            .search
-            .set_placeholder_text(Some("Search addons.mozilla.org"));
         let top = if catalog {
             160
         } else if show_bar || manager {
@@ -743,26 +903,33 @@ impl Browser {
             80
         };
         // Move the canvas first so the Start page controls sample the final wallpaper position.
+        let canvas_size = (w, h.saturating_sub(top as u32 + self.find_bar.height()));
         unsafe {
             let canvas = self.canvas.handle.hwnd().unwrap() as isize;
-            if GetWindow(canvas, GW_HWNDNEXT) != 0 {
+            let need_z = GetWindow(canvas, GW_HWNDNEXT) != 0;
+            let need_move = self.canvas.position() != (0, top);
+            let need_size = self.canvas.size() != canvas_size;
+            if need_z || need_move || need_size {
+                let mut flags = SWP_NOACTIVATE;
+                if !need_z {
+                    flags |= SWP_NOZORDER;
+                }
+                if !need_move {
+                    flags |= SWP_NOMOVE;
+                }
+                if !need_size {
+                    flags |= SWP_NOSIZE;
+                }
                 SetWindowPos(
                     canvas,
                     HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+                    px(0),
+                    px(top),
+                    px(canvas_size.0 as i32),
+                    px(canvas_size.1 as i32),
+                    flags,
                 );
             }
-        }
-        if self.canvas.position() != (0, top) {
-            self.canvas.set_position(0, top);
-        }
-        let canvas_size = (w, h.saturating_sub(top as u32 + self.find_bar.height()));
-        if self.canvas.size() != canvas_size {
-            self.canvas.set_size(canvas_size.0, canvas_size.1);
         }
         self.find_bar.layout(w, h);
         let tiles = if tabs[self.active.get()].screen == Screen::Home {
@@ -2214,6 +2381,24 @@ impl Browser {
             self.finish_preview(id, listing, result);
         }
 
+        let decoded = {
+            let tabs = self.tabs.borrow();
+            engine::take_decoded_favicons(|tab_id| {
+                tabs.iter()
+                    .any(|t| t.web.as_ref().is_some_and(|w| w.id == tab_id))
+            })
+        };
+        for (tab_id, rev, source, bitmap) in decoded {
+            let applied = {
+                let tabs = self.tabs.borrow();
+                tabs.iter()
+                    .find(|t| t.web.as_ref().is_some_and(|w| w.id == tab_id))
+                    .and_then(|t| t.web.as_ref()?.apply_decoded_favicon(rev, bitmap))
+            };
+            if let Some(icon) = applied {
+                self.handle_web(engine::Event::Favicon(tab_id, source.zip(icon)));
+            }
+        }
         while let Ok(event) = self.web_rx.try_recv() {
             self.handle_web(event);
         }
@@ -2448,6 +2633,7 @@ impl Browser {
         }
         match choice {
             1 => {
+                self.flush_bg_store();
                 if let Some(dir) = self.history_dir() {
                     if let Ok(db) = history::open(&dir) {
                         let _ = history::delete_url(&db, &req.url);
@@ -2822,6 +3008,11 @@ impl Browser {
             _ => {}
         }
     }
+    fn flush_bg_store(&self) {
+        if let Some(store) = &self.bg_store {
+            store.flush();
+        }
+    }
     fn remember_page_title(&self, url: &Url, title: &str) -> bool {
         if !matches!(url.scheme(), "http" | "https") || title.is_empty() || title == LOADING {
             return false;
@@ -2836,9 +3027,11 @@ impl Browser {
         if title.is_empty() || titles.get(url.as_str()) == Some(&title) {
             return false;
         }
-        titles.insert(url.as_str().to_owned(), title);
-        if let (Some(db), Some(title)) = (&self.history_db, titles.get(url.as_str())) {
-            let _ = history::title(db, url, title);
+        titles.insert(url.as_str().to_owned(), title.clone());
+        if let Some(store) = &self.bg_store {
+            store.title(url.clone(), title);
+        } else if let Some(db) = &self.history_db {
+            let _ = history::title(db, url, &title);
         }
         true
     }
@@ -2862,12 +3055,20 @@ impl Browser {
                 }
             }
         }
-        if let Some(db) = &self.history_db {
+        if let Some(store) = &self.bg_store {
+            store.remember(u.clone());
+        } else if let Some(db) = &self.history_db {
             let _ = history::remember(db, u);
         }
         self.update_completion();
     }
     fn update_completion(&self) {
+        self.completion_dirty.set(true);
+    }
+    fn ensure_completion_fresh(&self) {
+        if !self.completion_dirty.replace(false) {
+            return;
+        }
         if let Some(completion) = &self.completion {
             let prefs = self.prefs.borrow();
             let saved = self.saved.borrow();
@@ -2877,6 +3078,12 @@ impl Browser {
             } else {
                 prefs.address_choices.as_slice()
             };
+            let bookmark_map: std::collections::HashMap<&str, &bookmarks::Bookmark> =
+                saved.iter().map(|b| (b.url.as_str(), b)).collect();
+            let shortcut_map: std::collections::HashMap<&str, &Shortcut> =
+                prefs.shortcuts.iter().map(|s| (s.url.as_str(), s)).collect();
+            let choice_map: std::collections::HashMap<&str, u32> =
+                choices.iter().map(|(u, c)| (u.as_str(), *c)).collect();
             let mut entries = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for url in self
@@ -2895,15 +3102,16 @@ impl Browser {
                 if !seen.insert(address.to_string()) {
                     continue;
                 }
-                let bookmark = saved.iter().find(|item| item.url == url);
-                let shortcut = prefs.shortcuts.iter().find(|item| item.url == url);
+                let addr_str = address.as_str();
+                let bookmark = bookmark_map.get(url).or_else(|| bookmark_map.get(addr_str)).copied();
+                let shortcut = shortcut_map.get(url).or_else(|| shortcut_map.get(addr_str)).copied();
                 let title = bookmark
                     .map(|item| item.title.as_str())
                     .filter(|title| !title.is_empty())
-                    .or_else(|| titles.get(address.as_str()).map(String::as_str))
+                    .or_else(|| titles.get(addr_str).map(String::as_str))
                     .or_else(|| {
                         (!private_window())
-                            .then(|| prefs.address_titles.get(address.as_str()))
+                            .then(|| prefs.address_titles.get(addr_str))
                             .flatten()
                             .map(String::as_str)
                     })
@@ -2916,10 +3124,7 @@ impl Browser {
                     })
                     .unwrap_or(url)
                     .to_owned();
-                let count = choices
-                    .iter()
-                    .find(|(key, _)| key == address.as_str())
-                    .map_or(0, |(_, count)| *count);
+                let count = choice_map.get(addr_str).copied().unwrap_or(0);
                 let search = (!private_window() && bookmark.is_none() && shortcut.is_none())
                     .then(|| prefs.search_term(&address))
                     .flatten();
@@ -2946,6 +3151,7 @@ impl Browser {
         tab.restore_url.clone().or_else(|| url_drop::parse(&tab.state.address))
     }
     fn refresh_address_suggestions(&self, allow_inline: bool, on_focus: bool) {
+        self.ensure_completion_fresh();
         let Some(completion) = &self.completion else {
             return;
         };
@@ -2991,7 +3197,9 @@ impl Browser {
         self.prefs
             .borrow_mut()
             .remember_address_choice(url.as_str());
-        if let Ok(saved) = std::env::current_exe().and_then(|p| {
+        if let Some(store) = &self.bg_store {
+            store.address_choice(url.as_str().to_owned());
+        } else if let Ok(saved) = std::env::current_exe().and_then(|p| {
             Prefs::update(p.parent().unwrap(), |prefs| {
                 prefs.remember_address_choice(url.as_str())
             })
@@ -3018,6 +3226,7 @@ impl Browser {
         self.addons.borrow().address(s)
     }
     fn edit_pref(&self, change: impl FnOnce(&mut Prefs)) {
+        self.flush_bg_store();
         let r = std::env::current_exe().and_then(|p| Prefs::update(p.parent().unwrap(), change));
         match r {
             Ok(p) => {
@@ -3245,6 +3454,7 @@ impl Browser {
     }
 
     fn manage_site_data(&self) {
+        self.flush_bg_store();
         let web = self.any_web();
         let hist_dir = self.history_dir();
         let profile = proxy_switch::web_profile().ok();
@@ -3444,6 +3654,7 @@ impl Browser {
             return;
         }
         if history {
+            self.flush_bg_store();
             if let Some(db) = &self.history_db {
                 if let Err(error) = history::delete_since(db, since) {
                     dialogs::info(&self.window, "Clear browsing data", &error.to_string());
@@ -3719,6 +3930,7 @@ impl Browser {
             }
             return;
         }
+        self.flush_bg_store();
         let rows = self
             .history_db
             .as_ref()
@@ -5575,7 +5787,13 @@ impl Drop for BrowserWindow {
     }
 }
 fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgError> {
-    let app = Rc::new(Browser::new(source)?);
+    create_window_with_prefs(source, None)
+}
+fn create_window_with_prefs(
+    source: Option<&Browser>,
+    initial_prefs: Option<Prefs>,
+) -> Result<BrowserWindow, nwg::NwgError> {
+    let app = Rc::new(Browser::new(source, initial_prefs)?);
     unsafe {
         tab_drag::register(&app);
         SetTimer(
@@ -5765,6 +5983,13 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         a.sleep_idle_tabs();
                         Some(0)
                     }
+                    WM_TIMER if w == STARTUP_UPDATE_TIMER => {
+                        KillTimer(raw as _, STARTUP_UPDATE_TIMER);
+                        if a.prefs.borrow().auto_check_updates && !private_window() {
+                            a.check_for_updates_async();
+                        }
+                        Some(0)
+                    }
                     WM_TIMER if w == WARM_TAB_TIMER => {
                         KillTimer(raw as _, WARM_TAB_TIMER);
                         a.warm_web.borrow_mut().take();
@@ -5791,19 +6016,22 @@ fn create_window(source: Option<&Browser>) -> Result<BrowserWindow, nwg::NwgErro
                         }
                         let hwnd = raw as isize;
                         let stamp = theme::animation_stamp();
-                        if stamp.is_none() || IsIconic(hwnd) != 0 {
+                        if stamp.is_none() || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
                             KillTimer(hwnd, theme::ARTWORK_TIMER);
-                        } else if last_artwork_frame.replace(stamp) != stamp {
-                            a.address_brush.borrow_mut().take();
-                            let mut rect: RECT = zeroed();
-                            GetClientRect(hwnd, &mut rect);
-                            rect.bottom = rect.bottom.min(theme::toolbar_bottom(hwnd));
-                            RedrawWindow(
-                                hwnd,
-                                &rect,
-                                0,
-                                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
-                            );
+                        } else {
+                            if last_artwork_frame.replace(stamp) != stamp {
+                                a.address_brush.borrow_mut().take();
+                                let mut rect: RECT = zeroed();
+                                GetClientRect(hwnd, &mut rect);
+                                rect.bottom = rect.bottom.min(theme::toolbar_bottom(hwnd));
+                                RedrawWindow(
+                                    hwnd,
+                                    &rect,
+                                    0,
+                                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+                                );
+                            }
+                            theme::arm_animation(hwnd);
                         }
                         Some(0)
                     }
@@ -6785,6 +7013,7 @@ fn reveal_window_cleanly(app: &Browser, placement: Option<window_state::WindowSt
                 std::mem::size_of::<i32>() as u32,
             );
         }
+        theme::arm_animation(hwnd);
     }
 }
 unsafe fn paint_edit(dc: isize) -> isize {
@@ -6824,7 +7053,7 @@ fn run() -> Result<(), nwg::NwgError> {
     }
     engine::configure_cookie_policy(startup_prefs.isolate_sites)
         .map_err(nwg::NwgError::control_create)?;
-    let first = create_window(None)?;
+    let first = create_window_with_prefs(None, Some(startup_prefs))?;
     startup_timing::mark("window_ready");
     first.app.start_pending();
     // Navigation callbacks run on this Windows thread. Publish the loaded
@@ -6890,7 +7119,14 @@ fn run() -> Result<(), nwg::NwgError> {
     if let Some(first) = windows.first() {
         first.app.address.set_focus();
         if first.app.prefs.borrow().auto_check_updates && !private_window() {
-            first.app.check_for_updates_async();
+            unsafe {
+                SetTimer(
+                    first.app.window.handle.hwnd().unwrap() as _,
+                    STARTUP_UPDATE_TIMER,
+                    STARTUP_UPDATE_DELAY_MS,
+                    None,
+                );
+            }
         }
     }
     recovery::changed();
@@ -6909,8 +7145,10 @@ fn run() -> Result<(), nwg::NwgError> {
             if windows.iter().any(|window| window.app.exit_requested.get()) {
                 if let Some(journal) = &mut journal {
                     let _ = journal.checkpoint(&windows);
+                    journal.flush();
                 }
                 for window in &windows {
+                    window.app.flush_bg_store();
                     window.app.save_window_state();
                     window.app.stop_video();
                 }
@@ -6922,6 +7160,10 @@ fn run() -> Result<(), nwg::NwgError> {
                 if exit {
                     if let Some(journal) = &mut journal {
                         let _ = journal.checkpoint(&windows);
+                        journal.flush();
+                    }
+                    for window in &windows {
+                        window.app.flush_bg_store();
                     }
                     privacy_stats::flush();
                     break;

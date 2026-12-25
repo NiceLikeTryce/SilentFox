@@ -1,8 +1,30 @@
-use std::{mem::zeroed, ptr};
+use std::{cell::RefCell, collections::HashMap, mem::zeroed, ptr};
 use windows_sys::Win32::{
     Foundation::RECT,
     Graphics::{Gdi::HDC, GdiPlus::*},
 };
+
+const MAX_ICON_CACHE: usize = 128;
+type IconCacheKey = (u8, i32, i32, u32, bool);
+
+thread_local! {
+    static ICON_CACHE: RefCell<HashMap<IconCacheKey, *mut GpBitmap>> =
+        RefCell::new(HashMap::new());
+}
+
+fn clear_icon_cache() {
+    ICON_CACHE.with(|cache| {
+        if let std::result::Result::Ok(mut map) = cache.try_borrow_mut() {
+            for (_, bmp) in map.drain() {
+                if !bmp.is_null() {
+                    unsafe {
+                        GdipDisposeImage(bmp.cast());
+                    }
+                }
+            }
+        }
+    });
+}
 
 pub struct GraphicsRuntime(usize);
 impl GraphicsRuntime {
@@ -21,6 +43,10 @@ impl GraphicsRuntime {
 }
 impl Drop for GraphicsRuntime {
     fn drop(&mut self) {
+        clear_icon_cache();
+        crate::home_page::clear_bitmap_cache();
+        crate::theme::clear_header_cache();
+        crate::extensions_popup::clear_popup_cache();
         if self.0 != 0 {
             unsafe { GdiplusShutdown(self.0) }
         }
@@ -256,6 +282,15 @@ impl Icon {
         if GdipCreateFromHDC(dc, &mut g) != 0 {
             return false;
         }
+        let cache_key = (self as u8, w, h, color, centered);
+        if w <= 128 && h <= 128 {
+            let cached = ICON_CACHE.with(|cache| cache.borrow().get(&cache_key).copied());
+            if let Some(bmp) = cached {
+                let ok = GdipDrawImageI(g, bmp.cast(), r.left, r.top) == 0;
+                GdipDeleteGraphics(g);
+                return ok;
+            }
+        }
         let ss: i32 = if w <= 128 && h <= 128 { 4 } else { 1 };
         let ssf = ss as f32;
         let mut surface_bmp: *mut GpBitmap = ptr::null_mut();
@@ -404,30 +439,100 @@ impl Icon {
         }
         if used_ss {
             GdipDeleteGraphics(target_g);
-            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-            GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-            let mut attrs = ptr::null_mut();
-            if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
-                GdipSetImageAttributesWrapMode(attrs, WrapModeTileFlipXY, 0, 0);
-                GdipDrawImageRectRectI(
-                    g,
-                    surface_bmp.cast(),
-                    r.left,
-                    r.top,
+            const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+            let mut downscaled: *mut GpBitmap = ptr::null_mut();
+            let mut cached_ok = false;
+            if ok
+                && GdipCreateBitmapFromScan0(
                     w,
                     h,
                     0,
-                    0,
-                    w * ss,
-                    h * ss,
-                    UnitPixel,
-                    attrs,
-                    0,
+                    PIXEL_FORMAT_32BPP_PARGB,
                     ptr::null_mut(),
-                );
-                GdipDisposeImageAttributes(attrs);
-            } else {
-                GdipDrawImageRectI(g, surface_bmp.cast(), r.left, r.top, w, h);
+                    &mut downscaled,
+                ) == 0
+                && !downscaled.is_null()
+            {
+                let mut dg = ptr::null_mut();
+                if GdipGetImageGraphicsContext(downscaled.cast(), &mut dg) == 0 && !dg.is_null() {
+                    GdipGraphicsClear(dg, 0);
+                    GdipSetInterpolationMode(dg, InterpolationModeHighQualityBicubic);
+                    GdipSetPixelOffsetMode(dg, PixelOffsetModeHalf);
+                    let mut attrs = ptr::null_mut();
+                    let drew = if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
+                        GdipSetImageAttributesWrapMode(attrs, WrapModeTileFlipXY, 0, 0);
+                        let res = GdipDrawImageRectRectI(
+                            dg,
+                            surface_bmp.cast(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            0,
+                            0,
+                            w * ss,
+                            h * ss,
+                            UnitPixel,
+                            attrs,
+                            0,
+                            ptr::null_mut(),
+                        );
+                        GdipDisposeImageAttributes(attrs);
+                        res == 0
+                    } else {
+                        GdipDrawImageRectI(dg, surface_bmp.cast(), 0, 0, w, h) == 0
+                    };
+                    GdipDeleteGraphics(dg);
+                    if drew {
+                        let _ = GdipDrawImageI(g, downscaled.cast(), r.left, r.top);
+                        ICON_CACHE.with(|cache| {
+                            let mut map = cache.borrow_mut();
+                            if map.len() >= MAX_ICON_CACHE {
+                                for (_, old) in map.drain() {
+                                    if !old.is_null() {
+                                        GdipDisposeImage(old.cast());
+                                    }
+                                }
+                            }
+                            if let Some(old) = map.insert(cache_key, downscaled) {
+                                if !old.is_null() {
+                                    GdipDisposeImage(old.cast());
+                                }
+                            }
+                        });
+                        cached_ok = true;
+                    }
+                }
+                if !cached_ok {
+                    GdipDisposeImage(downscaled.cast());
+                }
+            }
+            if !cached_ok {
+                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+                GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+                let mut attrs = ptr::null_mut();
+                if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
+                    GdipSetImageAttributesWrapMode(attrs, WrapModeTileFlipXY, 0, 0);
+                    GdipDrawImageRectRectI(
+                        g,
+                        surface_bmp.cast(),
+                        r.left,
+                        r.top,
+                        w,
+                        h,
+                        0,
+                        0,
+                        w * ss,
+                        h * ss,
+                        UnitPixel,
+                        attrs,
+                        0,
+                        ptr::null_mut(),
+                    );
+                    GdipDisposeImageAttributes(attrs);
+                } else {
+                    GdipDrawImageRectI(g, surface_bmp.cast(), r.left, r.top, w, h);
+                }
             }
             GdipDisposeImage(surface_bmp.cast());
         }

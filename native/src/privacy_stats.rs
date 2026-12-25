@@ -3,8 +3,8 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{mpsc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -33,6 +33,48 @@ struct State {
     stored: StoredStats,
     session: u64,
     dirty_count: u64,
+    last_queued: Instant,
+}
+
+enum PersistMsg {
+    Write(PathBuf, StoredStats),
+    Flush(PathBuf, StoredStats, mpsc::Sender<()>),
+}
+
+fn writer() -> &'static mpsc::Sender<PersistMsg> {
+    static WRITER: OnceLock<mpsc::Sender<PersistMsg>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PersistMsg>();
+        let _ = std::thread::Builder::new()
+            .name("SilentFox stats writer".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let mut acks: Vec<mpsc::Sender<()>> = Vec::new();
+                    let mut latest = match msg {
+                        PersistMsg::Write(p, s) => (p, s),
+                        PersistMsg::Flush(p, s, ack) => {
+                            acks.push(ack);
+                            (p, s)
+                        }
+                    };
+                    // Coalesce any burst of queued updates into a single disk write.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            PersistMsg::Write(p, s) => latest = (p, s),
+                            PersistMsg::Flush(p, s, ack) => {
+                                latest = (p, s);
+                                acks.push(ack);
+                            }
+                        }
+                    }
+                    persist(&latest.0, &latest.1);
+                    for ack in acks {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+        tx
+    })
 }
 
 fn state() -> &'static Mutex<State> {
@@ -43,6 +85,7 @@ fn state() -> &'static Mutex<State> {
             stored: StoredStats::default(),
             session: 0,
             dirty_count: 0,
+            last_queued: Instant::now(),
         })
     })
 }
@@ -57,7 +100,7 @@ fn current_day_key() -> String {
 }
 
 fn persist(path: &Path, stored: &StoredStats) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(stored) {
+    if let Ok(bytes) = serde_json::to_vec(stored) {
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(&tmp, path);
@@ -79,6 +122,7 @@ pub fn init(dir: &Path) {
     if let Ok(mut guard) = state().lock() {
         guard.path = Some(path);
         guard.stored = loaded;
+        guard.last_queued = Instant::now();
     }
 }
 
@@ -103,18 +147,20 @@ pub fn record_block(host: &str, is_tracker: bool) {
     } else {
         guard.stored.ads = guard.stored.ads.saturating_add(1);
     }
-    if !clean.is_empty() && clean.len() <= 128 {
-        if guard.stored.domains.len() < 256 || guard.stored.domains.contains_key(&clean) {
-            *guard.stored.domains.entry(clean).or_insert(0) += 1;
-        }
+    if !clean.is_empty()
+        && clean.len() <= 128
+        && (guard.stored.domains.len() < 256 || guard.stored.domains.contains_key(&clean))
+    {
+        *guard.stored.domains.entry(clean).or_insert(0) += 1;
     }
     guard.dirty_count = guard.dirty_count.saturating_add(1);
-    if guard.dirty_count >= 15 {
+    if guard.dirty_count >= 25 && guard.last_queued.elapsed() >= Duration::from_secs(5) {
         guard.dirty_count = 0;
+        guard.last_queued = Instant::now();
         if let Some(path) = guard.path.clone() {
             let snap = guard.stored.clone();
             drop(guard);
-            persist(&path, &snap);
+            let _ = writer().send(PersistMsg::Write(path, snap));
         }
     }
 }
@@ -122,10 +168,14 @@ pub fn record_block(host: &str, is_tracker: bool) {
 pub fn flush() {
     if let Ok(mut guard) = state().lock() {
         guard.dirty_count = 0;
+        guard.last_queued = Instant::now();
         if let Some(path) = guard.path.clone() {
             let snap = guard.stored.clone();
             drop(guard);
-            persist(&path, &snap);
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if writer().send(PersistMsg::Flush(path, snap, ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            }
         }
     }
 }
@@ -134,6 +184,7 @@ pub fn reset() {
     if let Ok(mut guard) = state().lock() {
         guard.session = 0;
         guard.dirty_count = 0;
+        guard.last_queued = Instant::now();
         guard.stored = StoredStats {
             day: current_day_key(),
             ..Default::default()
@@ -141,7 +192,7 @@ pub fn reset() {
         if let Some(path) = guard.path.clone() {
             let snap = guard.stored.clone();
             drop(guard);
-            persist(&path, &snap);
+            let _ = writer().send(PersistMsg::Write(path, snap));
         }
     }
 }

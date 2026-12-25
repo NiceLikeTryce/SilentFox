@@ -99,6 +99,111 @@ fn clamp_pos(anchor: RECT, bounds: RECT, width: i32, height: i32, align_right: b
     (x, y)
 }
 
+struct LayeredSurface {
+    mem_dc: isize,
+    dib: isize,
+    old_bmp: isize,
+    bits_ptr: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mem_dc != 0 {
+                if self.old_bmp != 0 {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                DeleteDC(self.mem_dc);
+            }
+            if self.dib != 0 {
+                DeleteObject(self.dib);
+            }
+        }
+    }
+}
+
+struct CornerMask {
+    radius_bits: u32,
+    r_int: i32,
+    alpha: Vec<u8>,
+}
+
+impl CornerMask {
+    fn build(radius: f32, r_int: i32) -> Self {
+        let side = r_int.max(0) as usize;
+        let mut alpha = Vec::with_capacity(side * side);
+        for dy_i in 0..r_int {
+            let dy = (dy_i as f32 + 0.5) - radius;
+            for dx_i in 0..r_int {
+                let dx = (dx_i as f32 + 0.5) - radius;
+                let cov = (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+                alpha.push((cov * 255.0).round() as u8);
+            }
+        }
+        Self {
+            radius_bits: radius.to_bits(),
+            r_int,
+            alpha,
+        }
+    }
+}
+
+struct PopupFonts {
+    header: isize,
+    title: isize,
+    sub: isize,
+}
+
+impl Drop for PopupFonts {
+    fn drop(&mut self) {
+        unsafe {
+            for font in [self.header, self.title, self.sub] {
+                if font != 0 {
+                    DeleteObject(font);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static LAYERED_SURFACE: RefCell<Option<LayeredSurface>> = const { RefCell::new(None) };
+    static CORNER_MASK: RefCell<Option<CornerMask>> = const { RefCell::new(None) };
+    static POPUP_FONTS: RefCell<Option<PopupFonts>> = const { RefCell::new(None) };
+}
+
+pub fn clear_popup_cache() {
+    LAYERED_SURFACE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.take();
+        }
+    });
+    CORNER_MASK.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.take();
+        }
+    });
+    POPUP_FONTS.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.take();
+        }
+    });
+}
+
+unsafe fn cached_fonts() -> (isize, isize, isize) {
+    POPUP_FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let fonts = slot.get_or_insert_with(|| PopupFonts {
+            header: make_font(-14, true),
+            title: make_font(-14, false),
+            sub: make_font(-12, false),
+        });
+        (fonts.header, fonts.title, fonts.sub)
+    })
+}
+
 unsafe fn render_layered(
     hwnd: HWND,
     width: i32,
@@ -114,35 +219,65 @@ unsafe fn render_layered(
     if screen_dc == 0 {
         return;
     }
-    let mem_dc = CreateCompatibleDC(screen_dc);
-    if mem_dc == 0 {
-        ReleaseDC(0, screen_dc);
-        return;
-    }
-    let mut bmi: BITMAPINFO = zeroed();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height, // top-down DIB
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        ..zeroed()
-    };
-    let mut bits_ptr = std::ptr::null_mut();
-    let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
-    if dib != 0 && !bits_ptr.is_null() {
-        let old_bmp = SelectObject(mem_dc, dib);
+    LAYERED_SURFACE.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            ReleaseDC(0, screen_dc);
+            return;
+        };
+        let need_alloc = slot
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if need_alloc {
+            slot.take();
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                ReleaseDC(0, screen_dc);
+                return;
+            }
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let mut bits_ptr = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
+            if dib == 0 || bits_ptr.is_null() {
+                if dib != 0 {
+                    DeleteObject(dib);
+                }
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return;
+            }
+            let old_bmp = SelectObject(mem_dc, dib);
+            *slot = Some(LayeredSurface {
+                mem_dc,
+                dib,
+                old_bmp,
+                bits_ptr: bits_ptr.cast(),
+                width,
+                height,
+            });
+        }
+        let Some(surf) = slot.as_ref() else {
+            ReleaseDC(0, screen_dc);
+            return;
+        };
         let r = RECT {
             left: 0,
             top: 0,
             right: width,
             bottom: height,
         };
-        draw(mem_dc, r);
+        draw(surf.mem_dc, r);
         // Smooth anti-aliased border sitting cleanly on the exact rounded edge
         crate::chrome::rounded_stroke(
-            mem_dc,
+            surf.mem_dc,
             (
                 0.5,
                 0.5,
@@ -156,56 +291,64 @@ unsafe fn render_layered(
         );
         GdiFlush();
 
-        // Apply exact analytical per-pixel anti-aliased rounded-corner alpha mask
+        // Apply cached analytical anti-aliased rounded-corner alpha mask
         let total = (width as usize) * (height as usize);
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, total * 4);
+        let pixels_u32 = std::slice::from_raw_parts_mut(surf.bits_ptr as *mut u32, total);
         let r_int = (radius.ceil() as i32 + 1).min(width / 2).min(height / 2);
-        for y in 0..height {
-            let in_y_corner = y < r_int || y >= height - r_int;
-            let cy = if y < r_int {
-                radius
-            } else {
-                height as f32 - radius
-            };
-            let dy = (y as f32 + 0.5) - cy;
-            let row_off = (y as usize) * (width as usize) * 4;
-            if !in_y_corner {
-                for x in 0..width as usize {
-                    pixels[row_off + x * 4 + 3] = 255;
-                }
-                continue;
+        let r_usize = r_int as usize;
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+
+        CORNER_MASK.with(|mask_cell| {
+            let mut mask_slot = mask_cell.borrow_mut();
+            if mask_slot
+                .as_ref()
+                .is_none_or(|m| m.radius_bits != radius.to_bits() || m.r_int != r_int)
+            {
+                *mask_slot = Some(CornerMask::build(radius, r_int));
             }
-            for x in 0..width {
-                let off = row_off + (x as usize) * 4;
-                if x >= r_int && x < width - r_int {
-                    pixels[off + 3] = 255;
-                    continue;
-                }
-                let cx = if x < r_int {
-                    radius
-                } else {
-                    width as f32 - radius
-                };
-                let dx = (x as f32 + 0.5) - cx;
-                let dist = dx.hypot(dy);
-                let cov = (radius - dist + 0.5).clamp(0.0, 1.0);
-                let a = (cov * 255.0).round() as u8;
+            let mask = &mask_slot.as_ref().unwrap().alpha;
+
+            // Fast interior horizontal band (full opaque alpha in one word op per pixel)
+            let mid_start = r_usize * w_usize;
+            let mid_end = (h_usize - r_usize) * w_usize;
+            for px in &mut pixels_u32[mid_start..mid_end] {
+                *px |= 0xFF00_0000;
+            }
+
+            let apply_corner_px = |px: &mut u32, a: u8| {
                 if a == 255 {
-                    pixels[off + 3] = 255;
+                    *px |= 0xFF00_0000;
                 } else if a == 0 {
-                    pixels[off] = 0;
-                    pixels[off + 1] = 0;
-                    pixels[off + 2] = 0;
-                    pixels[off + 3] = 0;
+                    *px = 0;
                 } else {
-                    let au = u16::from(a);
-                    pixels[off] = ((u16::from(pixels[off]) * au + 127) / 255) as u8;
-                    pixels[off + 1] = ((u16::from(pixels[off + 1]) * au + 127) / 255) as u8;
-                    pixels[off + 2] = ((u16::from(pixels[off + 2]) * au + 127) / 255) as u8;
-                    pixels[off + 3] = a;
+                    let au = u32::from(a);
+                    let b = ((*px & 0xFF) * au + 127) / 255;
+                    let g = (((*px >> 8) & 0xFF) * au + 127) / 255;
+                    let r_ch = (((*px >> 16) & 0xFF) * au + 127) / 255;
+                    *px = b | (g << 8) | (r_ch << 16) | (au << 24);
+                }
+            };
+
+            for dy in 0..r_usize {
+                let top_row = dy * w_usize;
+                let bot_row = (h_usize - 1 - dy) * w_usize;
+                for px in &mut pixels_u32[top_row + r_usize..top_row + w_usize - r_usize] {
+                    *px |= 0xFF00_0000;
+                }
+                for px in &mut pixels_u32[bot_row + r_usize..bot_row + w_usize - r_usize] {
+                    *px |= 0xFF00_0000;
+                }
+                let mask_row = dy * r_usize;
+                for dx in 0..r_usize {
+                    let a = mask[mask_row + dx];
+                    apply_corner_px(&mut pixels_u32[top_row + dx], a);
+                    apply_corner_px(&mut pixels_u32[top_row + w_usize - 1 - dx], a);
+                    apply_corner_px(&mut pixels_u32[bot_row + dx], a);
+                    apply_corner_px(&mut pixels_u32[bot_row + w_usize - 1 - dx], a);
                 }
             }
-        }
+        });
 
         let size = SIZE {
             cx: width,
@@ -223,17 +366,14 @@ unsafe fn render_layered(
             screen_dc,
             std::ptr::null(),
             &size,
-            mem_dc,
+            surf.mem_dc,
             &src_pt,
             0,
             &blend,
             ULW_ALPHA,
         );
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(dib);
-    }
-    DeleteDC(mem_dc);
-    ReleaseDC(0, screen_dc);
+        ReleaseDC(0, screen_dc);
+    });
 }
 
 unsafe fn make_font(height: i32, bold: bool) -> isize {
@@ -529,7 +669,7 @@ impl ExtensionsPopup {
             SetBkMode(dc, TRANSPARENT as i32);
 
             // Header: centered "Extensions"
-            let header_font = make_font(-14, true);
+            let (header_font, title_font, sub_font) = cached_fonts();
             let old_font = SelectObject(dc, header_font);
             SetTextColor(dc, text_ink);
             let mut hdr = RECT {
@@ -552,9 +692,6 @@ impl ExtensionsPopup {
             let old_sep_pen = SelectObject(dc, sep_pen);
             MoveToEx(dc, 12, HEADER_HEIGHT, std::ptr::null_mut());
             LineTo(dc, r.right - 12, HEADER_HEIGHT);
-
-            let title_font = make_font(-14, false);
-            let sub_font = make_font(-12, false);
 
             let items = self.items.borrow();
             let hover_row = self.hover_row.get();
@@ -717,9 +854,6 @@ impl ExtensionsPopup {
             SelectObject(dc, old_sep_pen);
             SelectObject(dc, old_font);
             DeleteObject(sep_pen);
-            DeleteObject(header_font);
-            DeleteObject(title_font);
-            DeleteObject(sub_font);
         });
     }
 }
@@ -982,7 +1116,7 @@ impl SubmenuState {
             DeleteObject(bg_brush);
 
             SetBkMode(dc, TRANSPARENT as i32);
-            let font = make_font(-14, false);
+            let (_, font, _) = cached_fonts();
             let old_font = SelectObject(dc, font);
             let sep_pen = CreatePen(PS_SOLID, 1, sep);
 
@@ -1031,7 +1165,6 @@ impl SubmenuState {
 
             SelectObject(dc, old_font);
             DeleteObject(sep_pen);
-            DeleteObject(font);
         });
     }
 }

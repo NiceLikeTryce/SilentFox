@@ -76,6 +76,41 @@ impl Default for Palette {
 thread_local! {
     static PALETTE: Cell<Palette> = const { Cell::new(SILENTFOX) };
     static ARTWORK: RefCell<Option<ThemeArtwork>> = const { RefCell::new(None) };
+    static HEADER_CACHE: RefCell<Option<HeaderCache>> = const { RefCell::new(None) };
+}
+struct HeaderCache {
+    key: String,
+    dark: bool,
+    width: i32,
+    height: i32,
+    stamp: u64,
+    mem_dc: isize,
+    dib: isize,
+    old_bmp: isize,
+    bits: *mut u8,
+}
+impl Drop for HeaderCache {
+    fn drop(&mut self) {
+        unsafe {
+            use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+            if self.mem_dc != 0 {
+                if self.old_bmp != 0 {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                DeleteDC(self.mem_dc);
+            }
+            if self.dib != 0 {
+                DeleteObject(self.dib);
+            }
+        }
+    }
+}
+pub fn clear_header_cache() {
+    HEADER_CACHE.with(|cache| {
+        if let Ok(mut slot) = cache.try_borrow_mut() {
+            slot.take();
+        }
+    });
 }
 struct ThemeArtwork {
     key: String,
@@ -84,11 +119,20 @@ struct ThemeArtwork {
     layers: Vec<Layer>,
     started: Instant,
 }
+impl ThemeArtwork {
+    fn frame_signature(&self, elapsed: std::time::Duration) -> u64 {
+        self.layers.iter().fold(0u64, |acc, layer| {
+            acc.wrapping_mul(193)
+                .wrapping_add(layer.image.frame(elapsed).0 as u64 + 1)
+        })
+    }
+}
 pub fn apply(prefs: &crate::personalize::Prefs) {
     let fallback = prefs.palette();
     if !prefs.show_theme_banners {
         PALETTE.set(fallback);
         ARTWORK.set(None);
+        clear_header_cache();
         return;
     }
     let Some(key) = prefs
@@ -98,6 +142,7 @@ pub fn apply(prefs: &crate::personalize::Prefs) {
     else {
         PALETTE.set(fallback);
         ARTWORK.set(None);
+        clear_header_cache();
         return;
     };
     let dark = prefs.appearance == 2;
@@ -110,6 +155,7 @@ pub fn apply(prefs: &crate::personalize::Prefs) {
             PALETTE.set(art.palette);
             return;
         }
+        clear_header_cache();
         let (palette, layers) = theme_directory()
             .ok()
             .and_then(|dir| File::open(dir.join(format!("{key}.xpi"))).ok())
@@ -661,13 +707,243 @@ pub fn animation_stamp() -> Option<u64> {
         }))
     })
 }
+pub fn next_animation_delay_ms() -> Option<u32> {
+    ARTWORK.with(|state| {
+        let state = state.borrow();
+        let art = state.as_ref()?;
+        let elapsed = art.started.elapsed();
+        art.layers
+            .iter()
+            .filter_map(|layer| layer.image.next_delay_ms(elapsed))
+            .min()
+    })
+}
 pub unsafe fn arm_animation(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if animation_stamp().is_some() && IsIconic(hwnd) == 0 {
-        SetTimer(hwnd, ARTWORK_TIMER, 33, None);
-    } else {
-        KillTimer(hwnd, ARTWORK_TIMER);
+    if IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
+        if let Some(delay) = next_animation_delay_ms() {
+            SetTimer(hwnd, ARTWORK_TIMER, delay.clamp(16, 500), None);
+            return;
+        }
     }
+    KillTimer(hwnd, ARTWORK_TIMER);
+}
+
+unsafe fn render_layers_into_graphics(
+    graphics: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics,
+    layers: &[Layer],
+    (width, height): (i32, i32),
+    (origin_x, origin_y): (i32, i32),
+    clip_right: i32,
+    elapsed: std::time::Duration,
+) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
+    for layer in layers {
+        let image = &layer.image;
+        let (_, pixels) = image.frame(elapsed);
+        let mut bitmap = std::ptr::null_mut();
+        if GdipCreateBitmapFromScan0(
+            image.width,
+            image.height,
+            image.width * 4,
+            PIXEL_FORMAT_32BPP_ARGB,
+            pixels.as_ptr(),
+            &mut bitmap,
+        ) != 0
+        {
+            continue;
+        }
+        let scale = match layer.size.as_str() {
+            "cover" => {
+                (width as f32 / image.width as f32).max(height as f32 / image.height as f32)
+            }
+            "contain" => {
+                (width as f32 / image.width as f32).min(height as f32 / image.height as f32)
+            }
+            _ => 1.0,
+        };
+        let mut dimensions = layer.size.split_whitespace();
+        let dimension = |value: Option<&str>, extent: i32, natural: i32| {
+            let pixels = value.and_then(|value| {
+                if let Some(value) = value.strip_suffix('%') {
+                    value
+                        .parse::<f32>()
+                        .ok()
+                        .map(|fraction| extent as f32 * fraction / 100.0)
+                } else {
+                    value.strip_suffix("px")?.parse().ok()
+                }
+            });
+            pixels
+                .unwrap_or(natural as f32 * scale)
+                .round()
+                .clamp(1.0, 16384.0) as i32
+        };
+        let image_width = dimension(dimensions.next(), width, image.width);
+        let image_height = dimension(dimensions.next(), height, image.height);
+        let has = |keyword| {
+            layer
+                .alignment
+                .split_whitespace()
+                .any(|word| word == keyword)
+        };
+        let x = if has("left") {
+            0
+        } else if has("right") {
+            width - image_width
+        } else {
+            (width - image_width) / 2
+        };
+        let y = if has("bottom") {
+            height - image_height
+        } else if has("top") {
+            0
+        } else {
+            (height - image_height) / 2
+        };
+        let repeat_x = matches!(layer.tiling.as_str(), "repeat" | "repeat-x") && image_width >= 4;
+        let repeat_y = matches!(layer.tiling.as_str(), "repeat" | "repeat-y") && image_height >= 4;
+        let x = if repeat_x {
+            x.rem_euclid(image_width) - image_width
+        } else {
+            x
+        };
+        let y = if repeat_y {
+            y.rem_euclid(image_height) - image_height
+        } else {
+            y
+        };
+        let end_x = if repeat_x { width } else { x + 1 };
+        let end_y = if repeat_y { height } else { y + 1 };
+        for tile_y in (y..end_y).step_by(image_height as usize) {
+            for tile_x in (x..end_x).step_by(image_width as usize) {
+                if tile_x + image_width <= origin_x || tile_x >= origin_x + clip_right {
+                    continue;
+                }
+                GdipDrawImageRectI(
+                    graphics,
+                    bitmap,
+                    tile_x - origin_x,
+                    tile_y - origin_y,
+                    image_width,
+                    image_height,
+                );
+            }
+        }
+        GdipDisposeImage(bitmap);
+    }
+}
+
+unsafe fn ensure_header_cache(
+    art: &ThemeArtwork,
+    width: i32,
+    height: i32,
+    stamp: u64,
+    elapsed: std::time::Duration,
+) -> Option<isize> {
+    use windows_sys::Win32::Graphics::{Gdi::*, GdiPlus::*};
+    if width <= 0 || height <= 0 || width > 8192 || height > 512 {
+        return None;
+    }
+    HEADER_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(cache) = slot.as_ref() {
+            if cache.width == width
+                && cache.height == height
+                && cache.stamp == stamp
+                && cache.dark == art.dark
+                && cache.key == art.key
+            {
+                return Some(cache.mem_dc);
+            }
+        }
+        let need_alloc = slot
+            .as_ref()
+            .is_none_or(|c| c.width != width || c.height != height);
+        if need_alloc {
+            slot.take();
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            ReleaseDC(0, screen_dc);
+            if mem_dc == 0 {
+                return None;
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if dib == 0 || bits.is_null() {
+                if dib != 0 {
+                    DeleteObject(dib);
+                }
+                DeleteDC(mem_dc);
+                return None;
+            }
+            let old_bmp = SelectObject(mem_dc, dib);
+            *slot = Some(HeaderCache {
+                key: String::new(),
+                dark: false,
+                width,
+                height,
+                stamp: 0,
+                mem_dc,
+                dib,
+                old_bmp,
+                bits: bits.cast(),
+            });
+        }
+        let cache = slot.as_mut()?;
+        std::ptr::write_bytes(cache.bits, 0, (width as usize) * (height as usize) * 4);
+        const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+        let mut gp_bmp = std::ptr::null_mut();
+        if GdipCreateBitmapFromScan0(
+            width,
+            height,
+            width * 4,
+            PIXEL_FORMAT_32BPP_PARGB,
+            cache.bits,
+            &mut gp_bmp,
+        ) != 0
+            || gp_bmp.is_null()
+        {
+            return None;
+        }
+        let mut graphics = std::ptr::null_mut();
+        let ok = GdipGetImageGraphicsContext(gp_bmp.cast(), &mut graphics) == 0
+            && !graphics.is_null();
+        if ok {
+            render_layers_into_graphics(
+                graphics,
+                &art.layers,
+                (width, height),
+                (0, 0),
+                width,
+                elapsed,
+            );
+            GdipDeleteGraphics(graphics);
+        }
+        GdipDisposeImage(gp_bmp.cast());
+        if !ok {
+            return None;
+        }
+        cache.key.clear();
+        cache.key.push_str(&art.key);
+        cache.dark = art.dark;
+        cache.stamp = stamp;
+        Some(cache.mem_dc)
+    })
 }
 
 pub unsafe fn paint_header(
@@ -698,6 +974,39 @@ pub unsafe fn paint_header(
         if available.right <= 0 || bottom <= rect.top {
             return false;
         }
+        let width = available.right;
+        let elapsed = art.started.elapsed();
+        let stamp = art.frame_signature(elapsed);
+        if let Some(cached_dc) = ensure_header_cache(art, width, height, stamp, elapsed) {
+            let src_left = (origin.x + rect.left).max(0);
+            let src_top = (origin.y + rect.top).max(0);
+            let src_right = (origin.x + rect.right).min(width);
+            let src_bottom = (origin.y + bottom).min(height);
+            if src_right > src_left && src_bottom > src_top {
+                let copy_w = src_right - src_left;
+                let copy_h = src_bottom - src_top;
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                GdiAlphaBlend(
+                    dc,
+                    src_left - origin.x,
+                    src_top - origin.y,
+                    copy_w,
+                    copy_h,
+                    cached_dc,
+                    src_left,
+                    src_top,
+                    copy_w,
+                    copy_h,
+                    blend,
+                );
+            }
+            return true;
+        }
         let mut graphics = std::ptr::null_mut();
         if GdipCreateFromHDC(dc, &mut graphics) != 0 {
             return false;
@@ -710,105 +1019,14 @@ pub unsafe fn paint_header(
             bottom - rect.top,
             CombineModeIntersect,
         );
-        let width = available.right;
-        let elapsed = art.started.elapsed();
-        for layer in &art.layers {
-            let image = &layer.image;
-            let (_, pixels) = image.frame(elapsed);
-            let mut bitmap = std::ptr::null_mut();
-            const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
-            if GdipCreateBitmapFromScan0(
-                image.width,
-                image.height,
-                image.width * 4,
-                PIXEL_FORMAT_32BPP_ARGB,
-                pixels.as_ptr(),
-                &mut bitmap,
-            ) != 0
-            {
-                continue;
-            }
-            let scale = match layer.size.as_str() {
-                "cover" => {
-                    (width as f32 / image.width as f32).max(height as f32 / image.height as f32)
-                }
-                "contain" => {
-                    (width as f32 / image.width as f32).min(height as f32 / image.height as f32)
-                }
-                _ => 1.0,
-            };
-            let mut dimensions = layer.size.split_whitespace();
-            let dimension = |value: Option<&str>, extent: i32, natural: i32| {
-                let pixels = value.and_then(|value| {
-                    if let Some(value) = value.strip_suffix('%') {
-                        value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|fraction| extent as f32 * fraction / 100.0)
-                    } else {
-                        value.strip_suffix("px")?.parse().ok()
-                    }
-                });
-                pixels
-                    .unwrap_or(natural as f32 * scale)
-                    .round()
-                    .clamp(1.0, 16384.0) as i32
-            };
-            let image_width = dimension(dimensions.next(), width, image.width);
-            let image_height = dimension(dimensions.next(), height, image.height);
-            let has = |keyword| {
-                layer
-                    .alignment
-                    .split_whitespace()
-                    .any(|word| word == keyword)
-            };
-            let x = if has("left") {
-                0
-            } else if has("right") {
-                width - image_width
-            } else {
-                (width - image_width) / 2
-            };
-            let y = if has("bottom") {
-                height - image_height
-            } else if has("top") {
-                0
-            } else {
-                (height - image_height) / 2
-            };
-            let repeat_x =
-                matches!(layer.tiling.as_str(), "repeat" | "repeat-x") && image_width >= 4;
-            let repeat_y =
-                matches!(layer.tiling.as_str(), "repeat" | "repeat-y") && image_height >= 4;
-            let x = if repeat_x {
-                x.rem_euclid(image_width) - image_width
-            } else {
-                x
-            };
-            let y = if repeat_y {
-                y.rem_euclid(image_height) - image_height
-            } else {
-                y
-            };
-            let end_x = if repeat_x { width } else { x + 1 };
-            let end_y = if repeat_y { height } else { y + 1 };
-            for tile_y in (y..end_y).step_by(image_height as usize) {
-                for tile_x in (x..end_x).step_by(image_width as usize) {
-                    if tile_x + image_width <= origin.x || tile_x >= origin.x + rect.right {
-                        continue;
-                    }
-                    GdipDrawImageRectI(
-                        graphics,
-                        bitmap,
-                        tile_x - origin.x,
-                        tile_y - origin.y,
-                        image_width,
-                        image_height,
-                    );
-                }
-            }
-            GdipDisposeImage(bitmap);
-        }
+        render_layers_into_graphics(
+            graphics,
+            &art.layers,
+            (width, height),
+            (origin.x, origin.y),
+            rect.right,
+            elapsed,
+        );
         GdipDeleteGraphics(graphics);
         true
     })

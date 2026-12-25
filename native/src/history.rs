@@ -1,10 +1,95 @@
 use rusqlite::{params, Connection};
 use std::{
     collections::BTreeMap,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
+
+pub(super) enum WriteJob {
+    Remember(Url),
+    Title(Url, String),
+    AddressChoice(String),
+    Flush(mpsc::Sender<()>),
+}
+
+pub(super) struct BackgroundStore {
+    tx: mpsc::Sender<WriteJob>,
+}
+
+impl BackgroundStore {
+    pub(super) fn spawn(dir: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let _ = std::thread::Builder::new()
+            .name("SilentFox background store".into())
+            .spawn(move || {
+                let mut db = open(&dir).ok();
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        batch.push(more);
+                    }
+                    let mut pending_choices: Vec<String> = Vec::new();
+                    let mut acks: Vec<mpsc::Sender<()>> = Vec::new();
+                    for job in batch {
+                        match job {
+                            WriteJob::Remember(url) => {
+                                if db.is_none() {
+                                    db = open(&dir).ok();
+                                }
+                                if let Some(conn) = &db {
+                                    let _ = remember(conn, &url);
+                                }
+                            }
+                            WriteJob::Title(url, title_text) => {
+                                if db.is_none() {
+                                    db = open(&dir).ok();
+                                }
+                                if let Some(conn) = &db {
+                                    let _ = title(conn, &url, &title_text);
+                                }
+                            }
+                            WriteJob::AddressChoice(url) => {
+                                pending_choices.push(url);
+                            }
+                            WriteJob::Flush(ack) => acks.push(ack),
+                        }
+                    }
+                    if !pending_choices.is_empty() {
+                        let _ = crate::personalize::Prefs::update(&dir, |prefs| {
+                            for url in &pending_choices {
+                                prefs.remember_address_choice(url);
+                            }
+                        });
+                    }
+                    for ack in acks {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub(super) fn remember(&self, url: Url) {
+        let _ = self.tx.send(WriteJob::Remember(url));
+    }
+
+    pub(super) fn title(&self, url: Url, text: String) {
+        let _ = self.tx.send(WriteJob::Title(url, text));
+    }
+
+    pub(super) fn address_choice(&self, url: String) {
+        let _ = self.tx.send(WriteJob::AddressChoice(url));
+    }
+
+    pub(super) fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(WriteJob::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
 
 pub(super) fn normalize_site(host: &str) -> String {
     let trimmed = host.trim().trim_matches('.').to_ascii_lowercase();
@@ -50,6 +135,8 @@ pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-8000;
+         PRAGMA mmap_size=33554432;
          PRAGMA secure_delete=ON;
          CREATE TABLE IF NOT EXISTS visits (
              url TEXT PRIMARY KEY, title TEXT NOT NULL, visited INTEGER NOT NULL

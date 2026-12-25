@@ -49,6 +49,22 @@ impl Artwork {
                 .repeat
                 .is_none_or(|repeat| elapsed < self.total * repeat)
     }
+    pub fn next_delay_ms(&self, elapsed: Duration) -> Option<u32> {
+        if !self.animating(elapsed) {
+            return None;
+        }
+        let cycle = self.total.as_millis();
+        if cycle == 0 {
+            return None;
+        }
+        let offset = elapsed.as_millis() % cycle;
+        let index = self
+            .frames
+            .partition_point(|(_, end)| end.as_millis() <= offset)
+            .min(self.frames.len() - 1);
+        let remaining = self.frames[index].1.as_millis().saturating_sub(offset);
+        Some(remaining.clamp(16, 1000) as u32)
+    }
     pub fn bytes(&self) -> usize {
         self.frames.iter().map(|(pixels, _)| pixels.len()).sum()
     }

@@ -14,7 +14,7 @@ use zip::ZipArchive;
 pub struct Addons {
     filter_pack: Option<PathBuf>,
     providers: Vec<(String, String)>,
-    domains: Vec<String>,
+    domains: Arc<HashSet<String>>,
     hosts: Arc<HashSet<String>>,
 }
 
@@ -38,13 +38,19 @@ impl Addons {
     }
 
     fn domain_blocked(&self, url: &Url) -> bool {
-        let host = url.host_str().unwrap_or("").trim_end_matches('.');
-        self.domains.iter().any(|d| {
-            host == d
-                || host
-                    .strip_suffix(d)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        })
+        if self.domains.is_empty() {
+            return false;
+        }
+        let mut host = url.host_str().unwrap_or("").trim_end_matches('.');
+        loop {
+            if self.domains.contains(host) {
+                return true;
+            }
+            let Some((_, parent)) = host.split_once('.') else {
+                return false;
+            };
+            host = parent;
+        }
     }
 
     pub fn host_blocked(&self, url: &Url) -> bool {
@@ -188,16 +194,15 @@ impl Addons {
                             continue;
                         }
                     }
+                    let domains = Arc::make_mut(&mut staged.domains);
                     for domain in rule["condition"]["requestDomains"]
                         .as_array()
                         .ok_or("Missing requestDomains.")?
                     {
                         let d = domain.as_str().ok_or("Invalid domain.")?;
                         let parsed = url::Host::parse(d).map_err(|_| "Invalid domain.")?;
-                        staged
-                            .domains
-                            .push(parsed.to_string().trim_end_matches('.').to_owned());
-                        if staged.domains.len() > 20000 {
+                        domains.insert(parsed.to_string().trim_end_matches('.').to_owned());
+                        if domains.len() > 20000 {
                             return Err("Too many domain rules.".into());
                         }
                     }
